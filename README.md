@@ -1,0 +1,47 @@
+<div align="center">
+    <img src="./packaging/icon.svg" alt="Audio3ditor icon" width="112" height="112">
+    <h1>Audio3ditor</h1>
+    <p><strong>macOS 向けの音声編集・音楽制作ソフト (DAW)。Rust 製。</strong></p>
+    <p>
+        <a href="./docs/guide.md">使い方</a> ·
+        <a href="https://github.com/KustomApe/audio3ditor/releases/latest">ダウンロード</a> ·
+        <a href="./docs/development.md">開発</a> ·
+        <a href="./docs/releasing.md">リリース</a>
+    </p>
+</div>
+
+## できること
+
+- **マルチトラック編集**: オーディオトラックとインストゥルメント (MIDI) トラックを何本でも。クリップの移動・トラック間移動・左右トリム・分割・複製・コピー＆ペースト。グリッドスナップ (小節〜1/32)。
+- **音声編集**: WAV / AIFF / MP3 / FLAC / Ogg / M4A (AAC・ALAC) / CAF の読み込み、波形表示、ゲイン、フェードイン/アウト、ノーマライズ、リバース。
+- **音楽制作**: ピアノロールでのノート入力・移動・長さ変更・クオンタイズ・移調。内蔵ポリフォニック シンセ (Sine/Triangle/Saw/Square、デチューン、ADSR、レゾナンス付きローパス)。MIDI ファイルの読み込み。
+- **ミキサー**: ボリューム・パン・ミュート・ソロ・ピークメーター。トラックとマスターにインサートエフェクト (EQ、コンプレッサー、ディレイ、リバーブ、ディストーション)。
+- **録音**: マイクやオーディオインターフェースから、アーム (R) したオーディオトラックへ。
+- **トランスポート**: 再生/停止、ループ範囲、メトロノーム、テンポと拍子、プレイヘッド追従。
+- **書き出し**: WAV (16/24-bit、32-bit float、44.1/48/96 kHz)、曲全体またはループ範囲、リバーブのテール付き。
+- **プロジェクト**: `.a3d` フォルダに保存 (`project.json` と `audio/`)。ジェスチャー単位の取り消し/やり直し。
+
+起動するとデモ曲が開くので、Space キーですぐ再生できます。
+
+## インストール
+
+```sh
+brew install --cask KustomApe/tap/audio3ditor
+```
+
+Apple silicon の Mac (macOS 13 Ventura 以降) が必要です。[最新リリース](https://github.com/KustomApe/audio3ditor/releases/latest)の DMG / ZIP からも入れられます。
+
+> Developer ID による署名と公証 (notarization) をしていないビルドは、Gatekeeper に「開けません」と止められます。その場合は `xattr -dr com.apple.quarantine /Applications/Audio3ditor.app` を実行してください。リリースワークフローに署名用シークレットを設定すれば署名・公証済みで配布されます ([リリース](./docs/releasing.md))。
+
+## ソースから
+
+```sh
+cargo run --release            # 実行
+just check                     # fmt・clippy・テスト
+just bundle                    # target/bundle/Audio3ditor.app を作成
+just package                   # dist/ に ZIP・DMG・update.json
+```
+
+構成は [audio4nalyzer](https://github.com/KustomApe/audio4nalyzer) にならい、crates/ に層ごとのクレート、packaging/ に Info.plist・アイコン・Homebrew cask、scripts/ に Nushell スクリプトを置いています。詳しくは [開発](./docs/development.md) を参照してください。
+
+[MIT ライセンス](./LICENSE)

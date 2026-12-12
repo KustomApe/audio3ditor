@@ -1,0 +1,506 @@
+//! Data shared by every layer: the project, its tracks, clips, notes and effect settings.
+//!
+//! Timeline positions (`Clip::start`, MIDI note positions and lengths) are in beats so they stay on
+//! the grid when the tempo changes. Audio content (`AudioClip::offset`, `AudioClip::length`, fades)
+//! is in seconds, because recorded sound does not stretch with the tempo.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+pub type Id = u64;
+
+pub const DEFAULT_BPM: f64 = 120.0;
+
+/// Decoded audio, one `Vec` per channel (mono or stereo), at `sample_rate`.
+#[derive(Debug, Default)]
+pub struct AudioData {
+    pub sample_rate: u32,
+    pub channels: Vec<Vec<f32>>,
+}
+
+impl AudioData {
+    pub fn frames(&self) -> usize {
+        self.channels.first().map_or(0, Vec::len)
+    }
+
+    pub fn duration(&self) -> f64 {
+        if self.sample_rate == 0 {
+            0.0
+        } else {
+            self.frames() as f64 / self.sample_rate as f64
+        }
+    }
+
+    /// The sample of `channel` (clamped to the channels present) at fractional frame `pos`, linearly
+    /// interpolated. Outside the data it is silence.
+    #[inline]
+    pub fn sample_at(&self, channel: usize, pos: f64) -> f32 {
+        let Some(data) = self
+            .channels
+            .get(channel.min(self.channels.len().saturating_sub(1)))
+        else {
+            return 0.0;
+        };
+        if pos < 0.0 {
+            return 0.0;
+        }
+        let i = pos as usize;
+        if i + 1 >= data.len() {
+            return if i < data.len() { data[i] } else { 0.0 };
+        }
+        let frac = (pos - i as f64) as f32;
+        data[i] + (data[i + 1] - data[i]) * frac
+    }
+}
+
+/// An audio file in the project's pool. The samples are not serialized: they are saved next to the
+/// project file as `audio/<id>.wav`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Source {
+    pub id: Id,
+    pub name: String,
+    #[serde(skip)]
+    pub data: Arc<AudioData>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrackKind {
+    Audio,
+    Instrument,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Waveform {
+    Sine,
+    Triangle,
+    Saw,
+    Square,
+}
+
+impl Waveform {
+    pub const ALL: [Waveform; 4] = [
+        Waveform::Sine,
+        Waveform::Triangle,
+        Waveform::Saw,
+        Waveform::Square,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Waveform::Sine => "Sine",
+            Waveform::Triangle => "Triangle",
+            Waveform::Saw => "Saw",
+            Waveform::Square => "Square",
+        }
+    }
+}
+
+/// The built-in polyphonic synthesizer of an instrument track.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Synth {
+    pub waveform: Waveform,
+    /// Second oscillator detune in cents; 0 turns it off.
+    pub detune_cents: f32,
+    pub attack: f32,
+    pub decay: f32,
+    pub sustain: f32,
+    pub release: f32,
+    pub cutoff_hz: f32,
+    pub resonance: f32,
+    pub gain_db: f32,
+}
+
+impl Default for Synth {
+    fn default() -> Self {
+        Self {
+            waveform: Waveform::Saw,
+            detune_cents: 7.0,
+            attack: 0.005,
+            decay: 0.25,
+            sustain: 0.6,
+            release: 0.3,
+            cutoff_hz: 4000.0,
+            resonance: 0.8,
+            gain_db: -12.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum EffectKind {
+    Eq {
+        low_db: f32,
+        mid_hz: f32,
+        mid_db: f32,
+        mid_q: f32,
+        high_db: f32,
+    },
+    Compressor {
+        threshold_db: f32,
+        ratio: f32,
+        attack_ms: f32,
+        release_ms: f32,
+        makeup_db: f32,
+    },
+    Delay {
+        time_ms: f32,
+        feedback: f32,
+        mix: f32,
+    },
+    Reverb {
+        room: f32,
+        damping: f32,
+        mix: f32,
+    },
+    Distortion {
+        drive: f32,
+        mix: f32,
+    },
+}
+
+impl EffectKind {
+    pub fn defaults() -> [EffectKind; 5] {
+        [
+            EffectKind::Eq {
+                low_db: 0.0,
+                mid_hz: 1000.0,
+                mid_db: 0.0,
+                mid_q: 0.7,
+                high_db: 0.0,
+            },
+            EffectKind::Compressor {
+                threshold_db: -18.0,
+                ratio: 4.0,
+                attack_ms: 10.0,
+                release_ms: 120.0,
+                makeup_db: 0.0,
+            },
+            EffectKind::Delay {
+                time_ms: 375.0,
+                feedback: 0.35,
+                mix: 0.25,
+            },
+            EffectKind::Reverb {
+                room: 0.7,
+                damping: 0.4,
+                mix: 0.25,
+            },
+            EffectKind::Distortion { drive: 4.0, mix: 0.5 },
+        ]
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            EffectKind::Eq { .. } => "EQ",
+            EffectKind::Compressor { .. } => "Compressor",
+            EffectKind::Delay { .. } => "Delay",
+            EffectKind::Reverb { .. } => "Reverb",
+            EffectKind::Distortion { .. } => "Distortion",
+        }
+    }
+
+    pub fn same_kind(&self, other: &EffectKind) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Effect {
+    pub enabled: bool,
+    pub kind: EffectKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Note {
+    pub pitch: u8,
+    pub velocity: u8,
+    /// Beats from the start of the clip.
+    pub start: f64,
+    pub length: f64,
+}
+
+impl Note {
+    pub fn end(&self) -> f64 {
+        self.start + self.length
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioClip {
+    pub source: Id,
+    /// Seconds into the source where the clip begins.
+    pub offset: f64,
+    /// Seconds of the source the clip plays.
+    pub length: f64,
+    pub gain_db: f32,
+    pub fade_in: f64,
+    pub fade_out: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MidiClip {
+    /// Length in beats.
+    pub length: f64,
+    pub notes: Vec<Note>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ClipKind {
+    Audio(AudioClip),
+    Midi(MidiClip),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Clip {
+    pub id: Id,
+    pub name: String,
+    /// Timeline position in beats.
+    pub start: f64,
+    pub kind: ClipKind,
+}
+
+impl Clip {
+    pub fn length_beats(&self, bpm: f64) -> f64 {
+        match &self.kind {
+            ClipKind::Audio(a) => a.length * bpm / 60.0,
+            ClipKind::Midi(m) => m.length,
+        }
+    }
+
+    pub fn end(&self, bpm: f64) -> f64 {
+        self.start + self.length_beats(bpm)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Track {
+    pub id: Id,
+    pub name: String,
+    pub kind: TrackKind,
+    pub color: [u8; 3],
+    pub volume_db: f32,
+    /// -1 (left) to 1 (right).
+    pub pan: f32,
+    pub mute: bool,
+    pub solo: bool,
+    pub armed: bool,
+    pub clips: Vec<Clip>,
+    pub effects: Vec<Effect>,
+    #[serde(default)]
+    pub synth: Synth,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Master {
+    pub volume_db: f32,
+    pub effects: Vec<Effect>,
+}
+
+impl Default for Master {
+    fn default() -> Self {
+        Self {
+            volume_db: 0.0,
+            effects: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LoopRegion {
+    pub enabled: bool,
+    /// Beats.
+    pub start: f64,
+    pub end: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Project {
+    pub name: String,
+    pub bpm: f64,
+    pub beats_per_bar: u32,
+    pub tracks: Vec<Track>,
+    pub master: Master,
+    pub sources: BTreeMap<Id, Source>,
+    pub looping: LoopRegion,
+    pub metronome: bool,
+    pub next_id: Id,
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Self {
+            name: "Untitled".into(),
+            bpm: DEFAULT_BPM,
+            beats_per_bar: 4,
+            tracks: Vec::new(),
+            master: Master::default(),
+            sources: BTreeMap::new(),
+            looping: LoopRegion {
+                enabled: false,
+                start: 0.0,
+                end: 16.0,
+            },
+            metronome: false,
+            next_id: 1,
+        }
+    }
+}
+
+pub const TRACK_COLORS: [[u8; 3]; 8] = [
+    [0x4f, 0x9d, 0xf7],
+    [0xf7, 0x8f, 0x4f],
+    [0x6c, 0xd1, 0x7a],
+    [0xd9, 0x6c, 0xd1],
+    [0xf2, 0xc9, 0x4c],
+    [0x4c, 0xd4, 0xd0],
+    [0xef, 0x5b, 0x6c],
+    [0x9c, 0x8c, 0xf2],
+];
+
+impl Project {
+    pub fn alloc_id(&mut self) -> Id {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    pub fn seconds_per_beat(&self) -> f64 {
+        60.0 / self.bpm
+    }
+
+    pub fn beats_to_secs(&self, beats: f64) -> f64 {
+        beats * 60.0 / self.bpm
+    }
+
+    pub fn secs_to_beats(&self, secs: f64) -> f64 {
+        secs * self.bpm / 60.0
+    }
+
+    pub fn track(&self, id: Id) -> Option<&Track> {
+        self.tracks.iter().find(|t| t.id == id)
+    }
+
+    pub fn track_mut(&mut self, id: Id) -> Option<&mut Track> {
+        self.tracks.iter_mut().find(|t| t.id == id)
+    }
+
+    /// The track holding clip `id`, and the clip's index in it.
+    pub fn find_clip(&self, id: Id) -> Option<(usize, usize)> {
+        self.tracks
+            .iter()
+            .enumerate()
+            .find_map(|(t, track)| track.clips.iter().position(|c| c.id == id).map(|c| (t, c)))
+    }
+
+    pub fn clip(&self, id: Id) -> Option<&Clip> {
+        self.find_clip(id).map(|(t, c)| &self.tracks[t].clips[c])
+    }
+
+    pub fn clip_mut(&mut self, id: Id) -> Option<&mut Clip> {
+        self.find_clip(id).map(|(t, c)| &mut self.tracks[t].clips[c])
+    }
+
+    /// The beat where the last clip ends.
+    pub fn end_beats(&self) -> f64 {
+        self.tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .map(|c| c.end(self.bpm))
+            .fold(0.0, f64::max)
+    }
+
+    pub fn any_solo(&self) -> bool {
+        self.tracks.iter().any(|t| t.solo)
+    }
+
+    pub fn add_track(&mut self, kind: TrackKind) -> Id {
+        let id = self.alloc_id();
+        let n = self.tracks.len();
+        let name = match kind {
+            TrackKind::Audio => format!("Audio {}", n + 1),
+            TrackKind::Instrument => format!("Synth {}", n + 1),
+        };
+        self.tracks.push(Track {
+            id,
+            name,
+            kind,
+            color: TRACK_COLORS[n % TRACK_COLORS.len()],
+            volume_db: 0.0,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            armed: false,
+            clips: Vec::new(),
+            effects: Vec::new(),
+            synth: Synth::default(),
+        });
+        id
+    }
+}
+
+pub fn db_to_gain(db: f32) -> f32 {
+    if db <= -96.0 { 0.0 } else { 10f32.powf(db / 20.0) }
+}
+
+pub fn gain_to_db(gain: f32) -> f32 {
+    if gain <= 1e-6 { -120.0 } else { 20.0 * gain.log10() }
+}
+
+pub fn midi_to_hz(pitch: f64) -> f64 {
+    440.0 * 2f64.powf((pitch - 69.0) / 12.0)
+}
+
+pub fn note_name(pitch: u8) -> String {
+    const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    format!("{}{}", NAMES[pitch as usize % 12], pitch as i32 / 12 - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interpolates_between_samples() {
+        let data = AudioData {
+            sample_rate: 10,
+            channels: vec![vec![0.0, 1.0, 0.0]],
+        };
+        assert_eq!(data.sample_at(0, 0.5), 0.5);
+        assert_eq!(
+            data.sample_at(1, 1.0),
+            1.0,
+            "a missing channel falls back to the last one"
+        );
+        assert_eq!(data.sample_at(0, 5.0), 0.0);
+        assert_eq!(data.duration(), 0.3);
+    }
+
+    #[test]
+    fn clip_lengths_follow_the_tempo() {
+        let clip = Clip {
+            id: 1,
+            name: "a".into(),
+            start: 4.0,
+            kind: ClipKind::Audio(AudioClip {
+                source: 1,
+                offset: 0.0,
+                length: 2.0,
+                gain_db: 0.0,
+                fade_in: 0.0,
+                fade_out: 0.0,
+            }),
+        };
+        assert_eq!(clip.length_beats(120.0), 4.0);
+        assert_eq!(clip.end(60.0), 6.0);
+    }
+
+    #[test]
+    fn names_notes() {
+        assert_eq!(note_name(60), "C4");
+        assert_eq!(note_name(69), "A4");
+        assert!((midi_to_hz(69.0) - 440.0).abs() < 1e-9);
+    }
+}

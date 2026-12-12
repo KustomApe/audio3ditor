@@ -1,0 +1,40 @@
+set positional-arguments
+
+[private]
+default:
+    @just --list
+
+# Run the app from source
+run *args:
+    cargo run --release -- "$@"
+
+# Formatting, Clippy and tests, as CI runs them
+check:
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+    cargo test --workspace --locked
+
+# Build target/bundle/Audio3ditor.app (scripts/bundle.nu)
+bundle:
+    ./scripts/bundle.nu
+
+# Sign ad hoc and write the ZIP, DMG and update.json to dist (scripts/package-app.nu)
+package:
+    ./scripts/package-app.nu
+
+# Sign with a Developer ID, notarise and package (needs the NOTARY_* variables)
+package-release identity:
+    ./scripts/package-app.nu --identity "$1" --notarize
+
+# Write the cask for release `tag` of `repo` into the Homebrew tap (scripts/homebrew-tap.nu)
+homebrew-tap repo tag:
+    ./scripts/homebrew-tap.nu "$1" "$2"
+
+# Print the cask for the build in dist
+cask-preview:
+    ./scripts/homebrew-tap.nu --local dist/update.json
+
+# Copy the bundle into /Applications
+install: bundle
+    rm -rf /Applications/Audio3ditor.app
+    ditto target/bundle/Audio3ditor.app /Applications/Audio3ditor.app

@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2a2f3a"/>
+      <stop offset="1" stop-color="#14161b"/>
+    </linearGradient>
+    <linearGradient id="wave" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#4f9df7"/>
+      <stop offset="0.5" stop-color="#9c8cf2"/>
+      <stop offset="1" stop-color="#f78f4f"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <rect x="100.5" y="100.5" width="823" height="823" rx="185" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="3"/>
+  <g stroke="#ffffff" stroke-opacity="0.06" stroke-width="4">
+    <line x1="300" y1="190" x2="300" y2="834"/>
+    <line x1="512" y1="190" x2="512" y2="834"/>
+    <line x1="724" y1="190" x2="724" y2="834"/>
+  </g>
+  <g fill="url(#wave)">
+    <rect x="200" y="462" width="36" height="100" rx="18"/>
+    <rect x="256" y="402" width="36" height="220" rx="18"/>
+    <rect x="312" y="322" width="36" height="380" rx="18"/>
+    <rect x="368" y="422" width="36" height="180" rx="18"/>
+    <rect x="424" y="262" width="36" height="500" rx="18"/>
+    <rect x="480" y="352" width="36" height="320" rx="18"/>
+    <rect x="536" y="232" width="36" height="560" rx="18"/>
+    <rect x="592" y="382" width="36" height="260" rx="18"/>
+    <rect x="648" y="302" width="36" height="420" rx="18"/>
+    <rect x="704" y="432" width="36" height="160" rx="18"/>
+    <rect x="760" y="392" width="36" height="240" rx="18"/>
+    <rect x="816" y="472" width="8" height="80" rx="4" opacity="0"/>
+  </g>
+  <rect x="604" y="180" width="10" height="664" rx="5" fill="#ff5a4f"/>
+  <path d="M584 176 h50 l-25 34 z" fill="#ff5a4f"/>
+</svg>

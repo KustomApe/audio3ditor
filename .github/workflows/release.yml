@@ -1,0 +1,104 @@
+name: Release
+
+# Push a tag such as v0.1.0 (matching VERSION and Cargo.toml) to publish a release and update the
+# Homebrew tap. See docs/releasing.md.
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Nushell and librsvg
+        run: brew install nushell librsvg
+
+      - name: Check the tag matches VERSION
+        env:
+          TAG: ${{ github.ref_name }}
+        run: test "v$(cat VERSION)" = "$TAG"
+
+      - name: Import the Developer ID certificate
+        id: signing
+        env:
+          P12: ${{ secrets.DEVELOPER_ID_P12 }}
+          P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          IDENTITY: ${{ secrets.DEVELOPER_ID_IDENTITY }}
+        run: |
+          if [ -z "$P12" ] || [ -z "$IDENTITY" ]; then
+            echo "::warning title=Unsigned build::No Developer ID secrets; the release is signed ad hoc and Gatekeeper will block it until the quarantine flag is removed."
+            echo "identity=-" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(uuidgen)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
+          security import "$RUNNER_TEMP/developer-id.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/developer-id.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain"
+          echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
+
+      - name: Package
+        env:
+          IDENTITY: ${{ steps.signing.outputs.identity }}
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "$IDENTITY" != "-" ] && [ -n "$NOTARY_KEY" ]; then
+            export NOTARY_KEY_PATH="$RUNNER_TEMP/notary.p8"
+            printf '%s' "$NOTARY_KEY" > "$NOTARY_KEY_PATH"
+            ./scripts/package-app.nu --identity "$IDENTITY" --notarize --repo "$REPO"
+            rm "$NOTARY_KEY_PATH"
+          else
+            ./scripts/package-app.nu --identity "$IDENTITY" --repo "$REPO"
+          fi
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Audio3ditor $TAG" --generate-notes \
+            dist/Audio3ditor-macos-arm64.zip dist/Audio3ditor-macos-arm64.dmg dist/update.json
+
+      - name: Remove the signing keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2> /dev/null || true
+
+  homebrew:
+    needs: package
+    if: vars.HOMEBREW_TAP == 'true'
+    runs-on: macos-15
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Nushell
+        run: brew install nushell
+
+      - name: Update the Homebrew tap
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: ./scripts/homebrew-tap.nu "$GITHUB_REPOSITORY" "$TAG"

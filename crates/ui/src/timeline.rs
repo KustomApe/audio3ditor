@@ -1,0 +1,846 @@
+//! The arrangement: ruler, track headers and lanes of clips.
+
+use audio3ditor_core::edit;
+use audio3ditor_types::{ClipKind, Id, TrackKind, db_to_gain};
+use egui::{
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+};
+
+use crate::{App, BottomTab, theme, waveform, widgets};
+
+const HEADER_W: f32 = 226.0;
+const RULER_H: f32 = 28.0;
+const EDGE: f32 = 7.0;
+const CLIP_HEADER: f32 = 15.0;
+
+#[derive(Debug, Clone, Copy)]
+pub enum ClipDrag {
+    Move { grab: f64 },
+    TrimStart,
+    TrimEnd,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Drag {
+    Clip { id: Id, mode: ClipDrag },
+    Seek,
+    Loop { anchor: f64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Zone {
+    Body,
+    Left,
+    Right,
+}
+
+struct Geometry {
+    ruler: Rect,
+    headers: Rect,
+    lanes: Rect,
+    ppb: f32,
+    scroll_beats: f64,
+    scroll_y: f32,
+    track_h: f32,
+}
+
+impl Geometry {
+    fn x(&self, beat: f64) -> f32 {
+        self.lanes.left() + ((beat - self.scroll_beats) * self.ppb as f64) as f32
+    }
+
+    fn beat(&self, x: f32) -> f64 {
+        self.scroll_beats + (x - self.lanes.left()) as f64 / self.ppb as f64
+    }
+
+    fn lane(&self, i: usize) -> Rect {
+        let top = self.lanes.top() + i as f32 * self.track_h - self.scroll_y;
+        Rect::from_min_max(
+            pos2(self.lanes.left(), top),
+            pos2(self.lanes.right(), top + self.track_h),
+        )
+    }
+
+    fn track_at(&self, y: f32, count: usize) -> Option<usize> {
+        let i = ((y - self.lanes.top() + self.scroll_y) / self.track_h).floor();
+        (i >= 0.0 && (i as usize) < count).then_some(i as usize)
+    }
+}
+
+fn clip_rect(geo: &Geometry, lane: Rect, start: f64, end: f64) -> Rect {
+    Rect::from_min_max(
+        pos2(geo.x(start), lane.top() + 2.0),
+        pos2(geo.x(end).max(geo.x(start) + 3.0), lane.bottom() - 2.0),
+    )
+}
+
+fn hit(app: &App, geo: &Geometry, pos: Pos2) -> Option<(Id, Zone)> {
+    let p = &app.session.project;
+    let i = geo.track_at(pos.y, p.tracks.len())?;
+    let lane = geo.lane(i);
+    p.tracks[i].clips.iter().rev().find_map(|c| {
+        let r = clip_rect(geo, lane, c.start, c.end(p.bpm));
+        if !r.contains(pos) {
+            return None;
+        }
+        let edges = r.width() > EDGE * 3.0;
+        let zone = if edges && pos.x < r.left() + EDGE {
+            Zone::Left
+        } else if edges && pos.x > r.right() - EDGE {
+            Zone::Right
+        } else {
+            Zone::Body
+        };
+        Some((c.id, zone))
+    })
+}
+
+pub fn show(app: &mut App, ui: &mut Ui) {
+    let full = ui.available_rect_before_wrap();
+    ui.allocate_rect(full, Sense::hover());
+    let geo = Geometry {
+        ruler: Rect::from_min_max(
+            pos2(full.left() + HEADER_W, full.top()),
+            pos2(full.right(), full.top() + RULER_H),
+        ),
+        headers: Rect::from_min_max(
+            pos2(full.left(), full.top() + RULER_H),
+            pos2(full.left() + HEADER_W, full.bottom()),
+        ),
+        lanes: Rect::from_min_max(pos2(full.left() + HEADER_W, full.top() + RULER_H), full.max),
+        ppb: app.view.px_per_beat,
+        scroll_beats: app.view.scroll_beats,
+        scroll_y: app.view.scroll_y,
+        track_h: app.view.track_height,
+    };
+
+    scroll_and_zoom(app, ui, &geo, full);
+    lane_input(app, ui, &geo);
+    ruler_input(app, ui, &geo);
+
+    let geo = Geometry {
+        ppb: app.view.px_per_beat,
+        scroll_beats: app.view.scroll_beats,
+        scroll_y: app.view.scroll_y,
+        ..geo
+    };
+    draw_lanes(app, ui, &geo);
+    draw_ruler(app, ui, &geo);
+    headers(app, ui, &geo);
+    corner(
+        app,
+        ui,
+        Rect::from_min_max(full.min, pos2(full.left() + HEADER_W, full.top() + RULER_H)),
+    );
+    draw_playhead(app, ui, &geo);
+    follow(app, &geo);
+}
+
+fn scroll_and_zoom(app: &mut App, ui: &Ui, geo: &Geometry, full: Rect) {
+    let (scroll, zoom, pointer) =
+        ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos()));
+    let Some(pointer) = pointer else { return };
+    if !full.contains(pointer) || ui.ctx().is_being_dragged(egui::Id::new("lanes")) {
+        return;
+    }
+    if zoom != 1.0 {
+        let anchor = geo.beat(pointer.x.max(geo.lanes.left()));
+        app.view.px_per_beat = (app.view.px_per_beat * zoom).clamp(4.0, 240.0);
+        app.view.scroll_beats = (anchor
+            - (pointer.x.max(geo.lanes.left()) - geo.lanes.left()) as f64 / app.view.px_per_beat as f64)
+            .max(0.0);
+    }
+    if scroll.x != 0.0 {
+        app.view.scroll_beats =
+            (app.view.scroll_beats - scroll.x as f64 / app.view.px_per_beat as f64).max(0.0);
+    }
+    if scroll.y != 0.0 {
+        let content = app.session.project.tracks.len() as f32 * app.view.track_height + 120.0;
+        let max = (content - geo.lanes.height()).max(0.0);
+        app.view.scroll_y = (app.view.scroll_y - scroll.y).clamp(0.0, max);
+    }
+}
+
+fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
+    let response = ui.interact(geo.lanes, egui::Id::new("lanes"), Sense::click_and_drag());
+    let modifiers = ui.input(|i| i.modifiers);
+
+    if let Some(pos) = response.hover_pos() {
+        let cursor = match (app.drag, hit(app, geo, pos)) {
+            (
+                Some(Drag::Clip {
+                    mode: ClipDrag::Move { .. },
+                    ..
+                }),
+                _,
+            ) => CursorIcon::Grabbing,
+            (Some(Drag::Clip { .. }), _) | (None, Some((_, Zone::Left | Zone::Right))) => {
+                CursorIcon::ResizeHorizontal
+            }
+            (None, Some((_, Zone::Body))) => CursorIcon::Grab,
+            _ => CursorIcon::Default,
+        };
+        ui.ctx().set_cursor_icon(cursor);
+    }
+
+    if response.drag_started() {
+        let origin = ui
+            .input(|i| i.pointer.press_origin())
+            .unwrap_or(geo.lanes.center());
+        app.drag = Some(match hit(app, geo, origin) {
+            Some((id, zone)) => {
+                app.selected_clip = Some(id);
+                if let Some((t, _)) = app.session.project.find_clip(id) {
+                    app.selected_track = Some(app.session.project.tracks[t].id);
+                }
+                let start = app.session.project.clip(id).map_or(0.0, |c| c.start);
+                let mode = match zone {
+                    Zone::Body => ClipDrag::Move {
+                        grab: geo.beat(origin.x) - start,
+                    },
+                    Zone::Left => ClipDrag::TrimStart,
+                    Zone::Right => ClipDrag::TrimEnd,
+                };
+                Drag::Clip { id, mode }
+            }
+            None => Drag::Seek,
+        });
+    }
+    if response.dragged() {
+        if let (Some(drag), Some(pos)) = (app.drag, response.interact_pointer_pos()) {
+            let beat = geo.beat(pos.x);
+            match drag {
+                Drag::Clip {
+                    id,
+                    mode: ClipDrag::Move { grab },
+                } => {
+                    let start = app.snap_round(beat - grab, modifiers).max(0.0);
+                    let p = &app.session.project;
+                    let track = geo.track_at(pos.y, p.tracks.len()).map(|i| p.tracks[i].id);
+                    let current = p.find_clip(id).map(|(t, _)| p.tracks[t].id);
+                    if let Some(track) = track.or(current) {
+                        edit::move_clip(&mut app.session.project, id, start, track);
+                        let p = &app.session.project;
+                        app.selected_track = p.find_clip(id).map(|(t, _)| p.tracks[t].id);
+                    }
+                }
+                Drag::Clip {
+                    id,
+                    mode: ClipDrag::TrimStart,
+                } => {
+                    let at = app.snap_round(beat, modifiers);
+                    edit::trim_start(&mut app.session.project, id, at);
+                }
+                Drag::Clip {
+                    id,
+                    mode: ClipDrag::TrimEnd,
+                } => {
+                    let at = app.snap_round(beat, modifiers);
+                    edit::trim_end(&mut app.session.project, id, at);
+                }
+                Drag::Seek => app.seek_beats(beat.max(0.0)),
+                Drag::Loop { .. } => {}
+            }
+        }
+    }
+    if response.drag_stopped() {
+        app.drag = None;
+    }
+
+    if response.clicked() || response.secondary_clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            match hit(app, geo, pos) {
+                Some((id, _)) => {
+                    app.selected_clip = Some(id);
+                    let p = &app.session.project;
+                    app.selected_track = p.find_clip(id).map(|(t, _)| p.tracks[t].id);
+                    app.piano.selected_note = None;
+                }
+                None => {
+                    app.selected_clip = None;
+                    let p = &app.session.project;
+                    if let Some(i) = geo.track_at(pos.y, p.tracks.len()) {
+                        app.selected_track = Some(p.tracks[i].id);
+                    }
+                    if response.clicked() {
+                        let beat = app.snap_round(geo.beat(pos.x), modifiers).max(0.0);
+                        app.seek_beats(beat);
+                    }
+                }
+            }
+        }
+    }
+
+    if response.double_clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            match hit(app, geo, pos) {
+                Some(_) => {
+                    app.show_bottom = true;
+                    app.bottom = BottomTab::Editor;
+                }
+                None => {
+                    let p = &app.session.project;
+                    if let Some(i) = geo.track_at(pos.y, p.tracks.len()) {
+                        if p.tracks[i].kind == TrackKind::Instrument {
+                            let bar = p.beats_per_bar.max(1) as f64;
+                            let start = (geo.beat(pos.x) / bar).floor().max(0.0) * bar;
+                            let track = p.tracks[i].id;
+                            app.selected_clip =
+                                edit::add_midi_clip(&mut app.session.project, track, start, bar, Vec::new());
+                            app.show_bottom = true;
+                            app.bottom = BottomTab::Editor;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    response.context_menu(|ui| clip_menu(app, ui));
+}
+
+fn clip_menu(app: &mut App, ui: &mut Ui) {
+    let Some(id) = app.selected_clip else {
+        if ui.button("New Audio Track").clicked() {
+            app.add_track(TrackKind::Audio);
+            ui.close_menu();
+        }
+        if ui.button("New Instrument Track").clicked() {
+            app.add_track(TrackKind::Instrument);
+            ui.close_menu();
+        }
+        return;
+    };
+    let is_audio = matches!(
+        app.session.project.clip(id).map(|c| &c.kind),
+        Some(ClipKind::Audio(_))
+    );
+    if ui.button("Edit").clicked() {
+        app.show_bottom = true;
+        app.bottom = BottomTab::Editor;
+        ui.close_menu();
+    }
+    if ui.button("Split at Playhead").clicked() {
+        app.split_at_playhead();
+        ui.close_menu();
+    }
+    if ui.button("Duplicate").clicked() {
+        app.duplicate_selection();
+        ui.close_menu();
+    }
+    if is_audio {
+        ui.separator();
+        if ui.button("Normalize").clicked() {
+            edit::normalize_clip(&mut app.session.project, id);
+            ui.close_menu();
+        }
+        if ui.button("Reverse").clicked() {
+            edit::reverse_clip(&mut app.session.project, id);
+            ui.close_menu();
+        }
+    }
+    ui.separator();
+    if ui.button("Delete").clicked() {
+        app.delete_selection();
+        ui.close_menu();
+    }
+}
+
+fn ruler_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
+    let response = ui.interact(geo.ruler, egui::Id::new("ruler"), Sense::click_and_drag());
+    let modifiers = ui.input(|i| i.modifiers);
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(if modifiers.shift {
+            CursorIcon::ResizeHorizontal
+        } else {
+            CursorIcon::PointingHand
+        });
+    }
+    let Some(pos) = response.interact_pointer_pos() else {
+        return;
+    };
+    let beat = geo.beat(pos.x).max(0.0);
+    if response.drag_started() || response.clicked() {
+        let origin = ui
+            .input(|i| i.pointer.press_origin())
+            .map_or(beat, |o| geo.beat(o.x).max(0.0));
+        app.drag = Some(if modifiers.shift {
+            Drag::Loop {
+                anchor: app.snap_round(origin, modifiers),
+            }
+        } else {
+            Drag::Seek
+        });
+    }
+    match app.drag {
+        Some(Drag::Seek) if response.is_pointer_button_down_on() || response.clicked() => {
+            app.seek_beats(beat)
+        }
+        Some(Drag::Loop { anchor }) if response.dragged() => {
+            let b = app.snap_round(beat, modifiers);
+            let l = &mut app.session.project.looping;
+            if (b - anchor).abs() > 1e-6 {
+                l.start = anchor.min(b);
+                l.end = anchor.max(b);
+                l.enabled = true;
+            }
+        }
+        _ => {}
+    }
+    if response.drag_stopped() || response.clicked() {
+        app.drag = None;
+    }
+}
+
+/// The spacing of labelled bars, so labels never crowd.
+fn bar_step(ppb: f32, bpb: f64) -> f64 {
+    let bar_px = ppb as f64 * bpb;
+    let mut step = 1.0;
+    while bar_px * step < 56.0 {
+        step *= 2.0;
+    }
+    step
+}
+
+fn draw_grid(painter: &egui::Painter, geo: &Geometry, rect: Rect, bpb: f64) {
+    let first = geo.beat(rect.left()).floor().max(0.0);
+    let last = geo.beat(rect.right()).ceil();
+    let sub = if geo.ppb > 90.0 {
+        0.25
+    } else if geo.ppb > 14.0 {
+        1.0
+    } else {
+        bpb
+    };
+    let step = bar_step(geo.ppb, bpb);
+    let mut b = first;
+    while b <= last {
+        let x = geo.x(b);
+        let is_bar = (b / bpb).fract().abs() < 1e-9;
+        let is_major = is_bar && ((b / bpb) / step).fract().abs() < 1e-9;
+        let color = if is_major {
+            theme::GRID_BAR
+        } else if is_bar || (b.fract().abs() < 1e-9) {
+            theme::GRID_BEAT
+        } else {
+            theme::GRID_SUB
+        };
+        if is_bar || sub < bpb {
+            painter.line_segment(
+                [pos2(x, rect.top()), pos2(x, rect.bottom())],
+                Stroke::new(1.0, color),
+            );
+        }
+        b += sub;
+    }
+}
+
+fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
+    let painter = ui.painter_at(geo.lanes);
+    let p = &app.session.project;
+    let bpm = p.bpm;
+    let bpb = p.beats_per_bar.max(1) as f64;
+    for (i, track) in p.tracks.iter().enumerate() {
+        let lane = geo.lane(i);
+        let fill = if Some(track.id) == app.selected_track {
+            theme::LANE_SELECTED
+        } else if i % 2 == 0 {
+            theme::LANE
+        } else {
+            theme::LANE_ALT
+        };
+        painter.rect_filled(lane, CornerRadius::ZERO, fill);
+    }
+    draw_grid(&painter, geo, geo.lanes, bpb);
+    for i in 0..=p.tracks.len() {
+        let y = geo.lane(i).top();
+        painter.line_segment(
+            [pos2(geo.lanes.left(), y), pos2(geo.lanes.right(), y)],
+            Stroke::new(1.0, theme::BG),
+        );
+    }
+    if p.looping.enabled {
+        let r = Rect::from_min_max(
+            pos2(geo.x(p.looping.start), geo.lanes.top()),
+            pos2(geo.x(p.looping.end), geo.lanes.bottom()),
+        );
+        painter.rect_filled(r, CornerRadius::ZERO, theme::LOOP.gamma_multiply(0.05));
+    }
+
+    let secs_per_px = 60.0 / bpm / geo.ppb as f64;
+    for (i, track) in p.tracks.iter().enumerate() {
+        let lane = geo.lane(i);
+        if !lane.intersects(geo.lanes) {
+            continue;
+        }
+        let color = theme::track_color(track.color);
+        let dim = track.mute || (p.any_solo() && !track.solo);
+        for clip in &track.clips {
+            let r = clip_rect(geo, lane, clip.start, clip.end(bpm));
+            if !r.intersects(geo.lanes) {
+                continue;
+            }
+            let selected = app.selected_clip == Some(clip.id);
+            let mut body = theme::clip_fill(track.color, selected);
+            if dim {
+                body = body.gamma_multiply(0.5);
+            }
+            painter.rect_filled(r, CornerRadius::same(3), body);
+            let head = Rect::from_min_max(r.min, pos2(r.right(), (r.top() + CLIP_HEADER).min(r.bottom())));
+            painter.rect_filled(
+                head,
+                CornerRadius {
+                    nw: 3,
+                    ne: 3,
+                    sw: 0,
+                    se: 0,
+                },
+                color.gamma_multiply(if dim { 0.4 } else { 0.85 }),
+            );
+            let name_clip = painter.with_clip_rect(head.intersect(geo.lanes));
+            name_clip.text(
+                pos2(r.left() + 5.0, head.center().y),
+                Align2::LEFT_CENTER,
+                &clip.name,
+                FontId::proportional(11.0),
+                Color32::from_black_alpha(220),
+            );
+            let content = Rect::from_min_max(pos2(r.left(), head.bottom()), r.max).shrink2(vec2(0.0, 2.0));
+            let content_painter = painter.with_clip_rect(content.intersect(geo.lanes));
+            let ink = if dim { color.gamma_multiply(0.5) } else { color };
+            match &clip.kind {
+                ClipKind::Audio(a) => {
+                    if let Some(source) = p.sources.get(&a.source) {
+                        let peaks = app.peaks.get(source.id, &source.data);
+                        waveform::draw(
+                            &content_painter,
+                            peaks,
+                            content,
+                            geo.lanes,
+                            a.offset,
+                            secs_per_px,
+                            db_to_gain(a.gain_db),
+                            ink,
+                        );
+                    }
+                    let fade = Stroke::new(1.0, theme::TEXT.gamma_multiply(0.7));
+                    if a.fade_in > 0.0 {
+                        let x = r.left() + (a.fade_in / secs_per_px) as f32;
+                        content_painter
+                            .line_segment([pos2(r.left(), content.bottom()), pos2(x, content.top())], fade);
+                    }
+                    if a.fade_out > 0.0 {
+                        let x = r.right() - (a.fade_out / secs_per_px) as f32;
+                        content_painter
+                            .line_segment([pos2(x, content.top()), pos2(r.right(), content.bottom())], fade);
+                    }
+                }
+                ClipKind::Midi(m) => {
+                    let (lo, hi) = m
+                        .notes
+                        .iter()
+                        .fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
+                    let (lo, hi) = if lo > hi {
+                        (60, 72)
+                    } else {
+                        (lo.saturating_sub(2), hi.saturating_add(2))
+                    };
+                    let rows = (hi - lo) as f32 + 1.0;
+                    let row_h = (content.height() / rows).clamp(1.5, 8.0);
+                    for n in &m.notes {
+                        if n.start >= m.length {
+                            continue;
+                        }
+                        let y = content.bottom() - ((n.pitch - lo) as f32 + 1.0) * content.height() / rows;
+                        let x0 = geo.x(clip.start + n.start);
+                        let x1 = geo.x(clip.start + n.end().min(m.length));
+                        let nr = Rect::from_min_size(pos2(x0, y), vec2((x1 - x0).max(2.0), row_h));
+                        content_painter.rect_filled(nr, CornerRadius::same(1), ink);
+                    }
+                }
+            }
+            let outline = if selected {
+                Stroke::new(1.5, theme::TEXT)
+            } else {
+                Stroke::new(1.0, color.gamma_multiply(0.6))
+            };
+            painter.rect_stroke(r, CornerRadius::same(3), outline, StrokeKind::Inside);
+        }
+    }
+
+    if let Some((track, start, length)) = app.recording_span() {
+        if let Some(i) = p.tracks.iter().position(|t| t.id == track) {
+            let r = clip_rect(geo, geo.lane(i), start, start + length);
+            painter.rect_filled(r, CornerRadius::same(3), theme::RECORD.gamma_multiply(0.35));
+            painter.rect_stroke(
+                r,
+                CornerRadius::same(3),
+                Stroke::new(1.0, theme::RECORD),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                r.left_top() + vec2(5.0, 8.0),
+                Align2::LEFT_CENTER,
+                "● Recording",
+                FontId::proportional(11.0),
+                theme::TEXT,
+            );
+        }
+    }
+
+    if p.tracks.is_empty() {
+        painter.text(
+            geo.lanes.center(),
+            Align2::CENTER_CENTER,
+            "Add a track with ⌘T (audio) or ⇧⌘T (instrument), or drop audio and MIDI files here",
+            FontId::proportional(14.0),
+            theme::TEXT_DIM,
+        );
+    }
+}
+
+fn draw_ruler(app: &App, ui: &Ui, geo: &Geometry) {
+    let painter = ui.painter_at(geo.ruler);
+    painter.rect_filled(geo.ruler, CornerRadius::ZERO, theme::PANEL);
+    let p = &app.session.project;
+    let bpb = p.beats_per_bar.max(1) as f64;
+    let l = p.looping;
+    if l.end > l.start {
+        let r = Rect::from_min_max(
+            pos2(geo.x(l.start), geo.ruler.top() + 2.0),
+            pos2(geo.x(l.end), geo.ruler.top() + 10.0),
+        );
+        painter.rect_filled(
+            r,
+            CornerRadius::same(2),
+            if l.enabled {
+                theme::LOOP
+            } else {
+                theme::LOOP.gamma_multiply(0.25)
+            },
+        );
+    }
+    let step = bar_step(geo.ppb, bpb);
+    let first_bar = (geo.beat(geo.ruler.left()) / bpb).floor().max(0.0);
+    let last_bar = (geo.beat(geo.ruler.right()) / bpb).ceil();
+    let mut bar = (first_bar / step).floor() * step;
+    while bar <= last_bar {
+        let x = geo.x(bar * bpb);
+        painter.line_segment(
+            [pos2(x, geo.ruler.bottom() - 12.0), pos2(x, geo.ruler.bottom())],
+            Stroke::new(1.0, theme::TEXT_DIM),
+        );
+        painter.text(
+            pos2(x + 3.0, geo.ruler.bottom() - 8.0),
+            Align2::LEFT_CENTER,
+            format!("{}", bar as u64 + 1),
+            FontId::proportional(11.0),
+            theme::TEXT_DIM,
+        );
+        bar += step;
+    }
+    painter.line_segment(
+        [geo.ruler.left_bottom(), geo.ruler.right_bottom()],
+        Stroke::new(1.0, theme::BG),
+    );
+}
+
+fn draw_playhead(app: &App, ui: &Ui, geo: &Geometry) {
+    let x = geo.x(app.position_beats());
+    if x < geo.lanes.left() || x > geo.lanes.right() {
+        return;
+    }
+    let painter = ui.painter();
+    let color = if app.is_recording() {
+        theme::RECORD
+    } else {
+        theme::PLAYHEAD
+    };
+    painter.line_segment(
+        [pos2(x, geo.ruler.top()), pos2(x, geo.lanes.bottom())],
+        Stroke::new(1.5, color),
+    );
+    let top = geo.ruler.bottom() - 10.0;
+    painter.add(egui::Shape::convex_polygon(
+        vec![pos2(x - 6.0, top), pos2(x + 6.0, top), pos2(x, top + 10.0)],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+fn follow(app: &mut App, geo: &Geometry) {
+    if !(app.view.follow && app.is_playing()) || app.drag.is_some() {
+        return;
+    }
+    let x = geo.x(app.position_beats());
+    if x > geo.lanes.right() - 30.0 || x < geo.lanes.left() {
+        let visible = geo.lanes.width() as f64 / geo.ppb as f64;
+        app.view.scroll_beats = (app.position_beats() - visible * 0.1).max(0.0);
+    }
+}
+
+fn corner(app: &mut App, ui: &mut Ui, rect: Rect) {
+    ui.painter().rect_filled(rect, CornerRadius::ZERO, theme::PANEL);
+    let b1 = Rect::from_min_size(rect.left_top() + vec2(8.0, 4.0), vec2(96.0, 20.0));
+    let b2 = Rect::from_min_size(rect.left_top() + vec2(110.0, 4.0), vec2(108.0, 20.0));
+    if ui
+        .put(b1, egui::Button::new("＋ Audio"))
+        .on_hover_text("New audio track (⌘T)")
+        .clicked()
+    {
+        app.add_track(TrackKind::Audio);
+    }
+    if ui
+        .put(b2, egui::Button::new("＋ Instrument"))
+        .on_hover_text("New instrument track (⇧⌘T)")
+        .clicked()
+    {
+        app.add_track(TrackKind::Instrument);
+    }
+}
+
+fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
+    ui.painter()
+        .rect_filled(geo.headers, CornerRadius::ZERO, theme::PANEL);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(geo.headers));
+    child.set_clip_rect(geo.headers);
+    let ui = &mut child;
+    let any_solo = app.session.project.any_solo();
+    let mut select = None;
+    let mut delete = None;
+    let mut move_by = None;
+    let count = app.session.project.tracks.len();
+    for i in 0..count {
+        let lane = geo.lane(i);
+        let rect = Rect::from_min_max(
+            pos2(geo.headers.left(), lane.top()),
+            pos2(geo.headers.right(), lane.bottom()),
+        );
+        if !rect.intersects(geo.headers) {
+            continue;
+        }
+        let selected = app.selected_track == Some(app.session.project.tracks[i].id);
+        let meter = app
+            .track_meters
+            .get(&app.session.project.tracks[i].id)
+            .copied()
+            .unwrap_or_default();
+        let track = &mut app.session.project.tracks[i];
+        let bg = ui.interact(rect, egui::Id::new(("track-header", track.id)), Sense::click());
+        if bg.clicked() || bg.secondary_clicked() {
+            select = Some(track.id);
+        }
+        bg.context_menu(|ui| {
+            if ui.button("Move Up").clicked() {
+                move_by = Some((track.id, -1));
+                ui.close_menu();
+            }
+            if ui.button("Move Down").clicked() {
+                move_by = Some((track.id, 1));
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Delete Track").clicked() {
+                delete = Some(track.id);
+                ui.close_menu();
+            }
+        });
+        let painter = ui.painter().clone();
+        painter.rect_filled(
+            rect,
+            CornerRadius::ZERO,
+            if selected {
+                theme::LANE_SELECTED
+            } else {
+                theme::PANEL
+            },
+        );
+        painter.rect_filled(
+            Rect::from_min_size(rect.min, vec2(5.0, rect.height())),
+            CornerRadius::ZERO,
+            theme::track_color(track.color),
+        );
+        painter.line_segment(
+            [rect.left_bottom(), rect.right_bottom()],
+            Stroke::new(1.0, theme::BG),
+        );
+        let kind = match track.kind {
+            TrackKind::Audio => "AUDIO",
+            TrackKind::Instrument => "SYNTH",
+        };
+        painter.text(
+            rect.right_top() + vec2(-24.0, 12.0),
+            Align2::RIGHT_CENTER,
+            kind,
+            FontId::proportional(9.0),
+            theme::TEXT_DIM,
+        );
+
+        let x = rect.left() + 12.0;
+        let name = egui::TextEdit::singleline(&mut track.name)
+            .desired_width(140.0)
+            .font(FontId::proportional(12.5))
+            .margin(vec2(3.0, 1.0));
+        if ui
+            .put(
+                Rect::from_min_size(pos2(x, rect.top() + 5.0), vec2(140.0, 20.0)),
+                name,
+            )
+            .gained_focus()
+        {
+            select = Some(track.id);
+        }
+        let row = rect.top() + 30.0;
+        let mut bx = x;
+        let mut button = |ui: &mut Ui, on: &mut bool, label: &str, color: Color32, tip: &str| {
+            let r = Rect::from_min_size(pos2(bx, row), vec2(22.0, 18.0));
+            bx += 25.0;
+            if widgets::toggle(ui, r, *on, label, color, tip).clicked() {
+                *on = !*on;
+            }
+        };
+        button(ui, &mut track.mute, "M", theme::MUTE, "Mute");
+        button(ui, &mut track.solo, "S", theme::SOLO, "Solo");
+        if track.kind == TrackKind::Audio {
+            button(ui, &mut track.armed, "R", theme::RECORD, "Arm for recording");
+        }
+        if any_solo && !track.solo || track.mute {
+            painter.text(
+                pos2(bx + 4.0, row + 9.0),
+                Align2::LEFT_CENTER,
+                "silent",
+                FontId::proportional(10.0),
+                theme::TEXT_DIM,
+            );
+        }
+        if geo.track_h >= 66.0 {
+            let slider = egui::Slider::new(&mut track.volume_db, -60.0..=6.0).show_value(false);
+            ui.put(
+                Rect::from_min_size(pos2(x, row + 24.0), vec2(118.0, 16.0)),
+                slider,
+            )
+            .on_hover_text(format!("Volume {:.1} dB", track.volume_db));
+            ui.painter().text(
+                pos2(x + 124.0, row + 32.0),
+                Align2::LEFT_CENTER,
+                format!("{:.1} dB", track.volume_db),
+                FontId::proportional(10.0),
+                theme::TEXT_DIM,
+            );
+        }
+        let m = Rect::from_min_max(
+            pos2(rect.right() - 16.0, rect.top() + 22.0),
+            pos2(rect.right() - 6.0, rect.bottom() - 6.0),
+        );
+        widgets::draw_meter(ui.painter(), m, meter);
+    }
+    if let Some(id) = select {
+        app.selected_track = Some(id);
+    }
+    if let Some((id, by)) = move_by {
+        edit::move_track(&mut app.session.project, id, by);
+    }
+    if let Some(id) = delete {
+        app.delete_track(id);
+    }
+}

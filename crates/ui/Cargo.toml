@@ -1,0 +1,20 @@
+[package]
+name = "audio3ditor-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+audio3ditor-types.workspace = true
+audio3ditor-dsp.workspace = true
+audio3ditor-core.workspace = true
+audio3ditor-audio.workspace = true
+eframe.workspace = true
+egui.workspace = true
+rfd.workspace = true
+serde.workspace = true

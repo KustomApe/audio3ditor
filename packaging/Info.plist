@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>Audio3ditor</string>
+	<key>CFBundleExecutable</key>
+	<string>audio3ditor</string>
+	<key>CFBundleIconFile</key>
+	<string>audio3ditor</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.ask35.audio3ditor</string>
+	<key>CFBundleName</key>
+	<string>Audio3ditor</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@version@</string>
+	<key>CFBundleVersion</key>
+	<string>@build@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>LSArchitecturePriority</key>
+	<array>
+		<string>arm64</string>
+	</array>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.music</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Audio3ditor records audio from your microphone or audio interface onto audio tracks.</string>
+</dict>
+</plist>

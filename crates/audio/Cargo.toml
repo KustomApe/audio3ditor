@@ -1,0 +1,18 @@
+[package]
+name = "audio3ditor-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+audio3ditor-types.workspace = true
+audio3ditor-dsp.workspace = true
+anyhow.workspace = true
+arc-swap.workspace = true
+cpal.workspace = true
+rtrb.workspace = true

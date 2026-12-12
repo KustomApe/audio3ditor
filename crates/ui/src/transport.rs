@@ -1,0 +1,160 @@
+use egui::{Button, RichText, Ui, vec2};
+
+use crate::{App, Snap, theme, widgets};
+
+fn bars_beats(beats: f64, beats_per_bar: u32) -> String {
+    let bpb = beats_per_bar.max(1) as f64;
+    let beats = beats.max(0.0);
+    let bar = (beats / bpb).floor();
+    let beat = (beats - bar * bpb).floor();
+    let sixteenth = ((beats - beats.floor()) * 4.0).floor();
+    format!(
+        "{:>3}.{}.{}",
+        bar as u64 + 1,
+        beat as u64 + 1,
+        sixteenth as u64 + 1
+    )
+}
+
+fn clock(secs: f64) -> String {
+    let secs = secs.max(0.0);
+    let m = (secs / 60.0).floor();
+    let s = secs - m * 60.0;
+    format!("{:02}:{:06.3}", m as u64, s)
+}
+
+pub fn show(app: &mut App, ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let big = |s: &str| RichText::new(s).size(16.0);
+        if ui
+            .add(Button::new(big("⏮")).min_size(vec2(34.0, 28.0)))
+            .on_hover_text("Go to start (Return)")
+            .clicked()
+        {
+            app.seek_beats(0.0);
+            app.view.scroll_beats = 0.0;
+        }
+        let playing = app.is_playing();
+        let play = Button::new(big(if playing { "⏸" } else { "▶" }))
+            .min_size(vec2(40.0, 28.0))
+            .selected(playing);
+        if ui.add(play).on_hover_text("Play / Stop (Space)").clicked() {
+            app.toggle_play();
+        }
+        if ui
+            .add(Button::new(big("⏹")).min_size(vec2(34.0, 28.0)))
+            .on_hover_text("Stop")
+            .clicked()
+        {
+            app.stop();
+        }
+        let recording = app.is_recording();
+        let rec_text =
+            RichText::new("⏺")
+                .size(16.0)
+                .color(if recording { theme::RECORD } else { theme::TEXT });
+        let rec = Button::new(rec_text)
+            .min_size(vec2(34.0, 28.0))
+            .selected(recording);
+        if ui
+            .add(rec)
+            .on_hover_text("Record onto the armed or selected audio track (R)")
+            .clicked()
+        {
+            app.toggle_record();
+        }
+        ui.add_space(8.0);
+
+        let p = &app.session.project;
+        let secs = app.position_secs();
+        let beats = p.secs_to_beats(secs);
+        egui::Frame::new()
+            .fill(theme::BG)
+            .corner_radius(4)
+            .inner_margin(egui::Margin::symmetric(10, 3))
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.label(
+                        RichText::new(bars_beats(beats, p.beats_per_bar))
+                            .monospace()
+                            .size(17.0)
+                            .color(theme::ACCENT),
+                    );
+                    ui.label(
+                        RichText::new(clock(secs))
+                            .monospace()
+                            .size(11.0)
+                            .color(theme::TEXT_DIM),
+                    );
+                });
+            });
+        ui.add_space(8.0);
+
+        let p = &mut app.session.project;
+        ui.label(RichText::new("BPM").color(theme::TEXT_DIM));
+        ui.add(
+            egui::DragValue::new(&mut p.bpm)
+                .range(20.0..=300.0)
+                .speed(0.2)
+                .fixed_decimals(1),
+        );
+        ui.label(RichText::new("Beats/bar").color(theme::TEXT_DIM));
+        ui.add(egui::DragValue::new(&mut p.beats_per_bar).range(1..=16));
+        ui.add_space(8.0);
+        let loop_on = p.looping.enabled;
+        let lp = Button::new(RichText::new("⟲ Loop").color(if loop_on { theme::LOOP } else { theme::TEXT }))
+            .selected(loop_on);
+        if ui
+            .add(lp)
+            .on_hover_text("Loop (L) · Shift-drag in the ruler to set the region")
+            .clicked()
+        {
+            p.looping.enabled = !loop_on;
+        }
+        let met = Button::new("♩ Click").selected(p.metronome);
+        if ui.add(met).on_hover_text("Metronome (K)").clicked() {
+            p.metronome = !p.metronome;
+        }
+        ui.add_space(8.0);
+        ui.label(RichText::new("Snap").color(theme::TEXT_DIM));
+        egui::ComboBox::from_id_salt("snap")
+            .width(64.0)
+            .selected_text(app.snap.label())
+            .show_ui(ui, |ui| {
+                for s in Snap::ALL {
+                    ui.selectable_value(&mut app.snap, s, s.label());
+                }
+            });
+        ui.label(RichText::new("Zoom").color(theme::TEXT_DIM));
+        ui.add(
+            egui::Slider::new(&mut app.view.px_per_beat, 4.0..=240.0)
+                .logarithmic(true)
+                .show_value(false),
+        );
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            widgets::meter(ui, vec2(140.0, 14.0), app.master_meter);
+            ui.label(RichText::new("Master").color(theme::TEXT_DIM));
+            ui.add(
+                egui::Slider::new(&mut app.session.project.master.volume_db, -60.0..=6.0)
+                    .suffix(" dB")
+                    .fixed_decimals(1)
+                    .show_value(true),
+            );
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_positions() {
+        assert_eq!(bars_beats(0.0, 4), "  1.1.1");
+        assert_eq!(bars_beats(5.75, 4), "  2.2.4");
+        assert_eq!(clock(83.5), "01:23.500");
+    }
+}

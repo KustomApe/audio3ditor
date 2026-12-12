@@ -1,0 +1,1294 @@
+//! The Audio3ditor window: transport, arrangement timeline, piano roll, clip editor and mixer.
+
+mod editor;
+mod mixer;
+mod theme;
+mod timeline;
+mod transport;
+mod waveform;
+mod widgets;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
+
+use audio3ditor_audio::{Output, Recorder};
+use audio3ditor_core::io::{
+    self, AUDIO_EXTENSIONS, ExportOptions, MIDI_EXTENSIONS, PROJECT_EXTENSION, WavFormat,
+};
+use audio3ditor_core::{APP_NAME, Session, demo, edit};
+use audio3ditor_types::{AudioData, Clip, ClipKind, Id, Project, TrackKind};
+use egui::{Context, Key, KeyboardShortcut, Modifiers};
+
+pub use audio3ditor_core::APP_NAME as NAME;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Snap {
+    Off,
+    Bar,
+    Beat,
+    Eighth,
+    Sixteenth,
+    ThirtySecond,
+}
+
+impl Snap {
+    pub const ALL: [Snap; 6] = [
+        Snap::Off,
+        Snap::Bar,
+        Snap::Beat,
+        Snap::Eighth,
+        Snap::Sixteenth,
+        Snap::ThirtySecond,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Snap::Off => "Off",
+            Snap::Bar => "Bar",
+            Snap::Beat => "1/4",
+            Snap::Eighth => "1/8",
+            Snap::Sixteenth => "1/16",
+            Snap::ThirtySecond => "1/32",
+        }
+    }
+
+    /// The grid in beats; 0 when off.
+    pub fn beats(self, beats_per_bar: u32) -> f64 {
+        match self {
+            Snap::Off => 0.0,
+            Snap::Bar => beats_per_bar.max(1) as f64,
+            Snap::Beat => 1.0,
+            Snap::Eighth => 0.5,
+            Snap::Sixteenth => 0.25,
+            Snap::ThirtySecond => 0.125,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BottomTab {
+    Editor,
+    Mixer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pending {
+    Quit,
+    New,
+    Demo,
+    Open,
+}
+
+struct Recording {
+    recorder: Recorder,
+    track: Id,
+    start: f64,
+}
+
+struct Loaded {
+    path: PathBuf,
+    result: Result<AudioData, String>,
+    track: Option<Id>,
+    at: f64,
+}
+
+struct ExportJob {
+    progress: Arc<AtomicU32>,
+    done: mpsc::Receiver<Result<PathBuf, String>>,
+}
+
+pub struct ExportDialog {
+    pub sample_rate: u32,
+    pub format: WavFormat,
+    pub loop_only: bool,
+    pub tail: f64,
+}
+
+/// How the arrangement is scrolled and zoomed.
+pub struct TimelineView {
+    pub px_per_beat: f32,
+    pub scroll_beats: f64,
+    pub scroll_y: f32,
+    pub track_height: f32,
+    pub follow: bool,
+}
+
+pub struct PianoView {
+    pub px_per_beat: f32,
+    pub scroll_beats: f64,
+    /// Pixels from the top of the keyboard (pitch 127).
+    pub scroll_y: f32,
+    pub note_length: f64,
+    pub velocity: u8,
+    pub selected_note: Option<usize>,
+    pub centered_on: Option<Id>,
+}
+
+pub struct App {
+    pub(crate) session: Session,
+    pub(crate) output: Option<Output>,
+    idle_position: f64,
+    recording: Option<Recording>,
+    pub(crate) selected_track: Option<Id>,
+    pub(crate) selected_clip: Option<Id>,
+    pub(crate) view: TimelineView,
+    pub(crate) piano: PianoView,
+    pub(crate) snap: Snap,
+    pub(crate) drag: Option<timeline::Drag>,
+    pub(crate) note_drag: Option<editor::NoteDrag>,
+    pub(crate) bottom: BottomTab,
+    pub(crate) show_bottom: bool,
+    pub(crate) peaks: waveform::PeakCache,
+    pub(crate) track_meters: HashMap<Id, [f32; 2]>,
+    pub(crate) master_meter: [f32; 2],
+    pub(crate) status: String,
+    clipboard: Option<(Clip, Id)>,
+    loads: (mpsc::Sender<Loaded>, mpsc::Receiver<Loaded>),
+    loading: usize,
+    pub(crate) export: Option<ExportDialog>,
+    export_job: Option<ExportJob>,
+    pending: Option<Pending>,
+    allow_close: bool,
+    title: String,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, open: Option<PathBuf>) -> Self {
+        theme::setup(&cc.egui_ctx);
+        let session = Session::new(demo::demo_project(), None);
+        let (output, status) = match Output::start(session.project.clone()) {
+            Ok(o) => {
+                let status = format!("Output: {} · {} Hz", o.device_name, o.sample_rate);
+                (Some(o), status)
+            }
+            Err(e) => (None, format!("Audio output unavailable: {e:#}")),
+        };
+        let mut app = Self {
+            session,
+            output,
+            idle_position: 0.0,
+            recording: None,
+            selected_track: None,
+            selected_clip: None,
+            view: TimelineView {
+                px_per_beat: 28.0,
+                scroll_beats: 0.0,
+                scroll_y: 0.0,
+                track_height: 76.0,
+                follow: true,
+            },
+            piano: PianoView {
+                px_per_beat: 60.0,
+                scroll_beats: 0.0,
+                scroll_y: 0.0,
+                note_length: 1.0,
+                velocity: 100,
+                selected_note: None,
+                centered_on: None,
+            },
+            snap: Snap::Sixteenth,
+            drag: None,
+            note_drag: None,
+            bottom: BottomTab::Mixer,
+            show_bottom: true,
+            peaks: Default::default(),
+            track_meters: HashMap::new(),
+            master_meter: [0.0; 2],
+            status,
+            clipboard: None,
+            loads: mpsc::channel(),
+            loading: 0,
+            export: None,
+            export_job: None,
+            pending: None,
+            allow_close: false,
+            title: String::new(),
+        };
+        app.selected_track = app.session.project.tracks.first().map(|t| t.id);
+        if let Some(path) = open {
+            app.open_path(&path);
+        }
+        app
+    }
+
+    // Transport ---------------------------------------------------------------------------------
+
+    pub(crate) fn position_secs(&self) -> f64 {
+        self.output
+            .as_ref()
+            .map_or(self.idle_position, |o| o.transport.position())
+    }
+
+    pub(crate) fn position_beats(&self) -> f64 {
+        self.session.project.secs_to_beats(self.position_secs())
+    }
+
+    pub(crate) fn is_playing(&self) -> bool {
+        self.output.as_ref().is_some_and(|o| o.transport.is_playing())
+    }
+
+    pub(crate) fn is_recording(&self) -> bool {
+        self.recording.is_some()
+    }
+
+    pub(crate) fn seek_beats(&mut self, beats: f64) {
+        let secs = self.session.project.beats_to_secs(beats.max(0.0));
+        self.idle_position = secs;
+        if let Some(o) = &self.output {
+            o.transport.seek(secs);
+        }
+    }
+
+    pub(crate) fn play(&mut self) {
+        match &self.output {
+            Some(o) => {
+                o.transport.play();
+            }
+            None => self.status = "No audio output device".into(),
+        }
+    }
+
+    pub(crate) fn stop(&mut self) {
+        if let Some(o) = &self.output {
+            o.transport.stop();
+        }
+        self.finish_recording();
+    }
+
+    pub(crate) fn toggle_play(&mut self) {
+        if self.is_playing() {
+            self.stop()
+        } else {
+            self.play()
+        }
+    }
+
+    pub(crate) fn toggle_record(&mut self) {
+        if self.is_recording() {
+            self.stop();
+            return;
+        }
+        let project = &mut self.session.project;
+        let armed = project
+            .tracks
+            .iter()
+            .find(|t| t.armed && t.kind == TrackKind::Audio)
+            .map(|t| t.id);
+        let selected = self
+            .selected_track
+            .filter(|id| project.track(*id).is_some_and(|t| t.kind == TrackKind::Audio));
+        let track = match armed.or(selected) {
+            Some(t) => t,
+            None => {
+                let t = project.add_track(TrackKind::Audio);
+                project.track_mut(t).unwrap().armed = true;
+                t
+            }
+        };
+        match Recorder::start() {
+            Ok(recorder) => {
+                self.status = format!(
+                    "Recording from {} · {} Hz",
+                    recorder.device_name, recorder.sample_rate
+                );
+                self.recording = Some(Recording {
+                    recorder,
+                    track,
+                    start: self.position_beats(),
+                });
+                self.selected_track = Some(track);
+                self.play();
+            }
+            Err(e) => self.status = format!("Couldn't record: {e:#}"),
+        }
+    }
+
+    fn finish_recording(&mut self) {
+        let Some(rec) = self.recording.take() else { return };
+        let data = rec.recorder.finish();
+        if data.frames() == 0 {
+            self.status = "Nothing was recorded".into();
+            return;
+        }
+        let project = &mut self.session.project;
+        let takes = project
+            .sources
+            .values()
+            .filter(|s| s.name.starts_with("Take "))
+            .count();
+        let name = format!("Take {}", takes + 1);
+        let source = edit::add_source(project, name, data);
+        self.selected_clip = edit::add_audio_clip(project, rec.track, source, rec.start);
+        self.status = "Recording added".into();
+    }
+
+    /// The recording in progress: its track, start beat and length in beats.
+    pub(crate) fn recording_span(&self) -> Option<(Id, f64, f64)> {
+        self.recording.as_ref().map(|r| {
+            (
+                r.track,
+                r.start,
+                self.session.project.secs_to_beats(r.recorder.seconds()),
+            )
+        })
+    }
+
+    // Editing -----------------------------------------------------------------------------------
+
+    pub(crate) fn snap_beats(&self) -> f64 {
+        self.snap.beats(self.session.project.beats_per_bar)
+    }
+
+    pub(crate) fn snap_round(&self, beat: f64, modifiers: Modifiers) -> f64 {
+        let grid = self.snap_beats();
+        if grid <= 0.0 || modifiers.alt {
+            beat
+        } else {
+            (beat / grid).round() * grid
+        }
+    }
+
+    pub(crate) fn add_track(&mut self, kind: TrackKind) {
+        let id = self.session.project.add_track(kind);
+        self.selected_track = Some(id);
+    }
+
+    pub(crate) fn delete_track(&mut self, id: Id) {
+        edit::delete_track(&mut self.session.project, id);
+        if self.selected_track == Some(id) {
+            self.selected_track = self.session.project.tracks.first().map(|t| t.id);
+        }
+        if self
+            .selected_clip
+            .is_some_and(|c| self.session.project.clip(c).is_none())
+        {
+            self.selected_clip = None;
+        }
+    }
+
+    pub(crate) fn split_at_playhead(&mut self) {
+        let at = self.position_beats();
+        let project = &mut self.session.project;
+        let bpm = project.bpm;
+        let targets: Vec<Id> = match self.selected_clip {
+            Some(c) => vec![c],
+            None => project
+                .tracks
+                .iter()
+                .filter(|t| Some(t.id) == self.selected_track)
+                .flat_map(|t| &t.clips)
+                .filter(|c| c.start < at && c.end(bpm) > at)
+                .map(|c| c.id)
+                .collect(),
+        };
+        let mut split = false;
+        for id in targets {
+            split |= edit::split_clip(project, id, at).is_some();
+        }
+        if !split {
+            self.status = "Put the playhead over a clip to split it".into();
+        }
+    }
+
+    pub(crate) fn delete_selection(&mut self) {
+        if let Some(id) = self.selected_clip.take() {
+            edit::delete_clip(&mut self.session.project, id);
+        }
+    }
+
+    pub(crate) fn duplicate_selection(&mut self) {
+        if let Some(id) = self.selected_clip {
+            self.selected_clip = edit::duplicate_clip(&mut self.session.project, id).or(Some(id));
+        }
+    }
+
+    fn copy_selection(&mut self) {
+        if let Some(id) = self.selected_clip {
+            let p = &self.session.project;
+            if let (Some(clip), Some((t, _))) = (p.clip(id), p.find_clip(id)) {
+                self.clipboard = Some((clip.clone(), p.tracks[t].id));
+                self.status = format!("Copied {}", clip.name);
+            }
+        }
+    }
+
+    fn paste(&mut self) {
+        let Some((clip, from)) = self.clipboard.clone() else {
+            return;
+        };
+        let at = self.position_beats();
+        let p = &mut self.session.project;
+        let wanted = match clip.kind {
+            ClipKind::Audio(_) => TrackKind::Audio,
+            ClipKind::Midi(_) => TrackKind::Instrument,
+        };
+        let track = self
+            .selected_track
+            .filter(|id| p.track(*id).is_some_and(|t| t.kind == wanted))
+            .or_else(|| p.track(from).map(|t| t.id));
+        let Some(track) = track else { return };
+        let id = p.alloc_id();
+        let Some(t) = p.track_mut(track) else { return };
+        t.clips.push(Clip {
+            id,
+            start: at,
+            ..clip
+        });
+        self.selected_clip = Some(id);
+    }
+
+    pub(crate) fn undo(&mut self) {
+        if self.session.undo() {
+            self.after_history();
+        }
+    }
+
+    pub(crate) fn redo(&mut self) {
+        if self.session.redo() {
+            self.after_history();
+        }
+    }
+
+    fn after_history(&mut self) {
+        let p = &self.session.project;
+        if self.selected_clip.is_some_and(|c| p.clip(c).is_none()) {
+            self.selected_clip = None;
+        }
+        if self.selected_track.is_some_and(|t| p.track(t).is_none()) {
+            self.selected_track = p.tracks.first().map(|t| t.id);
+        }
+        self.piano.selected_note = None;
+    }
+
+    // Files -------------------------------------------------------------------------------------
+
+    fn replace_session(&mut self, session: Session) {
+        self.stop();
+        self.session = session;
+        self.selected_clip = None;
+        self.selected_track = self.session.project.tracks.first().map(|t| t.id);
+        self.piano.selected_note = None;
+        self.seek_beats(0.0);
+        self.view.scroll_beats = 0.0;
+        self.view.scroll_y = 0.0;
+    }
+
+    fn run_pending(&mut self, action: Pending, ctx: &Context) {
+        match action {
+            Pending::Quit => {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Pending::New => {
+                let mut project = Project::default();
+                project.add_track(TrackKind::Audio);
+                project.add_track(TrackKind::Instrument);
+                self.replace_session(Session::new(project, None));
+            }
+            Pending::Demo => self.replace_session(Session::new(demo::demo_project(), None)),
+            Pending::Open => {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_title("Open an Audio3ditor project (.a3d folder)")
+                    .pick_folder()
+                {
+                    self.open_path(&dir);
+                }
+            }
+        }
+    }
+
+    /// Runs `action` now, or after asking what to do with unsaved changes.
+    fn guard(&mut self, action: Pending, ctx: &Context) {
+        if self.session.dirty {
+            self.pending = Some(action);
+        } else {
+            self.run_pending(action, ctx);
+        }
+    }
+
+    pub(crate) fn open_path(&mut self, path: &Path) {
+        let dir = if path.file_name().is_some_and(|n| n == "project.json") {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        match io::load_project(dir) {
+            Ok(project) => {
+                self.replace_session(Session::new(project, Some(dir.to_path_buf())));
+                self.status = format!("Opened {}", dir.display());
+            }
+            Err(e) => self.status = format!("Couldn't open: {e:#}"),
+        }
+    }
+
+    fn save(&mut self, save_as: bool) -> bool {
+        let path = match (&self.session.path, save_as) {
+            (Some(p), false) => p.clone(),
+            _ => {
+                let name = format!("{}.{PROJECT_EXTENSION}", self.session.project.name);
+                match rfd::FileDialog::new()
+                    .set_title("Save project")
+                    .set_file_name(name)
+                    .save_file()
+                {
+                    Some(p) => io::project_path(&p),
+                    None => return false,
+                }
+            }
+        };
+        if let Some(stem) = path.file_stem() {
+            self.session.project.name = stem.to_string_lossy().into_owned();
+        }
+        match io::save_project(&self.session.project, &path) {
+            Ok(()) => {
+                self.status = format!("Saved {}", path.display());
+                self.session.mark_saved(path);
+                true
+            }
+            Err(e) => {
+                self.status = format!("Couldn't save: {e:#}");
+                false
+            }
+        }
+    }
+
+    fn import_audio_dialog(&mut self) {
+        let Some(files) = rfd::FileDialog::new()
+            .set_title("Import audio")
+            .add_filter("Audio", &AUDIO_EXTENSIONS)
+            .pick_files()
+        else {
+            return;
+        };
+        self.import_files(files);
+    }
+
+    fn import_midi_dialog(&mut self) {
+        if let Some(file) = rfd::FileDialog::new()
+            .set_title("Import MIDI")
+            .add_filter("MIDI", &MIDI_EXTENSIONS)
+            .pick_file()
+        {
+            self.import_files(vec![file]);
+        }
+    }
+
+    /// Imports audio and MIDI files at the playhead and opens projects.
+    pub(crate) fn import_files(&mut self, files: Vec<PathBuf>) {
+        let at = self.position_beats();
+        let audio: Vec<PathBuf> = files
+            .iter()
+            .filter(|f| io::has_extension(f, &AUDIO_EXTENSIONS))
+            .cloned()
+            .collect();
+        let single_target = self.selected_track.filter(|id| {
+            audio.len() == 1
+                && self
+                    .session
+                    .project
+                    .track(*id)
+                    .is_some_and(|t| t.kind == TrackKind::Audio)
+        });
+        for file in &files {
+            if io::has_extension(file, &[PROJECT_EXTENSION]) || file.join("project.json").exists() {
+                self.guard_open(file.clone());
+                return;
+            }
+            if io::has_extension(file, &MIDI_EXTENSIONS) {
+                self.import_midi(file, at);
+            }
+        }
+        for path in audio {
+            let tx = self.loads.0.clone();
+            self.loading += 1;
+            std::thread::spawn(move || {
+                let result = io::decode_audio(&path).map_err(|e| format!("{e:#}"));
+                let _ = tx.send(Loaded {
+                    path,
+                    result,
+                    track: single_target,
+                    at,
+                });
+            });
+        }
+    }
+
+    fn guard_open(&mut self, path: PathBuf) {
+        if self.session.dirty {
+            self.status = "Save or discard your changes before opening another project".into();
+        } else {
+            self.open_path(&path);
+        }
+    }
+
+    fn import_midi(&mut self, path: &Path, at: f64) {
+        match io::import_midi(path) {
+            Ok(import) => {
+                let p = &mut self.session.project;
+                if p.end_beats() == 0.0 {
+                    if let Some(bpm) = import.bpm {
+                        p.bpm = bpm.clamp(20.0, 300.0);
+                    }
+                }
+                for (name, notes) in import.tracks {
+                    let length = notes.iter().map(|n| n.end()).fold(0.0, f64::max);
+                    let bar = p.beats_per_bar.max(1) as f64;
+                    let length = (length / bar).ceil().max(1.0) * bar;
+                    let track = p.add_track(TrackKind::Instrument);
+                    p.track_mut(track).unwrap().name = name.clone();
+                    if let Some(clip) = edit::add_midi_clip(p, track, at, length, notes) {
+                        p.clip_mut(clip).unwrap().name = name;
+                    }
+                }
+                self.status = format!("Imported {}", path.display());
+            }
+            Err(e) => self.status = format!("Couldn't import MIDI: {e:#}"),
+        }
+    }
+
+    fn receive_loads(&mut self) {
+        while let Ok(loaded) = self.loads.1.try_recv() {
+            self.loading = self.loading.saturating_sub(1);
+            let name = loaded
+                .path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match loaded.result {
+                Ok(data) => {
+                    let p = &mut self.session.project;
+                    let track = match loaded.track.filter(|t| p.track(*t).is_some()) {
+                        Some(t) => t,
+                        None => {
+                            let t = p.add_track(TrackKind::Audio);
+                            p.track_mut(t).unwrap().name = name.clone();
+                            t
+                        }
+                    };
+                    let source = edit::add_source(p, name.clone(), data);
+                    self.selected_clip = edit::add_audio_clip(p, track, source, loaded.at);
+                    self.selected_track = Some(track);
+                    self.status = format!("Imported {name}");
+                }
+                Err(e) => self.status = format!("Couldn't import {name}: {e}"),
+            }
+        }
+    }
+
+    fn start_export(&mut self) {
+        let Some(dialog) = &self.export else { return };
+        let p = &self.session.project;
+        let (start, end) = if dialog.loop_only {
+            (p.looping.start, p.looping.end)
+        } else {
+            (0.0, p.end_beats())
+        };
+        if end <= start {
+            self.status = "There is nothing to export".into();
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export mixdown")
+            .add_filter("WAV", &["wav"])
+            .set_file_name(format!("{}.wav", p.name))
+            .save_file()
+        else {
+            return;
+        };
+        let options = ExportOptions {
+            sample_rate: dialog.sample_rate,
+            format: dialog.format,
+            start,
+            end,
+            tail: dialog.tail,
+        };
+        let project = p.clone();
+        let progress = Arc::new(AtomicU32::new(0));
+        let (tx, rx) = mpsc::channel();
+        let report = progress.clone();
+        std::thread::spawn(move || {
+            let result = io::export_wav(&project, &path, &options, |f| {
+                report.store(f.to_bits(), Ordering::Relaxed)
+            })
+            .map(|()| path)
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(result);
+        });
+        self.export = None;
+        self.export_job = Some(ExportJob { progress, done: rx });
+    }
+
+    // Frame -------------------------------------------------------------------------------------
+
+    fn shortcuts(&mut self, ctx: &Context) {
+        use egui::Event;
+        let cmd = Modifiers::COMMAND;
+        let shift_cmd = Modifiers::COMMAND | Modifiers::SHIFT;
+        let consume =
+            |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
+        if consume(shift_cmd, Key::Z) {
+            self.redo();
+        }
+        if consume(cmd, Key::Z) {
+            self.undo();
+        }
+        if consume(shift_cmd, Key::S) {
+            self.save(true);
+        }
+        if consume(cmd, Key::S) {
+            self.save(false);
+        }
+        if consume(cmd, Key::O) {
+            self.guard(Pending::Open, ctx);
+        }
+        if consume(cmd, Key::N) {
+            self.guard(Pending::New, ctx);
+        }
+        if consume(cmd, Key::I) {
+            self.import_audio_dialog();
+        }
+        if consume(cmd, Key::E) {
+            self.open_export();
+        }
+        if consume(shift_cmd, Key::T) {
+            self.add_track(TrackKind::Instrument);
+        }
+        if consume(cmd, Key::T) {
+            self.add_track(TrackKind::Audio);
+        }
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        if consume(cmd, Key::D) {
+            self.duplicate_selection();
+        }
+        let (copy, paste) = ctx.input(|i| {
+            (
+                i.events.iter().any(|e| matches!(e, Event::Copy)),
+                i.events.iter().any(|e| matches!(e, Event::Paste(_))),
+            )
+        });
+        if copy {
+            self.copy_selection();
+        }
+        if paste {
+            self.paste();
+        }
+        let none = Modifiers::NONE;
+        if consume(none, Key::Space) {
+            self.toggle_play();
+        }
+        if consume(none, Key::R) {
+            self.toggle_record();
+        }
+        if consume(none, Key::Enter) || consume(none, Key::Home) {
+            self.seek_beats(0.0);
+            self.view.scroll_beats = 0.0;
+        }
+        if consume(none, Key::L) {
+            let l = &mut self.session.project.looping;
+            l.enabled = !l.enabled;
+        }
+        if consume(none, Key::K) {
+            self.session.project.metronome = !self.session.project.metronome;
+        }
+        if consume(none, Key::S) {
+            self.split_at_playhead();
+        }
+        if consume(none, Key::Delete) || consume(none, Key::Backspace) {
+            if let (Some(i), BottomTab::Editor, Some(clip)) =
+                (self.piano.selected_note, self.bottom, self.selected_clip)
+            {
+                editor::delete_note(self, clip, i);
+            } else {
+                self.delete_selection();
+            }
+        }
+        if consume(none, Key::Tab) {
+            self.show_bottom = true;
+            self.bottom = if self.bottom == BottomTab::Mixer {
+                BottomTab::Editor
+            } else {
+                BottomTab::Mixer
+            };
+        }
+        let step = self.snap_beats().max(0.25);
+        if consume(none, Key::ArrowLeft) {
+            self.seek_beats(self.position_beats() - step);
+        }
+        if consume(none, Key::ArrowRight) {
+            self.seek_beats(self.position_beats() + step);
+        }
+    }
+
+    pub(crate) fn open_export(&mut self) {
+        let rate = self.output.as_ref().map_or(48000, |o| o.sample_rate);
+        let rate = if [44100, 48000, 96000].contains(&rate) {
+            rate
+        } else {
+            48000
+        };
+        self.export = Some(ExportDialog {
+            sample_rate: rate,
+            format: WavFormat::Int24,
+            loop_only: false,
+            tail: 2.0,
+        });
+    }
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        egui::menu::bar(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button("New Project          ⌘N").clicked() {
+                    self.guard(Pending::New, &ctx);
+                    ui.close_menu();
+                }
+                if ui.button("New Demo Song").clicked() {
+                    self.guard(Pending::Demo, &ctx);
+                    ui.close_menu();
+                }
+                if ui.button("Open…                    ⌘O").clicked() {
+                    self.guard(Pending::Open, &ctx);
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Save                       ⌘S").clicked() {
+                    self.save(false);
+                    ui.close_menu();
+                }
+                if ui.button("Save As…               ⇧⌘S").clicked() {
+                    self.save(true);
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Import Audio…        ⌘I").clicked() {
+                    ui.close_menu();
+                    self.import_audio_dialog();
+                }
+                if ui.button("Import MIDI…").clicked() {
+                    ui.close_menu();
+                    self.import_midi_dialog();
+                }
+                if ui.button("Export Mixdown…    ⌘E").clicked() {
+                    ui.close_menu();
+                    self.open_export();
+                }
+                ui.separator();
+                if ui.button("Quit                       ⌘Q").clicked() {
+                    ui.close_menu();
+                    self.guard(Pending::Quit, &ctx);
+                }
+            });
+            ui.menu_button("Edit", |ui| {
+                if ui
+                    .add_enabled(
+                        self.session.can_undo(),
+                        egui::Button::new("Undo                ⌘Z"),
+                    )
+                    .clicked()
+                {
+                    self.undo();
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(
+                        self.session.can_redo(),
+                        egui::Button::new("Redo              ⇧⌘Z"),
+                    )
+                    .clicked()
+                {
+                    self.redo();
+                    ui.close_menu();
+                }
+                ui.separator();
+                let has_clip = self.selected_clip.is_some();
+                if ui
+                    .add_enabled(has_clip, egui::Button::new("Copy                ⌘C"))
+                    .clicked()
+                {
+                    self.copy_selection();
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(
+                        self.clipboard.is_some(),
+                        egui::Button::new("Paste               ⌘V"),
+                    )
+                    .clicked()
+                {
+                    self.paste();
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(has_clip, egui::Button::new("Duplicate         ⌘D"))
+                    .clicked()
+                {
+                    self.duplicate_selection();
+                    ui.close_menu();
+                }
+                if ui.button("Split at Playhead  S").clicked() {
+                    self.split_at_playhead();
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(has_clip, egui::Button::new("Delete               ⌫"))
+                    .clicked()
+                {
+                    self.delete_selection();
+                    ui.close_menu();
+                }
+            });
+            ui.menu_button("Track", |ui| {
+                if ui.button("New Audio Track            ⌘T").clicked() {
+                    self.add_track(TrackKind::Audio);
+                    ui.close_menu();
+                }
+                if ui.button("New Instrument Track   ⇧⌘T").clicked() {
+                    self.add_track(TrackKind::Instrument);
+                    ui.close_menu();
+                }
+                if let Some(id) = self.selected_track {
+                    ui.separator();
+                    if ui.button("Move Up").clicked() {
+                        edit::move_track(&mut self.session.project, id, -1);
+                        ui.close_menu();
+                    }
+                    if ui.button("Move Down").clicked() {
+                        edit::move_track(&mut self.session.project, id, 1);
+                        ui.close_menu();
+                    }
+                    if ui.button("Delete Track").clicked() {
+                        self.delete_track(id);
+                        ui.close_menu();
+                    }
+                }
+            });
+            ui.menu_button("View", |ui| {
+                if ui
+                    .selectable_label(
+                        self.show_bottom && self.bottom == BottomTab::Mixer,
+                        "Mixer      Tab",
+                    )
+                    .clicked()
+                {
+                    self.show_bottom = true;
+                    self.bottom = BottomTab::Mixer;
+                    ui.close_menu();
+                }
+                if ui
+                    .selectable_label(self.show_bottom && self.bottom == BottomTab::Editor, "Editor")
+                    .clicked()
+                {
+                    self.show_bottom = true;
+                    self.bottom = BottomTab::Editor;
+                    ui.close_menu();
+                }
+                if ui.checkbox(&mut self.show_bottom, "Show Bottom Panel").clicked() {
+                    ui.close_menu();
+                }
+                ui.checkbox(&mut self.view.follow, "Follow Playhead");
+            });
+            ui.menu_button("Help", |ui| {
+                ui.label(format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION")));
+                ui.separator();
+                for (k, v) in [
+                    ("Space", "Play / Stop"),
+                    ("R", "Record"),
+                    ("Return", "Go to start"),
+                    ("← →", "Move playhead"),
+                    ("S", "Split at playhead"),
+                    ("L / K", "Loop / Metronome"),
+                    ("⌘D, ⌘C, ⌘V", "Duplicate, copy, paste"),
+                    ("Tab", "Mixer / Editor"),
+                    ("⌘ + scroll", "Zoom"),
+                    ("⌥ while dragging", "Ignore the grid"),
+                    ("Shift-drag ruler", "Set loop"),
+                    ("Double-click lane", "New MIDI clip"),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([120.0, 16.0], egui::Label::new(egui::RichText::new(k).strong()));
+                        ui.label(v);
+                    });
+                }
+            });
+        });
+    }
+
+    fn dialogs(&mut self, ctx: &Context) {
+        if let Some(action) = self.pending {
+            let mut choice = None;
+            egui::Window::new("Unsaved changes")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label("Do you want to save the changes to this project?");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Save").clicked() {
+                            choice = Some(1);
+                        }
+                        if ui.button("Don't Save").clicked() {
+                            choice = Some(2);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            choice = Some(0);
+                        }
+                    });
+                });
+            match choice {
+                Some(1) => {
+                    self.pending = None;
+                    if self.save(false) {
+                        self.run_pending(action, ctx);
+                    }
+                }
+                Some(2) => {
+                    self.pending = None;
+                    self.session.dirty = false;
+                    self.run_pending(action, ctx);
+                }
+                Some(_) => self.pending = None,
+                None => {}
+            }
+        }
+
+        if self.export.is_some() {
+            let mut open = true;
+            let mut go = false;
+            let has_loop = self.session.project.looping.end > self.session.project.looping.start;
+            egui::Window::new("Export Mixdown")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    let d = self.export.as_mut().unwrap();
+                    egui::Grid::new("export")
+                        .num_columns(2)
+                        .spacing([12.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label("Sample rate");
+                            egui::ComboBox::from_id_salt("rate")
+                                .selected_text(format!("{} Hz", d.sample_rate))
+                                .show_ui(ui, |ui| {
+                                    for r in [44100, 48000, 96000] {
+                                        ui.selectable_value(&mut d.sample_rate, r, format!("{r} Hz"));
+                                    }
+                                });
+                            ui.end_row();
+                            ui.label("Format");
+                            egui::ComboBox::from_id_salt("format")
+                                .selected_text(d.format.label())
+                                .show_ui(ui, |ui| {
+                                    for f in WavFormat::ALL {
+                                        ui.selectable_value(&mut d.format, f, f.label());
+                                    }
+                                });
+                            ui.end_row();
+                            ui.label("Range");
+                            ui.horizontal(|ui| {
+                                ui.radio_value(&mut d.loop_only, false, "Whole song");
+                                ui.add_enabled_ui(has_loop, |ui| {
+                                    ui.radio_value(&mut d.loop_only, true, "Loop region")
+                                });
+                            });
+                            ui.end_row();
+                            ui.label("Tail");
+                            ui.add(egui::Slider::new(&mut d.tail, 0.0..=10.0).suffix(" s"));
+                            ui.end_row();
+                        });
+                    ui.add_space(8.0);
+                    if ui.button("Export WAV…").clicked() {
+                        go = true;
+                    }
+                });
+            if go {
+                self.start_export();
+            } else if !open {
+                self.export = None;
+            }
+        }
+
+        if let Some(job) = &self.export_job {
+            match job.done.try_recv() {
+                Ok(result) => {
+                    self.status = match result {
+                        Ok(path) => format!("Exported {}", path.display()),
+                        Err(e) => format!("Export failed: {e}"),
+                    };
+                    self.export_job = None;
+                }
+                Err(_) => {
+                    let progress = f32::from_bits(job.progress.load(Ordering::Relaxed));
+                    egui::Window::new("Exporting")
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                        .show(ctx, |ui| {
+                            ui.add(
+                                egui::ProgressBar::new(progress)
+                                    .show_percentage()
+                                    .desired_width(260.0),
+                            );
+                        });
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(&self.status).color(theme::TEXT_DIM).small());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let p = &self.session.project;
+                ui.label(
+                    egui::RichText::new(format!("{} tracks · {} sources", p.tracks.len(), p.sources.len()))
+                        .color(theme::TEXT_DIM)
+                        .small(),
+                );
+                if self.loading > 0 {
+                    ui.spinner();
+                    ui.label(egui::RichText::new("Importing…").small());
+                }
+            });
+        });
+    }
+
+    fn update_meters(&mut self) {
+        const DECAY: f32 = 0.86;
+        for v in self.track_meters.values_mut() {
+            v[0] *= DECAY;
+            v[1] *= DECAY;
+        }
+        self.master_meter = self.master_meter.map(|v| v * DECAY);
+        if let Some(o) = &self.output {
+            let (tracks, master) = o.meters.take();
+            for (id, peak) in tracks {
+                let slot = self.track_meters.entry(id).or_default();
+                slot[0] = slot[0].max(peak[0]);
+                slot[1] = slot[1].max(peak[1]);
+            }
+            self.master_meter = [
+                self.master_meter[0].max(master[0]),
+                self.master_meter[1].max(master[1]),
+            ];
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.session.dirty {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending = Some(Pending::Quit);
+        }
+        if let Some(rec) = &mut self.recording {
+            rec.recorder.drain();
+        }
+        self.receive_loads();
+        self.update_meters();
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.import_files(dropped);
+        }
+        if self.pending.is_none() && self.export.is_none() {
+            self.shortcuts(ctx);
+        }
+
+        egui::TopBottomPanel::top("menu").show(ctx, |ui| self.menu_bar(ui));
+        egui::TopBottomPanel::top("transport")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::PANEL)
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
+            )
+            .show(ctx, |ui| transport::show(self, ui));
+        egui::TopBottomPanel::bottom("status")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(egui::Margin::symmetric(10, 3)),
+            )
+            .show(ctx, |ui| self.status_bar(ui));
+        if self.show_bottom {
+            egui::TopBottomPanel::bottom("bottom")
+                .resizable(true)
+                .default_height(300.0)
+                .min_height(160.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::PANEL)
+                        .inner_margin(egui::Margin::same(6)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.bottom, BottomTab::Mixer, "Mixer");
+                        ui.selectable_value(&mut self.bottom, BottomTab::Editor, "Editor");
+                    });
+                    ui.separator();
+                    match self.bottom {
+                        BottomTab::Mixer => mixer::show(self, ui),
+                        BottomTab::Editor => editor::show(self, ui),
+                    }
+                });
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::BG))
+            .show(ctx, |ui| timeline::show(self, ui));
+
+        self.dialogs(ctx);
+
+        // One undo step per finished gesture.
+        let busy = ctx.input(|i| i.pointer.any_down()) || ctx.wants_keyboard_input();
+        if !busy {
+            self.session.commit();
+        }
+        if let Some(o) = &mut self.output {
+            o.publish(self.session.project.clone());
+        }
+        let title = self.session.title();
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+        if self.is_playing() || self.loading > 0 {
+            ctx.request_repaint();
+        } else if self.master_meter[0] > 0.001 || self.master_meter[1] > 0.001 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        }
+    }
+}
+
+/// Opens the main window. `open` is a project to open instead of the demo song.
+pub fn run(open: Option<PathBuf>) -> eframe::Result {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../packaging/icon.png")).ok();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(APP_NAME)
+        .with_inner_size([1360.0, 860.0])
+        .with_min_inner_size([960.0, 600.0])
+        .with_drag_and_drop(true);
+    if let Some(icon) = icon {
+        viewport = viewport.with_icon(icon);
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    eframe::run_native(
+        APP_NAME,
+        options,
+        Box::new(move |cc| Ok(Box::new(App::new(cc, open)))),
+    )
+}

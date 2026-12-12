@@ -1,0 +1,150 @@
+//! Editing, undo history and file I/O for Audio3ditor projects. Nothing here touches the GUI or the
+//! audio hardware.
+
+pub mod demo;
+pub mod edit;
+pub mod io;
+
+use std::path::PathBuf;
+
+use audio3ditor_types::Project;
+
+pub const APP_NAME: &str = "Audio3ditor";
+const HISTORY: usize = 200;
+
+/// The open project with its undo history and where it is saved.
+///
+/// Edits change `project` directly. `commit` turns whatever changed since the last commit into one
+/// undo step, so the UI commits when a gesture ends (the pointer is released and no text field is
+/// being edited) and a whole drag or slider movement undoes at once.
+pub struct Session {
+    pub project: Project,
+    pub path: Option<PathBuf>,
+    pub dirty: bool,
+    base: Project,
+    undo: Vec<Project>,
+    redo: Vec<Project>,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self::new(Project::default(), None)
+    }
+}
+
+/// Whether two projects are the same; audio data is compared by identity, as sources never change.
+pub fn same_project(a: &Project, b: &Project) -> bool {
+    a.tracks == b.tracks
+        && a.master == b.master
+        && a.bpm == b.bpm
+        && a.beats_per_bar == b.beats_per_bar
+        && a.looping == b.looping
+        && a.metronome == b.metronome
+        && a.name == b.name
+        && a.sources.len() == b.sources.len()
+        && a.sources.iter().zip(&b.sources).all(|((ia, sa), (ib, sb))| {
+            ia == ib && sa.name == sb.name && std::sync::Arc::ptr_eq(&sa.data, &sb.data)
+        })
+}
+
+impl Session {
+    pub fn new(project: Project, path: Option<PathBuf>) -> Self {
+        Self {
+            base: project.clone(),
+            project,
+            path,
+            dirty: false,
+            undo: Vec::new(),
+            redo: Vec::new(),
+        }
+    }
+
+    /// Records the changes since the last commit as one undo step. Returns whether there were any.
+    pub fn commit(&mut self) -> bool {
+        if same_project(&self.project, &self.base) {
+            return false;
+        }
+        self.undo
+            .push(std::mem::replace(&mut self.base, self.project.clone()));
+        if self.undo.len() > HISTORY {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.dirty = true;
+        true
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty() || !same_project(&self.project, &self.base)
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn undo(&mut self) -> bool {
+        self.commit();
+        let Some(previous) = self.undo.pop() else {
+            return false;
+        };
+        self.redo
+            .push(std::mem::replace(&mut self.project, previous.clone()));
+        self.base = previous;
+        self.dirty = true;
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        self.commit();
+        let Some(next) = self.redo.pop() else { return false };
+        self.undo.push(std::mem::replace(&mut self.base, next.clone()));
+        self.project = next;
+        self.dirty = true;
+        true
+    }
+
+    pub fn mark_saved(&mut self, path: PathBuf) {
+        self.commit();
+        self.path = Some(path);
+        self.dirty = false;
+    }
+
+    pub fn title(&self) -> String {
+        let name = self
+            .path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.project.name.clone());
+        format!("{}{name} — {APP_NAME}", if self.dirty { "• " } else { "" })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use audio3ditor_types::TrackKind;
+
+    use super::*;
+
+    #[test]
+    fn undo_and_redo() {
+        let mut s = Session::default();
+        assert!(!s.commit(), "nothing changed");
+        s.project.add_track(TrackKind::Audio);
+        assert!(s.commit());
+        s.project.add_track(TrackKind::Instrument);
+        assert!(s.dirty);
+        assert!(s.undo(), "undo commits pending changes first");
+        assert_eq!(s.project.tracks.len(), 1);
+        assert!(s.undo());
+        assert!(s.project.tracks.is_empty());
+        assert!(!s.undo());
+        assert!(s.redo());
+        assert_eq!(s.project.tracks.len(), 1);
+        s.project.bpm = 90.0;
+        s.commit();
+        assert!(!s.can_redo(), "a new change clears redo");
+        assert!(s.undo());
+        assert_eq!(s.project.bpm, 120.0);
+    }
+}
