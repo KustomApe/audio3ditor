@@ -4,7 +4,7 @@
     <p><strong>An audio editor and music production app (DAW) for macOS, written in Rust.</strong></p>
     <p>
         <a href="https://github.com/KustomApe/audio3ditor/releases/latest">Download</a> ·
-        <a href="./docs/guide.md">User guide (Japanese)</a> ·
+        <a href="./docs/guide.en.md">User guide</a> ·
         <a href="./docs/development.md">Development</a> ·
         <a href="./docs/releasing.md">Releasing</a>
     </p>
