@@ -8,6 +8,7 @@
         <a href="./docs/development.md">開発</a> ·
         <a href="./docs/releasing.md">リリース</a>
     </p>
+    <p><a href="./README.en.md">English</a> · 日本語</p>
 </div>
 
 ## できること

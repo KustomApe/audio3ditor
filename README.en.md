@@ -1,0 +1,48 @@
+<div align="center">
+    <img src="./packaging/icon.svg" alt="Audio3ditor icon" width="112" height="112">
+    <h1>Audio3ditor</h1>
+    <p><strong>An audio editor and music production app (DAW) for macOS, written in Rust.</strong></p>
+    <p>
+        <a href="https://github.com/KustomApe/audio3ditor/releases/latest">Download</a> ·
+        <a href="./docs/guide.md">User guide (Japanese)</a> ·
+        <a href="./docs/development.md">Development</a> ·
+        <a href="./docs/releasing.md">Releasing</a>
+    </p>
+    <p>English · <a href="./README.md">日本語</a></p>
+</div>
+
+## Features
+
+- **Multitrack editing**: any number of audio and instrument (MIDI) tracks. Move clips, including between tracks; trim either edge; split, duplicate, copy and paste. Snap to a grid from one bar to 1/32.
+- **Audio editing**: import WAV, AIFF, MP3, FLAC, Ogg, M4A (AAC or ALAC) and CAF. Waveform display, gain, fade in and out, normalize and reverse.
+- **Music production**: a piano roll for drawing, moving, resizing, quantizing and transposing notes. A built-in polyphonic synth with sine, triangle, saw and square waves, detune, ADSR and a resonant lowpass filter. MIDI file import.
+- **Mixer**: volume, pan, mute, solo and peak meters. Insert effects on tracks and the master: EQ, compressor, delay, reverb and distortion.
+- **Recording**: from a microphone or audio interface into an armed (R) audio track.
+- **Transport**: play and stop, loop region, metronome, tempo and time signature, playhead follow.
+- **Export**: WAV at 16 or 24-bit or 32-bit float, 44.1, 48 or 96 kHz, of the whole song or the loop region, with the reverb tail.
+- **Projects**: saved as a `.a3d` folder (`project.json` plus `audio/`). Undo and redo work per gesture.
+
+A demo song opens at launch, so you can press Space to play it straight away.
+
+## Install
+
+```sh
+brew install --cask KustomApe/tap/audio3ditor
+```
+
+You need a Mac with Apple silicon running macOS 13 Ventura or later. You can also install from the DMG or ZIP on the [latest release](https://github.com/KustomApe/audio3ditor/releases/latest).
+
+> Gatekeeper blocks builds that aren't signed with a Developer ID and notarized, saying the app can't be opened. If that happens, run `xattr -dr com.apple.quarantine /Applications/Audio3ditor.app`. Releases are signed and notarized once the signing secrets are set for the release workflow (see [Releasing](./docs/releasing.md)).
+
+## From source
+
+```sh
+cargo run --release            # run
+just check                     # fmt, clippy and tests
+just bundle                    # build target/bundle/Audio3ditor.app
+just package                   # ZIP, DMG and update.json in dist/
+```
+
+The layout follows [audio4nalyzer](https://github.com/KustomApe/audio4nalyzer): one crate per layer in `crates/`, Info.plist, the icon and the Homebrew cask in `packaging/`, and Nushell scripts in `scripts/`. See [Development](./docs/development.md) for details.
+
+[MIT License](./LICENSE)
