@@ -428,7 +428,7 @@ fn draw_grid(painter: &egui::Painter, geo: &Geometry, rect: Rect, bpb: f64) {
         if is_bar || sub < bpb {
             painter.line_segment(
                 [pos2(x, rect.top()), pos2(x, rect.bottom())],
-                Stroke::new(1.0, color),
+                Stroke::new(1.0_f32, color),
             );
         }
         b += sub;
@@ -456,7 +456,7 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
         let y = geo.lane(i).top();
         painter.line_segment(
             [pos2(geo.lanes.left(), y), pos2(geo.lanes.right(), y)],
-            Stroke::new(1.0, theme::BG),
+            Stroke::new(1.0_f32, theme::BG),
         );
     }
     if p.looping.enabled {
@@ -523,7 +523,7 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
                             ink,
                         );
                     }
-                    let fade = Stroke::new(1.0, theme::TEXT.gamma_multiply(0.7));
+                    let fade = Stroke::new(1.0_f32, theme::TEXT.gamma_multiply(0.7));
                     if a.fade_in > 0.0 {
                         let x = r.left() + (a.fade_in / secs_per_px) as f32;
                         content_painter
@@ -560,9 +560,9 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
                 }
             }
             let outline = if selected {
-                Stroke::new(1.5, theme::TEXT)
+                Stroke::new(1.5_f32, theme::TEXT)
             } else {
-                Stroke::new(1.0, color.gamma_multiply(0.6))
+                Stroke::new(1.0_f32, color.gamma_multiply(0.6))
             };
             painter.rect_stroke(r, CornerRadius::same(3), outline, StrokeKind::Inside);
         }
@@ -575,7 +575,7 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
             painter.rect_stroke(
                 r,
                 CornerRadius::same(3),
-                Stroke::new(1.0, theme::RECORD),
+                Stroke::new(1.0_f32, theme::RECORD),
                 StrokeKind::Inside,
             );
             painter.text(
@@ -628,7 +628,7 @@ fn draw_ruler(app: &App, ui: &Ui, geo: &Geometry) {
         let x = geo.x(bar * bpb);
         painter.line_segment(
             [pos2(x, geo.ruler.bottom() - 12.0), pos2(x, geo.ruler.bottom())],
-            Stroke::new(1.0, theme::TEXT_DIM),
+            Stroke::new(1.0_f32, theme::TEXT_DIM),
         );
         painter.text(
             pos2(x + 3.0, geo.ruler.bottom() - 8.0),
@@ -641,7 +641,7 @@ fn draw_ruler(app: &App, ui: &Ui, geo: &Geometry) {
     }
     painter.line_segment(
         [geo.ruler.left_bottom(), geo.ruler.right_bottom()],
-        Stroke::new(1.0, theme::BG),
+        Stroke::new(1.0_f32, theme::BG),
     );
 }
 
@@ -658,7 +658,7 @@ fn draw_playhead(app: &App, ui: &Ui, geo: &Geometry) {
     };
     painter.line_segment(
         [pos2(x, geo.ruler.top()), pos2(x, geo.lanes.bottom())],
-        Stroke::new(1.5, color),
+        Stroke::new(1.5_f32, color),
     );
     let top = geo.ruler.bottom() - 10.0;
     painter.add(egui::Shape::convex_polygon(
@@ -762,7 +762,7 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
         );
         painter.line_segment(
             [rect.left_bottom(), rect.right_bottom()],
-            Stroke::new(1.0, theme::BG),
+            Stroke::new(1.0_f32, theme::BG),
         );
         let kind = match track.kind {
             TrackKind::Audio => "AUDIO",

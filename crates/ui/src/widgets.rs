@@ -46,7 +46,7 @@ pub fn draw_meter(painter: &Painter, rect: Rect, peaks: [f32; 2]) {
     }
     // 0 dBFS mark.
     let zero = 60.0 / 66.0;
-    let stroke = Stroke::new(1.0, theme::TEXT_DIM.gamma_multiply(0.6));
+    let stroke = Stroke::new(1.0_f32, theme::TEXT_DIM.gamma_multiply(0.6));
     if vertical {
         let y = rect.bottom() - rect.height() * zero;
         painter.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], stroke);
@@ -81,7 +81,7 @@ pub fn toggle(ui: &mut Ui, rect: Rect, on: bool, label: &str, color: Color32, ti
     painter.rect_stroke(
         rect,
         CornerRadius::same(3),
-        Stroke::new(1.0, theme::BG),
+        Stroke::new(1.0_f32, theme::BG),
         StrokeKind::Inside,
     );
     painter.text(
@@ -138,7 +138,7 @@ pub fn knob(
             point(start + sweep * frac, 4.0),
             point(start + sweep * frac, radius - 4.0),
         ],
-        Stroke::new(2.0, theme::TEXT),
+        Stroke::new(2.0_f32, theme::TEXT),
     );
     painter.text(
         pos2(rect.center().x, rect.bottom() - 13.0),

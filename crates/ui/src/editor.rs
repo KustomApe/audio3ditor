@@ -237,7 +237,7 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
             pos2(rect.left(), rect.center().y),
             pos2(rect.right(), rect.center().y),
         ],
-        Stroke::new(1.0, theme::GRID_BEAT),
+        Stroke::new(1.0_f32, theme::GRID_BEAT),
     );
     let secs_per_px = a.length / rect.width() as f64;
     let peaks = app.peaks.get(source.id, &source.data);
@@ -251,7 +251,7 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
         db_to_gain(a.gain_db),
         color,
     );
-    let fade = Stroke::new(1.5, theme::TEXT.gamma_multiply(0.8));
+    let fade = Stroke::new(1.5_f32, theme::TEXT.gamma_multiply(0.8));
     if a.fade_in > 0.0 {
         let x = rect.left() + (a.fade_in / secs_per_px) as f32;
         painter.line_segment([rect.left_bottom(), pos2(x, rect.top())], fade);
@@ -265,7 +265,7 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
         let x = rect.left() + (local / secs_per_px) as f32;
         painter.line_segment(
             [pos2(x, rect.top()), pos2(x, rect.bottom())],
-            Stroke::new(1.5, theme::PLAYHEAD),
+            Stroke::new(1.5_f32, theme::PLAYHEAD),
         );
     }
 }
@@ -514,7 +514,7 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
         if pitch % 12 == 0 {
             painter.line_segment(
                 [row.left_bottom(), row.right_bottom()],
-                Stroke::new(1.0, theme::GRID_BAR),
+                Stroke::new(1.0_f32, theme::GRID_BAR),
             );
         }
     }
@@ -537,7 +537,7 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
         };
         painter.line_segment(
             [pos2(x, grid.top()), pos2(x, grid.bottom())],
-            Stroke::new(1.0, color),
+            Stroke::new(1.0_f32, color),
         );
         if (b / bpb).fract().abs() < 1e-9 {
             painter.text(
@@ -559,7 +559,7 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
         );
         painter.line_segment(
             [pos2(end_x, grid.top()), pos2(end_x, grid.bottom())],
-            Stroke::new(1.5, color),
+            Stroke::new(1.5_f32, color),
         );
     }
     for (i, n) in m.notes.iter().enumerate() {
@@ -571,9 +571,9 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
         painter.rect_filled(r, CornerRadius::same(2), color.gamma_multiply(alpha));
         let selected = app.piano.selected_note == Some(i);
         let stroke = if selected {
-            Stroke::new(1.5, theme::TEXT)
+            Stroke::new(1.5_f32, theme::TEXT)
         } else {
-            Stroke::new(1.0, Color32::from_black_alpha(120))
+            Stroke::new(1.0_f32, Color32::from_black_alpha(120))
         };
         painter.rect_stroke(r, CornerRadius::same(2), stroke, StrokeKind::Inside);
         if r.width() > 34.0 {
@@ -592,7 +592,7 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
         if x >= grid.left() && x <= grid.right() {
             painter.line_segment(
                 [pos2(x, grid.top()), pos2(x, grid.bottom())],
-                Stroke::new(1.5, theme::PLAYHEAD),
+                Stroke::new(1.5_f32, theme::PLAYHEAD),
             );
         }
     }

@@ -88,7 +88,7 @@ pub fn draw(
     let half = rect.height() * 0.48;
     let x0 = rect.left().max(visible.left()).floor() as i32;
     let x1 = rect.right().min(visible.right()).ceil() as i32;
-    let stroke = Stroke::new(1.0, color);
+    let stroke = Stroke::new(1.0_f32, color);
     for x in x0..x1 {
         let t = offset + (x as f64 - rect.left() as f64) * secs_per_px;
         let (lo, hi) = peaks.range(t * rate, (t + secs_per_px) * rate);
