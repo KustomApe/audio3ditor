@@ -14,6 +14,14 @@ cask "audio3ditor" do
 
   app "Audio3ditor.app"
 
+  # Releases without a Developer ID are ad-hoc signed and not notarised: let Gatekeeper open them.
+  postflight_steps do
+    run "/usr/bin/xattr",
+        args:           ["-dr", "com.apple.quarantine", "{{appdir}}/Audio3ditor.app"],
+        writable_paths: ["Audio3ditor.app"],
+        writable_base:  :appdir
+  end
+
   zap trash: [
     "~/Library/Application Support/Audio3ditor",
     "~/Library/Preferences/com.ask35.audio3ditor.plist",
