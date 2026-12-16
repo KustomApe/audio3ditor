@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use audio3ditor_types::{ClipKind, Id, MidiClip, PluginEngine, Project, Track, TrackKind, db_to_gain};
 
-use effects::{Biquad, Chain, FilterType};
+use effects::{Biquad, Chain, FilterType, Reverb};
 
 pub const MAX_BLOCK: usize = 512;
 
@@ -56,6 +56,8 @@ struct TrackState {
     filter: [Biquad; 2],
     mid: [Biquad; 2],
     chain: Chain,
+    /// The room around a drum kit.
+    room: Option<Reverb>,
 }
 
 pub struct Engine {
@@ -253,7 +255,19 @@ fn instrument_post(track: &Track, state: &mut TrackState, srf: f32, l: &mut [f32
                 }
             }
         }
-        Some(PluginEngine::Drums(_)) => {}
+        Some(PluginEngine::Drums(kit)) => {
+            let room = kit.room.clamp(0.0, 1.0);
+            if room <= 0.0 {
+                state.room = None;
+                return;
+            }
+            let reverb = state.room.get_or_insert_with(|| Reverb::new(srf));
+            for (a, b) in l.iter_mut().zip(r.iter_mut()) {
+                let (wl, wr) = reverb.process(*a, *b, 0.0, 0.85);
+                *a += wl * room;
+                *b += wr * room;
+            }
+        }
     }
 }
 
@@ -350,11 +364,15 @@ fn render_notes(
                     off = off.min(at + CHOKE_FADE);
                 }
                 let gain = velocity * db_to_gain(pad.gain_db + kit.gain_db) as f64;
+                let hit = drums::Hit {
+                    velocity,
+                    seed: note.start.to_bits() ^ ((note.pitch as u64) << 56),
+                };
                 let pan = pad.pan.clamp(-1.0, 1.0) as f64;
                 let (gl, gr) = (gain * (1.0 - pan).min(1.0), gain * (1.0 + pan).min(1.0));
                 for i in frame(on)..frame(off) {
                     let now = t0 + i as f64 / sr;
-                    let (a, b) = drums::voice(&pad.sound, now - on, sr);
+                    let (a, b) = drums::voice(&pad.sound, now - on, sr, hit);
                     let fade = choke.map_or(1.0, |at| (1.0 - (now - at) / CHOKE_FADE).clamp(0.0, 1.0));
                     l[i] += (a * gl * fade) as f32;
                     r[i] += (b * gr * fade) as f32;
@@ -533,6 +551,7 @@ mod tests {
         };
         DrumKit {
             gain_db: 0.0,
+            room: 0.0,
             pads: vec![hat(42, 0.1), hat(46, 1.5)],
         }
     }

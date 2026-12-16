@@ -6,7 +6,7 @@ A plugin is data, not code. Its manifest picks one of the engine modules built i
 
 | Engine   | Module                | What it plays                                                                                   |
 | -------- | --------------------- | ----------------------------------------------------------------------------------------------- |
-| `drums`  | `crates/dsp/src/drums.rs`  | One sound per MIDI note: synthesized kick, snare, tom, clap and metal (hats, cymbals), or WAV samples |
+| `drums`  | `crates/dsp/src/drums.rs`  | One sound per MIDI note: synthesized drum-machine or acoustic drums and cymbals, or WAV samples |
 | `guitar` | `crates/dsp/src/guitar.rs` | A plucked string (pick position, sustain, damping, palm mute) through an amp (drive, mid, cabinet)     |
 
 A track keeps a full copy of the plugin's settings, which you can edit in the Editor tab. Projects therefore keep playing synthesized plugins on machines that don't have the plugin installed. Only samples are loaded from the installed plugin. If a plugin is missing, its sample pads stay silent and the status bar names the plugin.
@@ -67,6 +67,10 @@ Each pad plays on one MIDI `note`. Use the General MIDI drum map (36 kick, 38 sn
 - `pan`: from -1 (left) to 1 (right)
 - `choke`: pads that share a non-zero group cut each other off, as when a closed hat stops an open one
 
+The kit also takes an optional `room`, from 0 to 1: how much of a small room's reverb to add, as when an acoustic kit is miked in a room.
+
+The `kick`, `snare`, `tom`, `clap` and `metal` sounds imitate drum machines. The `drum` and `cymbal` sounds imitate an acoustic kit: harder hits sound brighter, not only louder, and no two hits are exactly alike.
+
 | `type`   | Fields                                                                                  |
 | -------- | --------------------------------------------------------------------------------------- |
 | `kick`   | `start_hz`, `end_hz` (pitch sweep), `sweep` (s), `decay` (s to −60 dB), `click` (0–1), `drive` (≥1) |
@@ -74,6 +78,8 @@ Each pad plays on one MIDI `note`. Use the General MIDI drum map (36 kick, 38 sn
 | `tom`    | `hz`, `decay`                                                                           |
 | `clap`   | `decay`                                                                                 |
 | `metal`  | `tone_hz`, `decay`: six detuned square waves, as in analog hi-hats and cymbals          |
+| `drum`   | `hz` (head pitch), `decay`, and optional `bend` (pitch drop on a hard hit, as a fraction of `hz`), `overtones` (0–1), `attack` (stick or beater click, 0–1), `wires` (snare wires, 0–1), `wire_decay`. One model serves for kicks, snares and toms |
+| `cymbal` | `hz` (lowest partial), `decay`, and optional `bell` (0–1). Use a short decay for hi-hats and a long one for crashes and rides |
 | `sample` | `file`: a path inside the plugin, with `/` separators. WAV, AIFF, FLAC, MP3, Ogg or M4A |
 
 ### Guitar
