@@ -328,6 +328,10 @@ fn clip_menu(app: &mut App, ui: &mut Ui) {
         app.duplicate_selection();
         ui.close_menu();
     }
+    if ui.button("Export Clip…").clicked() {
+        crate::export::open(app, crate::export::What::Clip(id));
+        ui.close_menu();
+    }
     if is_audio {
         ui.separator();
         if ui.button("Normalize").clicked() {
@@ -709,6 +713,7 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     let mut select = None;
     let mut delete = None;
     let mut move_by = None;
+    let mut export = None;
     let count = app.session.project.tracks.len();
     for i in 0..count {
         let lane = geo.lane(i);
@@ -737,6 +742,10 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
             }
             if ui.button("Move Down").clicked() {
                 move_by = Some((track.id, 1));
+                ui.close_menu();
+            }
+            if ui.button("Export Track…").clicked() {
+                export = Some(track.id);
                 ui.close_menu();
             }
             ui.separator();
@@ -842,5 +851,9 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     }
     if let Some(id) = delete {
         app.delete_track(id);
+    }
+    if let Some(id) = export {
+        app.selected_track = Some(id);
+        crate::export::open(app, crate::export::What::Track(id));
     }
 }

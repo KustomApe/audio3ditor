@@ -38,6 +38,17 @@ Drum kits and guitar tones come as plugins. Download a `.a3dplugin` file from th
 
 A track saves its own copy of the settings, so a song still plays after you remove a plugin, except for pads that use samples. Reset goes back to the plugin's own settings. [Plugins](./plugins.md) describes the plugin format.
 
+## Exporting
+
+Open the Export window from the File menu, or from the right-click menu of a track name or a clip. It can write four things:
+
+- **Mixdown**: everything you hear, through the master bus, in one file.
+- **Stems**: one file per audible track, written to a folder you choose and named `Song - 01 Track.wav`. Every stem starts at zero and has the same length, so they line up when dropped into another DAW. Master effects and volume are left out. Files with the same names are overwritten.
+- **Track**: the selected track as it sounds when soloed.
+- **Clip**: only the selected clip, over its own length.
+
+Files are WAV or AIFF, at 16 or 24-bit or 32-bit float. **Normalize** scales the export so its loudest peak reaches the level you set, in dBFS. Stems all get the same gain, so the balance between tracks stays as mixed. **Dither** adds a faint noise before rounding to 16 or 24 bits, so quiet fades don't distort. The metronome is never exported.
+
 ## Recording
 
 Press R on an audio track to arm it, start recording with ⏺ or the R key, and stop with Space. With no armed track, Audio3ditor records into the selected audio track, or into a new track if none is selected. The first time, macOS asks for permission to use the microphone.
@@ -57,7 +68,7 @@ Press R on an audio track to arm it, start recording with ⏺ or the R key, and 
 | ⌘C / ⌘V / ⌘D | Copy / paste at the playhead / duplicate |
 | ⌘T / ⇧⌘T | Add an audio / instrument track |
 | ⌘N / ⌘O / ⌘S / ⇧⌘S | New / open / save / save as |
-| ⌘I / ⌘E | Import audio / export the mixdown |
+| ⌘I / ⌘E / ⇧⌘E | Import audio / export the mixdown / export stems |
 | Tab | Mixer / Editor |
 
 ## Project files

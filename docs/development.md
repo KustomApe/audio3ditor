@@ -16,7 +16,7 @@ just install                  # copy the bundle to /Applications
 | -------------- | ----------------------------------------------------------------------------------------------------- | ---------------------- |
 | `crates/types` | The project model: tracks, clips, notes, synth, plugin and effect settings, sources                  | None                   |
 | `crates/dsp`   | The mixing engine shared by playback and export: clip playback, synth, drum and guitar voices, effects, meters | types                  |
-| `crates/core`  | Editing operations, undo history (`Session`), audio/MIDI import, WAV export, project files, plugin install, demo song | types, dsp             |
+| `crates/core`  | Editing operations, undo history (`Session`), audio/MIDI import, WAV/AIFF export and stems, project files, plugin install, demo song | types, dsp             |
 | `crates/audio` | CoreAudio output and input through cpal: the realtime callback, transport and recorder               | types, dsp             |
 | `crates/ui`    | The egui window: transport, timeline, piano roll, clip editor, mixer, dialogs                         | all of the above       |
 | `src/`         | The binary: command-line handling and `audio3ditor_ui::run`                                           | ui                     |

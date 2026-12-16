@@ -1,5 +1,5 @@
 //! Reading and writing files: audio import (WAV, AIFF, MP3, FLAC, Ogg Vorbis, AAC/ALAC in M4A), MIDI
-//! import, WAV export and project bundles.
+//! import and project bundles. Rendering the mix to a file lives in [`crate::export`].
 //!
 //! A project is a folder ending in `.a3d` that holds `project.json` and an `audio/` folder with one
 //! 32-bit float WAV per source.
@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
-use audio3ditor_dsp::Engine;
 use audio3ditor_types::{AudioData, Note, Project};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
@@ -169,99 +168,15 @@ pub fn import_midi(path: &Path) -> Result<MidiImport> {
     Ok(MidiImport { bpm, tracks })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WavFormat {
-    Int16,
-    Int24,
-    Float32,
-}
-
-impl WavFormat {
-    pub const ALL: [WavFormat; 3] = [WavFormat::Int16, WavFormat::Int24, WavFormat::Float32];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            WavFormat::Int16 => "16-bit",
-            WavFormat::Int24 => "24-bit",
-            WavFormat::Float32 => "32-bit float",
-        }
-    }
-}
-
-fn wav_spec(sample_rate: u32, channels: u16, format: WavFormat) -> hound::WavSpec {
-    let (bits_per_sample, sample_format) = match format {
-        WavFormat::Int16 => (16, hound::SampleFormat::Int),
-        WavFormat::Int24 => (24, hound::SampleFormat::Int),
-        WavFormat::Float32 => (32, hound::SampleFormat::Float),
-    };
-    hound::WavSpec {
-        channels,
-        sample_rate,
-        bits_per_sample,
-        sample_format,
-    }
-}
-
-fn write_sample<W: std::io::Write + std::io::Seek>(
-    writer: &mut hound::WavWriter<W>,
-    v: f32,
-    format: WavFormat,
-) -> Result<()> {
-    let v = v.clamp(-1.0, 1.0);
-    match format {
-        WavFormat::Int16 => writer.write_sample((v * i16::MAX as f32) as i16)?,
-        WavFormat::Int24 => writer.write_sample((v * 8_388_607.0) as i32)?,
-        WavFormat::Float32 => writer.write_sample(v)?,
-    }
-    Ok(())
-}
-
-pub struct ExportOptions {
-    pub sample_rate: u32,
-    pub format: WavFormat,
-    /// Beats.
-    pub start: f64,
-    pub end: f64,
-    /// Seconds rendered past `end` for reverb and delay tails.
-    pub tail: f64,
-}
-
-/// Mixes the project down to a stereo WAV, reporting progress from 0 to 1.
-pub fn export_wav(
-    project: &Project,
-    path: &Path,
-    options: &ExportOptions,
-    mut progress: impl FnMut(f32),
-) -> Result<()> {
-    let spec = wav_spec(options.sample_rate, 2, options.format);
-    let mut writer = hound::WavWriter::create(path, spec)
-        .with_context(|| format!("couldn't create {}", path.display()))?;
-    let mut engine = Engine::new(options.sample_rate);
-    let start = project.beats_to_secs(options.start);
-    let end = project.beats_to_secs(options.end.max(options.start)) + options.tail.max(0.0);
-    let total = ((end - start) * options.sample_rate as f64).ceil() as usize;
-    const CHUNK: usize = 4096;
-    let (mut l, mut r) = (vec![0.0f32; CHUNK], vec![0.0f32; CHUNK]);
-    let mut done = 0;
-    while done < total {
-        let n = (total - done).min(CHUNK);
-        let t = start + done as f64 / options.sample_rate as f64;
-        engine.render(project, t, &mut l[..n], &mut r[..n], None);
-        for i in 0..n {
-            write_sample(&mut writer, l[i], options.format)?;
-            write_sample(&mut writer, r[i], options.format)?;
-        }
-        done += n;
-        progress(done as f32 / total.max(1) as f32);
-    }
-    writer.finalize()?;
-    Ok(())
-}
-
 fn write_source(path: &Path, data: &AudioData) -> Result<()> {
     let channels = data.channels.len().max(1) as u16;
-    let mut writer =
-        hound::WavWriter::create(path, wav_spec(data.sample_rate, channels, WavFormat::Float32))?;
+    let spec = hound::WavSpec {
+        channels,
+        sample_rate: data.sample_rate,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut writer = hound::WavWriter::create(path, spec)?;
     for i in 0..data.frames() {
         for ch in &data.channels {
             writer.write_sample(ch[i])?;
@@ -387,29 +302,6 @@ mod tests {
         let loaded = load_project(&path).unwrap();
         assert_eq!(loaded.tracks, p.tracks);
         assert_eq!(loaded.sources[&s].data.channels, p.sources[&s].data.channels);
-    }
-
-    #[test]
-    fn exports_the_mix() {
-        let dir = temp_dir("export");
-        let mut p = Project::default();
-        let t = p.add_track(TrackKind::Audio);
-        let s = edit::add_source(&mut p, "tone", tone(8000));
-        edit::add_audio_clip(&mut p, t, s, 0.0).unwrap();
-        let file = dir.join("mix.wav");
-        let options = ExportOptions {
-            sample_rate: 8000,
-            format: WavFormat::Int16,
-            start: 0.0,
-            end: p.end_beats(),
-            tail: 0.0,
-        };
-        let mut last = 0.0;
-        export_wav(&p, &file, &options, |f| last = f).unwrap();
-        assert_eq!(last, 1.0);
-        let reader = hound::WavReader::open(&file).unwrap();
-        assert_eq!(reader.spec().channels, 2);
-        assert_eq!(reader.duration(), 8000);
     }
 
     #[test]
