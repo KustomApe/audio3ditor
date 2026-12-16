@@ -2,6 +2,7 @@
 
 mod editor;
 mod mixer;
+mod plugins;
 mod theme;
 mod timeline;
 mod transport;
@@ -153,6 +154,7 @@ pub struct App {
     pending: Option<Pending>,
     allow_close: bool,
     title: String,
+    pub(crate) plugins: plugins::Library,
 }
 
 impl App {
@@ -206,6 +208,7 @@ impl App {
             pending: None,
             allow_close: false,
             title: String::new(),
+            plugins: plugins::Library::new(),
         };
         app.selected_track = app.session.project.tracks.first().map(|t| t.id);
         if let Some(path) = open {
@@ -515,10 +518,28 @@ impl App {
         } else {
             path
         };
+        if plugins::is_package(path) {
+            self.install_plugins(&[path.to_path_buf()]);
+            return;
+        }
         match io::load_project(dir) {
-            Ok(project) => {
+            Ok(mut project) => {
+                let problems = self
+                    .plugins
+                    .dir
+                    .as_deref()
+                    .map(|root| audio3ditor_core::plugins::load_project_samples(&mut project, root))
+                    .unwrap_or_default();
                 self.replace_session(Session::new(project, Some(dir.to_path_buf())));
-                self.status = format!("Opened {}", dir.display());
+                self.status = if problems.is_empty() {
+                    format!("Opened {}", dir.display())
+                } else {
+                    format!(
+                        "Opened {} · missing plugin samples: {}",
+                        dir.display(),
+                        problems.join("; ")
+                    )
+                };
             }
             Err(e) => self.status = format!("Couldn't open: {e:#}"),
         }
@@ -578,6 +599,11 @@ impl App {
 
     /// Imports audio and MIDI files at the playhead and opens projects.
     pub(crate) fn import_files(&mut self, files: Vec<PathBuf>) {
+        let (packages, files): (Vec<PathBuf>, Vec<PathBuf>) =
+            files.into_iter().partition(|f| plugins::is_package(f));
+        if !packages.is_empty() {
+            self.install_plugins(&packages);
+        }
         let at = self.position_beats();
         let audio: Vec<PathBuf> = files
             .iter()
@@ -967,6 +993,7 @@ impl App {
                     }
                 }
             });
+            plugins::menu(self, ui);
             ui.menu_button("View", |ui| {
                 if ui
                     .selectable_label(
@@ -1249,6 +1276,7 @@ impl eframe::App for App {
             .show(ctx, |ui| timeline::show(self, ui));
 
         self.dialogs(ctx);
+        plugins::manager(self, ctx);
 
         // One undo step per finished gesture.
         let busy = ctx.input(|i| i.pointer.any_down()) || ctx.wants_keyboard_input();

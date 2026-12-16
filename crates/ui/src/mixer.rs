@@ -26,10 +26,13 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             ui.painter().circle_filled(dot.center(), 5.0, color);
                             ui.label(RichText::new(&track.name).strong());
                             ui.label(
-                                RichText::new(if track.kind == TrackKind::Audio {
-                                    "audio"
-                                } else {
-                                    "synth"
+                                RichText::new(match (&track.kind, &track.plugin) {
+                                    (TrackKind::Audio, _) => "audio",
+                                    (_, None) => "synth",
+                                    (_, Some(p)) => match p.engine {
+                                        audio3ditor_types::PluginEngine::Drums(_) => "drums",
+                                        audio3ditor_types::PluginEngine::Guitar(_) => "guitar",
+                                    },
                                 })
                                 .small()
                                 .color(theme::TEXT_DIM),

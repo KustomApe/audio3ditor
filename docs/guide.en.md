@@ -29,6 +29,15 @@ Drop files on the window to import them: audio files, `.mid` files and `.a3d` pr
 
 Select a MIDI clip and open the Editor tab. Click an empty spot to add a note (drag to set its length), drag a note to move it, drag its right edge to change its length, and right-click or double-click it to delete it. Delete also removes the selected notes, and the Velocity field changes their velocity. The panel on the right adjusts the track's synth: drag a knob up or down, hold Shift for fine steps, and double-click to reset it.
 
+## Plugins
+
+Drum kits and guitar tones come as plugins. Download a `.a3dplugin` file from the website, then choose **Plugins ▸ Install Plugin…** or drop the file on the window to install it. The Plugins menu adds a new track that plays an installed plugin. To use a plugin on an existing instrument track, choose it under Instrument in the Editor tab.
+
+- **Drums**: each note plays a pad (kick, snare, hi-hat and so on), and the piano roll's keys show the pad names. The panel on the right sets each pad's level and pan.
+- **Guitar**: knobs set the pick position, sustain and palm muting, and the amp's drive, mid and cabinet.
+
+A track saves its own copy of the settings, so a song still plays after you remove a plugin, except for pads that use samples. Reset goes back to the plugin's own settings. [Plugins](./plugins.md) describes the plugin format.
+
 ## Recording
 
 Press R on an audio track to arm it, start recording with ⏺ or the R key, and stop with Space. With no armed track, Audio3ditor records into the selected audio track, or into a new track if none is selected. The first time, macOS asks for permission to use the microphone.

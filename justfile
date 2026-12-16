@@ -14,6 +14,10 @@ check:
     cargo clippy --workspace --all-targets --locked -- -D warnings
     cargo test --workspace --locked
 
+# Pack plugins/ into dist/plugins with an index.json for the download site (scripts/pack-plugins.nu)
+pack-plugins base_url="":
+    ./scripts/pack-plugins.nu --base-url "$1"
+
 # Build target/bundle/Audio3ditor.app (scripts/bundle.nu)
 bundle:
     ./scripts/bundle.nu

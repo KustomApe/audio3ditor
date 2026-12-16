@@ -4,10 +4,14 @@
 //! the grid when the tempo changes. Audio content (`AudioClip::offset`, `AudioClip::length`, fades)
 //! is in seconds, because recorded sound does not stretch with the tempo.
 
+mod instrument;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+
+pub use instrument::*;
 
 pub type Id = u64;
 
@@ -291,6 +295,9 @@ pub struct Track {
     pub effects: Vec<Effect>,
     #[serde(default)]
     pub synth: Synth,
+    /// The plugin that plays the track's MIDI instead of `synth`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<PluginInstance>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -436,6 +443,7 @@ impl Project {
             clips: Vec::new(),
             effects: Vec::new(),
             synth: Synth::default(),
+            plugin: None,
         });
         id
     }

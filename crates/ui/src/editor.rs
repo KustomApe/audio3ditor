@@ -8,7 +8,7 @@ use egui::{
     vec2,
 };
 
-use crate::{App, theme, waveform, widgets};
+use crate::{App, plugins, theme, waveform, widgets};
 
 const KEY_W: f32 = 46.0;
 const KEY_H: f32 = 12.0;
@@ -49,9 +49,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             piano_roll(app, &mut roll_ui, id);
             if let Some(t) = track {
                 let mut side_ui = ui.new_child(egui::UiBuilder::new().max_rect(side));
-                let track = &mut app.session.project.tracks[t];
-                side_ui.label(RichText::new(format!("{} · Instrument", track.name)).strong());
-                synth_panel(&mut side_ui, &mut track.synth);
+                let name = &app.session.project.tracks[t].name;
+                side_ui.label(RichText::new(format!("{name} · Instrument")).strong());
+                plugins::instrument_panel(app, &mut side_ui, t);
             }
         }
         Some((id, ClipKind::Audio(_))) => audio_editor(app, ui, id),
@@ -60,15 +60,16 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 app.session
                     .project
                     .tracks
-                    .iter_mut()
-                    .find(|t| t.id == id && t.kind == TrackKind::Instrument)
+                    .iter()
+                    .position(|t| t.id == id && t.kind == TrackKind::Instrument)
             });
-            if let Some(track) = track {
-                ui.label(RichText::new(format!("{} · Instrument", track.name)).strong());
+            if let Some(t) = track {
+                let name = &app.session.project.tracks[t].name;
+                ui.label(RichText::new(format!("{name} · Instrument")).strong());
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(300.0);
-                        synth_panel(ui, &mut track.synth);
+                        plugins::instrument_panel(app, ui, t);
                     });
                     ui.label(RichText::new("Double-click the track's lane to create a MIDI clip, then select it to edit its notes.").color(theme::TEXT_DIM));
                 });
@@ -328,10 +329,20 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
         edit::transpose_notes(&mut app.session.project, clip_id, transpose);
     }
 
+    // A drum kit names its pads on the keys, which need room for the names.
+    let pads: Vec<Option<String>> = {
+        let p = &app.session.project;
+        let track = p.find_clip(clip_id).map(|(t, _)| &p.tracks[t]);
+        (0..=127u8)
+            .map(|pitch| track.and_then(|t| plugins::pad_name(t, pitch)).map(str::to_owned))
+            .collect()
+    };
+    let drums = pads.iter().any(Option::is_some);
+    let key_w = if drums { KEY_W * 2.0 } else { KEY_W };
     let area = ui.available_rect_before_wrap();
     ui.allocate_rect(area, Sense::hover());
-    let keys = Rect::from_min_max(area.min, pos2(area.left() + KEY_W, area.bottom()));
-    let grid = Rect::from_min_max(pos2(area.left() + KEY_W, area.top()), area.max);
+    let keys = Rect::from_min_max(area.min, pos2(area.left() + key_w, area.bottom()));
+    let grid = Rect::from_min_max(pos2(area.left() + key_w, area.top()), area.max);
 
     let Some(clip) = app.session.project.clip(clip_id) else {
         return;
@@ -580,7 +591,9 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
             painter.text(
                 r.left_center() + vec2(3.0, 0.0),
                 Align2::LEFT_CENTER,
-                note_name(n.pitch),
+                pads[n.pitch as usize]
+                    .clone()
+                    .unwrap_or_else(|| note_name(n.pitch)),
                 FontId::proportional(9.0),
                 Color32::from_black_alpha(200),
             );
@@ -608,7 +621,7 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
         let black = matches!(pitch % 12, 1 | 3 | 6 | 8 | 10);
         let r = Rect::from_min_size(
             pos2(keys.left(), y),
-            vec2(if black { KEY_W * 0.62 } else { KEY_W }, KEY_H),
+            vec2(if black && !drums { KEY_W * 0.62 } else { key_w }, KEY_H),
         );
         kp.rect_filled(
             r.shrink2(vec2(0.0, 0.5)),
@@ -619,7 +632,19 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
                 Color32::from_gray(214)
             },
         );
-        if pitch % 12 == 0 {
+        if let Some(name) = &pads[pitch as usize] {
+            kp.text(
+                pos2(keys.left() + 4.0, y + KEY_H / 2.0),
+                Align2::LEFT_CENTER,
+                name,
+                FontId::proportional(9.0),
+                if black {
+                    Color32::from_gray(220)
+                } else {
+                    Color32::from_gray(30)
+                },
+            );
+        } else if pitch % 12 == 0 {
             kp.text(
                 pos2(keys.right() - 3.0, y + KEY_H / 2.0),
                 Align2::RIGHT_CENTER,

@@ -1,0 +1,20 @@
+{
+  "format": 1,
+  "id": "com.ask35.audio3ditor.clean-guitar",
+  "name": "Clean Guitar",
+  "version": "1.0.0",
+  "author": "Audio3ditor",
+  "description": "A bright, ringing clean electric guitar for chords and arpeggios.",
+  "engine": {
+    "type": "guitar",
+    "pick_position": 0.15,
+    "sustain": 4.0,
+    "damping": 0.35,
+    "mute": 0.0,
+    "release": 0.1,
+    "drive": 1.0,
+    "cabinet_hz": 7500,
+    "mid_db": -2.0,
+    "gain_db": -10.0
+  }
+}

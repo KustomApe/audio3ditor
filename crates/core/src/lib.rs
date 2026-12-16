@@ -4,6 +4,7 @@
 pub mod demo;
 pub mod edit;
 pub mod io;
+pub mod plugins;
 
 use std::path::PathBuf;
 

@@ -1,0 +1,27 @@
+{
+  "format": 1,
+  "id": "com.ask35.audio3ditor.analog-kit",
+  "name": "Analog Beat Kit",
+  "version": "1.0.0",
+  "author": "Audio3ditor",
+  "description": "A drum machine kit on the General MIDI drum notes: kick, snare, clap, hi-hats, toms and cymbals.",
+  "engine": {
+    "type": "drums",
+    "gain_db": -3.0,
+    "pads": [
+      { "note": 36, "name": "Kick", "sound": { "type": "kick", "start_hz": 170, "end_hz": 52, "sweep": 0.035, "decay": 0.45, "click": 0.35, "drive": 1.6 } },
+      { "note": 38, "name": "Snare", "sound": { "type": "snare", "tone_hz": 185, "tone_decay": 0.12, "noise_decay": 0.22, "snappy": 0.75 } },
+      { "note": 39, "name": "Clap", "pan": 0.1, "sound": { "type": "clap", "decay": 0.22 } },
+      { "note": 40, "name": "Snare 2", "sound": { "type": "snare", "tone_hz": 230, "tone_decay": 0.08, "noise_decay": 0.15, "snappy": 0.9 } },
+      { "note": 41, "name": "Low Tom", "pan": -0.3, "sound": { "type": "tom", "hz": 90, "decay": 0.45 } },
+      { "note": 42, "name": "Closed Hat", "gain_db": -6, "pan": 0.2, "choke": 1, "sound": { "type": "metal", "tone_hz": 330, "decay": 0.06 } },
+      { "note": 43, "name": "Floor Tom", "pan": -0.4, "sound": { "type": "tom", "hz": 75, "decay": 0.55 } },
+      { "note": 44, "name": "Pedal Hat", "gain_db": -8, "pan": 0.2, "choke": 1, "sound": { "type": "metal", "tone_hz": 330, "decay": 0.04 } },
+      { "note": 45, "name": "Mid Tom", "pan": -0.1, "sound": { "type": "tom", "hz": 120, "decay": 0.4 } },
+      { "note": 46, "name": "Open Hat", "gain_db": -7, "pan": 0.2, "choke": 1, "sound": { "type": "metal", "tone_hz": 330, "decay": 0.45 } },
+      { "note": 48, "name": "High Tom", "pan": 0.15, "sound": { "type": "tom", "hz": 160, "decay": 0.35 } },
+      { "note": 49, "name": "Crash", "gain_db": -9, "pan": -0.25, "sound": { "type": "metal", "tone_hz": 420, "decay": 1.8 } },
+      { "note": 51, "name": "Ride", "gain_db": -12, "pan": 0.3, "sound": { "type": "metal", "tone_hz": 520, "decay": 1.2 } }
+    ]
+  }
+}
