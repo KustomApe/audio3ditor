@@ -67,6 +67,7 @@ pub struct Engine {
     mix_l: Vec<f32>,
     mix_r: Vec<f32>,
     peaks: Vec<(Id, [f32; 2])>,
+    limit: bool,
 }
 
 impl Engine {
@@ -80,7 +81,14 @@ impl Engine {
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
             peaks: Vec::new(),
+            limit: true,
         }
+    }
+
+    /// Whether the master output is clamped to ±1 (the default). Offline export turns this off so
+    /// it can measure the true peak and apply its own gain before quantising.
+    pub fn set_limit(&mut self, limit: bool) {
+        self.limit = limit;
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -168,7 +176,7 @@ impl Engine {
             for (ch, buf) in [&mut self.mix_l, &mut self.mix_r].into_iter().enumerate() {
                 let v = buf[i] * gain;
                 peak[ch] = peak[ch].max(v.abs());
-                buf[i] = v.clamp(-1.0, 1.0);
+                buf[i] = if self.limit { v.clamp(-1.0, 1.0) } else { v };
             }
         }
         if let Some(meters) = meters {

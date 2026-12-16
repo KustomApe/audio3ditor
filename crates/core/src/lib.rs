@@ -3,6 +3,7 @@
 
 pub mod demo;
 pub mod edit;
+pub mod export;
 pub mod io;
 pub mod plugins;
 

@@ -1,0 +1,672 @@
+//! Offline rendering to audio files: the mixdown, one track or clip on its own, and stems.
+//!
+//! Every export renders through the same [`Engine`] as playback, with the metronome off. The
+//! engine's output limiter is turned off, so normalisation can measure the true peak (one extra
+//! rendering pass) and every overload is handled once, when samples are quantised.
+
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use audio3ditor_dsp::Engine;
+use audio3ditor_types::{Id, Project, db_to_gain};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileType {
+    Wav,
+    Aiff,
+}
+
+impl FileType {
+    pub const ALL: [FileType; 2] = [FileType::Wav, FileType::Aiff];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FileType::Wav => "WAV",
+            FileType::Aiff => "AIFF",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            FileType::Wav => "wav",
+            FileType::Aiff => "aiff",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleFormat {
+    Int16,
+    Int24,
+    Float32,
+}
+
+impl SampleFormat {
+    pub const ALL: [SampleFormat; 3] = [SampleFormat::Int16, SampleFormat::Int24, SampleFormat::Float32];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SampleFormat::Int16 => "16-bit",
+            SampleFormat::Int24 => "24-bit",
+            SampleFormat::Float32 => "32-bit float",
+        }
+    }
+
+    pub fn bits(self) -> u16 {
+        match self {
+            SampleFormat::Int16 => 16,
+            SampleFormat::Int24 => 24,
+            SampleFormat::Float32 => 32,
+        }
+    }
+
+    pub fn is_float(self) -> bool {
+        self == SampleFormat::Float32
+    }
+}
+
+/// What one exported file contains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// Everything that is audible, through the master bus.
+    Mix,
+    /// One track as it sounds when soloed.
+    Track(Id),
+    /// One clip on its track, as it sounds when soloed, over the clip's own span.
+    Clip(Id),
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportOptions {
+    pub sample_rate: u32,
+    pub file_type: FileType,
+    pub format: SampleFormat,
+    /// Beats. A clip target uses the clip's own span instead.
+    pub start: f64,
+    pub end: f64,
+    /// Seconds rendered past `end` for reverb and delay tails.
+    pub tail: f64,
+    /// Peak level in dBFS to scale the result to; `None` keeps the level as mixed. Stems share
+    /// one gain, so their balance is kept.
+    pub normalize: Option<f32>,
+    /// Adds triangular (TPDF) dither before rounding to 16 or 24 bits.
+    pub dither: bool,
+}
+
+impl ExportOptions {
+    fn pass(&self, project: Project, path: PathBuf, start: f64, end: f64) -> Pass {
+        let rate = self.sample_rate as f64;
+        let start = project.beats_to_secs(start);
+        let end = project.beats_to_secs(end).max(start) + self.tail.max(0.0);
+        Pass {
+            frames: ((end - start) * rate).ceil() as usize,
+            start,
+            project,
+            path,
+        }
+    }
+}
+
+/// Renders `target` to one stereo file, reporting progress from 0 to 1.
+pub fn export(
+    project: &Project,
+    target: Target,
+    path: &Path,
+    options: &ExportOptions,
+    progress: impl FnMut(f32),
+) -> Result<()> {
+    let mut p = offline(project);
+    let (start, end) = match target {
+        Target::Mix => (options.start, options.end),
+        Target::Track(id) => {
+            if p.track(id).is_none() {
+                bail!("the track no longer exists");
+            }
+            solo(&mut p, id);
+            (options.start, options.end)
+        }
+        Target::Clip(id) => {
+            let (t, c) = p.find_clip(id).context("the clip no longer exists")?;
+            let clip = p.tracks[t].clips[c].clone();
+            let track = &mut p.tracks[t];
+            track.clips.retain(|c| c.id == id);
+            let track = track.id;
+            solo(&mut p, track);
+            (clip.start, clip.end(p.bpm))
+        }
+    };
+    if end <= start {
+        bail!("there is nothing to export");
+    }
+    render(
+        &[options.pass(p, path.to_path_buf(), start, end)],
+        options,
+        progress,
+    )
+}
+
+/// The tracks that get a stem: those audible in the mix that have clips.
+pub fn stem_tracks(project: &Project) -> Vec<Id> {
+    let any_solo = project.any_solo();
+    project
+        .tracks
+        .iter()
+        .filter(|t| !t.mute && (!any_solo || t.solo) && !t.clips.is_empty())
+        .map(|t| t.id)
+        .collect()
+}
+
+/// Renders each of [`stem_tracks`] to its own file in `dir`, all over the same span so they line up
+/// at zero in another DAW. Stems include each track's instrument, effects, volume and pan but not
+/// the master bus, so together they add up to the mix before master effects. Returns the files
+/// written.
+pub fn export_stems(
+    project: &Project,
+    dir: &Path,
+    options: &ExportOptions,
+    progress: impl FnMut(f32),
+) -> Result<Vec<PathBuf>> {
+    let tracks = stem_tracks(project);
+    if tracks.is_empty() {
+        bail!("no audible track has clips");
+    }
+    if options.end <= options.start {
+        bail!("there is nothing to export");
+    }
+    let ext = options.file_type.extension();
+    let passes: Vec<Pass> = tracks
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| {
+            let mut p = offline(project);
+            p.master.effects.clear();
+            p.master.volume_db = 0.0;
+            solo(&mut p, id);
+            let name = p.track(id).map(|t| t.name.as_str()).unwrap_or_default();
+            let path = dir.join(stem_file_name(&project.name, i, name, ext));
+            options.pass(p, path, options.start, options.end)
+        })
+        .collect();
+    render(&passes, options, progress)?;
+    Ok(passes.into_iter().map(|p| p.path).collect())
+}
+
+/// `<song> - 01 <track>.<ext>`, with characters that can't appear in file names replaced.
+pub fn stem_file_name(song: &str, index: usize, track: &str, ext: &str) -> String {
+    format!(
+        "{} - {:02} {}.{ext}",
+        safe_name(song),
+        index + 1,
+        safe_name(track)
+    )
+}
+
+/// `name` with characters that can't appear in a file name replaced.
+pub fn safe_name(name: &str) -> String {
+    let name: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | ':' | '\\') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    match name.trim_start_matches('.') {
+        "" => "Untitled".into(),
+        s => s.into(),
+    }
+}
+
+/// A copy of the project for rendering offline.
+fn offline(project: &Project) -> Project {
+    let mut p = project.clone();
+    p.metronome = false;
+    p
+}
+
+/// Makes `id` the only audible track.
+fn solo(project: &mut Project, id: Id) {
+    for t in &mut project.tracks {
+        t.solo = t.id == id;
+        if t.id == id {
+            t.mute = false;
+        }
+    }
+}
+
+struct Pass {
+    project: Project,
+    /// Seconds.
+    start: f64,
+    frames: usize,
+    path: PathBuf,
+}
+
+fn render(passes: &[Pass], options: &ExportOptions, mut progress: impl FnMut(f32)) -> Result<()> {
+    let rate = options.sample_rate;
+    let frames: usize = passes.iter().map(|p| p.frames).sum();
+    let work = (frames * if options.normalize.is_some() { 2 } else { 1 }).max(1) as f64;
+    let mut done = 0usize;
+    let mut report = |n: usize| {
+        done += n;
+        progress((done as f64 / work).min(1.0) as f32);
+    };
+
+    let gain = match options.normalize {
+        Some(db) => {
+            let mut peak = 0.0f32;
+            for pass in passes {
+                render_pass(pass, rate, |l, r| {
+                    peak = l.iter().chain(r).fold(peak, |m, v| m.max(v.abs()));
+                    report(l.len());
+                    Ok(())
+                })?;
+            }
+            if peak > 0.0 { db_to_gain(db) / peak } else { 1.0 }
+        }
+        None => 1.0,
+    };
+
+    for pass in passes {
+        let mut out = Output::create(&pass.path, options, pass.frames)
+            .with_context(|| format!("couldn't create {}", pass.path.display()))?;
+        let mut q = Quantizer::new(options.format, options.dither);
+        render_pass(pass, rate, |l, r| {
+            for (&a, &b) in l.iter().zip(r) {
+                for v in [a * gain, b * gain] {
+                    let v = v.clamp(-1.0, 1.0);
+                    if options.format.is_float() {
+                        out.float(v)?;
+                    } else {
+                        out.int(q.int(v))?;
+                    }
+                }
+            }
+            report(l.len());
+            Ok(())
+        })
+        .and_then(|()| out.finish())
+        .with_context(|| format!("couldn't write {}", pass.path.display()))?;
+    }
+    progress(1.0);
+    Ok(())
+}
+
+fn render_pass(pass: &Pass, rate: u32, mut each: impl FnMut(&[f32], &[f32]) -> Result<()>) -> Result<()> {
+    const CHUNK: usize = 4096;
+    let mut engine = Engine::new(rate);
+    engine.set_limit(false);
+    let (mut l, mut r) = (vec![0.0f32; CHUNK], vec![0.0f32; CHUNK]);
+    let mut done = 0;
+    while done < pass.frames {
+        let n = (pass.frames - done).min(CHUNK);
+        let t = pass.start + done as f64 / rate as f64;
+        engine.render(&pass.project, t, &mut l[..n], &mut r[..n], None);
+        each(&l[..n], &r[..n])?;
+        done += n;
+    }
+    Ok(())
+}
+
+/// Rounds to integer samples, with optional TPDF dither of ±1 LSB from a fixed-seed generator, so
+/// the same export always gives the same file.
+struct Quantizer {
+    scale: f64,
+    dither: bool,
+    state: u64,
+}
+
+impl Quantizer {
+    fn new(format: SampleFormat, dither: bool) -> Self {
+        Self {
+            scale: (1u64 << (format.bits() - 1)) as f64,
+            dither,
+            state: 0x9E37_79B9_7F4A_7C15,
+        }
+    }
+
+    fn int(&mut self, v: f32) -> i32 {
+        let mut x = v as f64 * self.scale;
+        if self.dither {
+            x += self.uniform() + self.uniform() - 1.0;
+        }
+        x.round().clamp(-self.scale, self.scale - 1.0) as i32
+    }
+
+    fn uniform(&mut self) -> f64 {
+        // xorshift64*
+        self.state ^= self.state >> 12;
+        self.state ^= self.state << 25;
+        self.state ^= self.state >> 27;
+        let x = self.state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        (x >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+const CHANNELS: u16 = 2;
+
+enum Output {
+    Wav(hound::WavWriter<BufWriter<File>>, SampleFormat),
+    Aiff(BufWriter<File>, SampleFormat, u64),
+}
+
+impl Output {
+    fn create(path: &Path, options: &ExportOptions, frames: usize) -> Result<Self> {
+        let format = options.format;
+        Ok(match options.file_type {
+            FileType::Wav => {
+                let spec = hound::WavSpec {
+                    channels: CHANNELS,
+                    sample_rate: options.sample_rate,
+                    bits_per_sample: format.bits(),
+                    sample_format: if format.is_float() {
+                        hound::SampleFormat::Float
+                    } else {
+                        hound::SampleFormat::Int
+                    },
+                };
+                Output::Wav(hound::WavWriter::create(path, spec)?, format)
+            }
+            FileType::Aiff => {
+                let data = frames as u64 * CHANNELS as u64 * (format.bits() / 8) as u64;
+                let mut w = BufWriter::new(File::create(path)?);
+                aiff_header(&mut w, options.sample_rate, frames, format, data)?;
+                Output::Aiff(w, format, data)
+            }
+        })
+    }
+
+    fn int(&mut self, v: i32) -> Result<()> {
+        match self {
+            Output::Wav(w, SampleFormat::Int16) => w.write_sample(v as i16)?,
+            Output::Wav(w, _) => w.write_sample(v)?,
+            Output::Aiff(w, SampleFormat::Int16, _) => w.write_all(&(v as i16).to_be_bytes())?,
+            Output::Aiff(w, _, _) => w.write_all(&v.to_be_bytes()[1..])?,
+        }
+        Ok(())
+    }
+
+    fn float(&mut self, v: f32) -> Result<()> {
+        match self {
+            Output::Wav(w, _) => w.write_sample(v)?,
+            Output::Aiff(w, _, _) => w.write_all(&v.to_be_bytes())?,
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<()> {
+        match self {
+            Output::Wav(w, _) => w.finalize()?,
+            Output::Aiff(mut w, _, data) => {
+                if data % 2 == 1 {
+                    w.write_all(&[0])?;
+                }
+                w.flush()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Writes the AIFF chunks up to the sample data, which is `data` bytes long. 32-bit float needs
+/// AIFF-C with the `fl32` compression type.
+fn aiff_header(w: &mut impl Write, rate: u32, frames: usize, format: SampleFormat, data: u64) -> Result<()> {
+    let float = format.is_float();
+    // COMM: channels, frames, bits, rate; AIFF-C adds the type and a padded Pascal string.
+    let comm: u32 = if float { 18 + 4 + 10 } else { 18 };
+    let ssnd = 8 + data;
+    let form = 4 + if float { 12 } else { 0 } + 8 + comm as u64 + 8 + ssnd + data % 2;
+    if form > u32::MAX as u64 {
+        bail!("the file would be larger than AIFF's 4 GB limit");
+    }
+    w.write_all(b"FORM")?;
+    w.write_all(&(form as u32).to_be_bytes())?;
+    w.write_all(if float { b"AIFC" } else { b"AIFF" })?;
+    if float {
+        w.write_all(b"FVER")?;
+        w.write_all(&4u32.to_be_bytes())?;
+        w.write_all(&0xA280_5140u32.to_be_bytes())?;
+    }
+    w.write_all(b"COMM")?;
+    w.write_all(&comm.to_be_bytes())?;
+    w.write_all(&(CHANNELS as i16).to_be_bytes())?;
+    w.write_all(&(frames as u32).to_be_bytes())?;
+    w.write_all(&(format.bits() as i16).to_be_bytes())?;
+    w.write_all(&extended(rate))?;
+    if float {
+        w.write_all(b"fl32")?;
+        w.write_all(b"\x08Float 32\0")?;
+    }
+    w.write_all(b"SSND")?;
+    w.write_all(&(ssnd as u32).to_be_bytes())?;
+    w.write_all(&[0; 8])?; // offset and block size
+    Ok(())
+}
+
+/// The sample rate as an 80-bit IEEE extended float, as AIFF stores it.
+fn extended(rate: u32) -> [u8; 10] {
+    let mut out = [0; 10];
+    if rate == 0 {
+        return out;
+    }
+    let e = 31 - rate.leading_zeros();
+    out[..2].copy_from_slice(&((16383 + e) as u16).to_be_bytes());
+    out[2..].copy_from_slice(&((rate as u64) << (63 - e)).to_be_bytes());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use audio3ditor_types::{AudioData, EffectKind, TrackKind};
+
+    use super::*;
+    use crate::{edit, io};
+
+    const RATE: u32 = 8000;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("audio3ditor-test-export-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn tone(freq: f32, level: f32) -> AudioData {
+        let ch: Vec<f32> = (0..RATE)
+            .map(|i| (i as f32 * freq * std::f32::consts::TAU / RATE as f32).sin() * level)
+            .collect();
+        AudioData {
+            sample_rate: RATE,
+            channels: vec![ch.clone(), ch],
+        }
+    }
+
+    /// Two audio tracks, each with a one-second tone at beat 0, and a muted third.
+    fn song() -> (Project, [Id; 3]) {
+        let mut p = Project {
+            name: "My: Song".into(),
+            ..Default::default()
+        };
+        let mut ids = [0; 3];
+        for (i, (freq, level)) in [(220.0, 0.3), (330.0, 0.2), (440.0, 0.5)].into_iter().enumerate() {
+            let t = p.add_track(TrackKind::Audio);
+            let s = edit::add_source(&mut p, "tone", tone(freq, level));
+            edit::add_audio_clip(&mut p, t, s, 0.0).unwrap();
+            ids[i] = t;
+        }
+        p.track_mut(ids[2]).unwrap().mute = true;
+        (p, ids)
+    }
+
+    fn options(p: &Project, file_type: FileType, format: SampleFormat) -> ExportOptions {
+        ExportOptions {
+            sample_rate: RATE,
+            file_type,
+            format,
+            start: 0.0,
+            end: p.end_beats(),
+            tail: 0.0,
+            normalize: None,
+            dither: false,
+        }
+    }
+
+    fn peak(data: &AudioData) -> f32 {
+        data.channels.iter().flatten().fold(0.0, |m, v| m.max(v.abs()))
+    }
+
+    #[test]
+    fn exports_the_mix() {
+        let (p, _) = song();
+        let file = temp_dir("mix").join("mix.wav");
+        let mut last = 0.0;
+        let o = options(&p, FileType::Wav, SampleFormat::Int16);
+        export(&p, Target::Mix, &file, &o, |f| last = f).unwrap();
+        assert_eq!(last, 1.0);
+        let reader = hound::WavReader::open(&file).unwrap();
+        assert_eq!(reader.spec().channels, 2);
+        assert_eq!(reader.duration(), RATE);
+    }
+
+    #[test]
+    fn writes_aiff_that_reads_back() {
+        let (p, _) = song();
+        let dir = temp_dir("aiff");
+        let wav = dir.join("ref.wav");
+        export(
+            &p,
+            Target::Mix,
+            &wav,
+            &options(&p, FileType::Wav, SampleFormat::Float32),
+            |_| {},
+        )
+        .unwrap();
+        let reference = io::decode_audio(&wav).unwrap();
+        for format in SampleFormat::ALL {
+            let file = dir.join(format!("{}.aiff", format.bits()));
+            export(
+                &p,
+                Target::Mix,
+                &file,
+                &options(&p, FileType::Aiff, format),
+                |_| {},
+            )
+            .unwrap();
+            let data = io::decode_audio(&file).unwrap();
+            assert_eq!(data.sample_rate, RATE, "{format:?}");
+            assert_eq!(data.frames(), reference.frames(), "{format:?}");
+            let tolerance = if format.is_float() { 1e-7 } else { 1e-3 };
+            for (a, b) in data.channels[0].iter().zip(&reference.channels[0]) {
+                assert!((a - b).abs() < tolerance, "{format:?}: {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn encodes_the_aiff_sample_rate() {
+        assert_eq!(extended(44100), [0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(extended(48000), [0x40, 0x0E, 0xBB, 0x80, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn normalizes_to_the_target_peak() {
+        let (mut p, _) = song();
+        // Push the mix far over full scale: normalising must undo it, not clip it.
+        p.master.volume_db = 24.0;
+        let file = temp_dir("normalize").join("loud.wav");
+        let mut o = options(&p, FileType::Wav, SampleFormat::Float32);
+        o.normalize = Some(-1.0);
+        export(&p, Target::Mix, &file, &o, |_| {}).unwrap();
+        let data = io::decode_audio(&file).unwrap();
+        assert!((peak(&data) - db_to_gain(-1.0)).abs() < 1e-4, "{}", peak(&data));
+    }
+
+    #[test]
+    fn dithers_integer_formats_only_when_asked() {
+        let mut p = Project::default();
+        p.add_track(TrackKind::Audio);
+        let silent = |dither| {
+            let file = temp_dir(&format!("dither-{dither}")).join("silence.wav");
+            let mut o = options(&p, FileType::Wav, SampleFormat::Int16);
+            o.end = 4.0;
+            o.dither = dither;
+            export(&p, Target::Mix, &file, &o, |_| {}).unwrap();
+            hound::WavReader::open(&file)
+                .unwrap()
+                .into_samples::<i16>()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>()
+        };
+        assert!(silent(false).iter().all(|&v| v == 0));
+        let dithered = silent(true);
+        assert!(dithered.iter().all(|v| v.abs() <= 1));
+        assert!(dithered.iter().any(|&v| v != 0));
+    }
+
+    #[test]
+    fn exports_a_track_as_it_sounds_soloed() {
+        let (p, [a, b, _]) = song();
+        let dir = temp_dir("track");
+        let o = options(&p, FileType::Wav, SampleFormat::Float32);
+        export(&p, Target::Track(a), &dir.join("a.wav"), &o, |_| {}).unwrap();
+        let mut only_a = p.clone();
+        only_a.track_mut(b).unwrap().mute = true;
+        export(&only_a, Target::Mix, &dir.join("mix.wav"), &o, |_| {}).unwrap();
+        let track = io::decode_audio(&dir.join("a.wav")).unwrap();
+        let mix = io::decode_audio(&dir.join("mix.wav")).unwrap();
+        assert_eq!(track.channels, mix.channels);
+        assert!(peak(&track) > 0.1);
+    }
+
+    #[test]
+    fn exports_a_clip_over_its_own_span() {
+        let (mut p, [a, _, _]) = song();
+        let s = edit::add_source(&mut p, "late", tone(550.0, 0.4));
+        let clip = edit::add_audio_clip(&mut p, a, s, 8.0).unwrap();
+        let file = temp_dir("clip").join("clip.wav");
+        let o = options(&p, FileType::Wav, SampleFormat::Float32);
+        export(&p, Target::Clip(clip), &file, &o, |_| {}).unwrap();
+        let data = io::decode_audio(&file).unwrap();
+        // One second of audio, starting at the clip rather than at zero.
+        assert_eq!(data.frames(), RATE as usize);
+        assert!(peak(&data) > 0.3);
+        assert!(export(&p, Target::Clip(9999), &file, &o, |_| {}).is_err());
+    }
+
+    #[test]
+    fn exports_stems_without_the_master_bus() {
+        let (mut p, [a, b, _]) = song();
+        p.master.volume_db = -12.0;
+        p.master.effects.push(audio3ditor_types::Effect {
+            enabled: true,
+            kind: EffectKind::defaults()[0].clone(),
+        });
+        let dir = temp_dir("stems");
+        let o = options(&p, FileType::Aiff, SampleFormat::Float32);
+        let files = export_stems(&p, &dir, &o, |_| {}).unwrap();
+        // The muted track gets no stem.
+        assert_eq!(stem_tracks(&p), vec![a, b]);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].file_name().unwrap(), "My_ Song - 01 Audio 1.aiff");
+        let stems: Vec<AudioData> = files.iter().map(|f| io::decode_audio(f).unwrap()).collect();
+        assert_eq!(stems[0].frames(), stems[1].frames());
+        assert!((peak(&stems[0]) - 0.3).abs() < 0.01, "{}", peak(&stems[0]));
+        assert!((peak(&stems[1]) - 0.2).abs() < 0.01, "{}", peak(&stems[1]));
+    }
+
+    #[test]
+    fn makes_file_safe_names() {
+        assert_eq!(
+            stem_file_name("a/b", 0, " .hidden ", "wav"),
+            "a_b - 01 hidden.wav"
+        );
+        assert_eq!(stem_file_name("", 11, "Kick", "aiff"), "Untitled - 12 Kick.aiff");
+    }
+}

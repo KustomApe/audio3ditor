@@ -1,6 +1,7 @@
 //! The Audio3ditor window: transport, arrangement timeline, piano roll, clip editor and mixer.
 
 mod editor;
+mod export;
 mod mixer;
 mod plugins;
 mod theme;
@@ -11,14 +12,10 @@ mod widgets;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 
 use audio3ditor_audio::{Output, Recorder};
-use audio3ditor_core::io::{
-    self, AUDIO_EXTENSIONS, ExportOptions, MIDI_EXTENSIONS, PROJECT_EXTENSION, WavFormat,
-};
+use audio3ditor_core::io::{self, AUDIO_EXTENSIONS, MIDI_EXTENSIONS, PROJECT_EXTENSION};
 use audio3ditor_core::{APP_NAME, Session, demo, edit};
 use audio3ditor_types::{AudioData, Clip, ClipKind, Id, Project, TrackKind};
 use egui::{Context, Key, KeyboardShortcut, Modifiers};
@@ -96,18 +93,6 @@ struct Loaded {
     at: f64,
 }
 
-struct ExportJob {
-    progress: Arc<AtomicU32>,
-    done: mpsc::Receiver<Result<PathBuf, String>>,
-}
-
-pub struct ExportDialog {
-    pub sample_rate: u32,
-    pub format: WavFormat,
-    pub loop_only: bool,
-    pub tail: f64,
-}
-
 /// How the arrangement is scrolled and zoomed.
 pub struct TimelineView {
     pub px_per_beat: f32,
@@ -149,8 +134,7 @@ pub struct App {
     clipboard: Option<(Clip, Id)>,
     loads: (mpsc::Sender<Loaded>, mpsc::Receiver<Loaded>),
     loading: usize,
-    pub(crate) export: Option<ExportDialog>,
-    export_job: Option<ExportJob>,
+    pub(crate) export: export::Exporter,
     pending: Option<Pending>,
     allow_close: bool,
     title: String,
@@ -168,6 +152,7 @@ impl App {
             }
             Err(e) => (None, format!("Audio output unavailable: {e:#}")),
         };
+        let device_rate = output.as_ref().map(|o| o.sample_rate);
         let mut app = Self {
             session,
             output,
@@ -203,8 +188,7 @@ impl App {
             clipboard: None,
             loads: mpsc::channel(),
             loading: 0,
-            export: None,
-            export_job: None,
+            export: export::Exporter::new(device_rate),
             pending: None,
             allow_close: false,
             title: String::new(),
@@ -704,49 +688,6 @@ impl App {
         }
     }
 
-    fn start_export(&mut self) {
-        let Some(dialog) = &self.export else { return };
-        let p = &self.session.project;
-        let (start, end) = if dialog.loop_only {
-            (p.looping.start, p.looping.end)
-        } else {
-            (0.0, p.end_beats())
-        };
-        if end <= start {
-            self.status = "There is nothing to export".into();
-            return;
-        }
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("Export mixdown")
-            .add_filter("WAV", &["wav"])
-            .set_file_name(format!("{}.wav", p.name))
-            .save_file()
-        else {
-            return;
-        };
-        let options = ExportOptions {
-            sample_rate: dialog.sample_rate,
-            format: dialog.format,
-            start,
-            end,
-            tail: dialog.tail,
-        };
-        let project = p.clone();
-        let progress = Arc::new(AtomicU32::new(0));
-        let (tx, rx) = mpsc::channel();
-        let report = progress.clone();
-        std::thread::spawn(move || {
-            let result = io::export_wav(&project, &path, &options, |f| {
-                report.store(f.to_bits(), Ordering::Relaxed)
-            })
-            .map(|()| path)
-            .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(result);
-        });
-        self.export = None;
-        self.export_job = Some(ExportJob { progress, done: rx });
-    }
-
     // Frame -------------------------------------------------------------------------------------
 
     fn shortcuts(&mut self, ctx: &Context) {
@@ -776,8 +717,11 @@ impl App {
         if consume(cmd, Key::I) {
             self.import_audio_dialog();
         }
+        if consume(shift_cmd, Key::E) {
+            export::open(self, export::What::Stems);
+        }
         if consume(cmd, Key::E) {
-            self.open_export();
+            export::open(self, export::What::Mix);
         }
         if consume(shift_cmd, Key::T) {
             self.add_track(TrackKind::Instrument);
@@ -850,21 +794,6 @@ impl App {
         }
     }
 
-    pub(crate) fn open_export(&mut self) {
-        let rate = self.output.as_ref().map_or(48000, |o| o.sample_rate);
-        let rate = if [44100, 48000, 96000].contains(&rate) {
-            rate
-        } else {
-            48000
-        };
-        self.export = Some(ExportDialog {
-            sample_rate: rate,
-            format: WavFormat::Int24,
-            loop_only: false,
-            tail: 2.0,
-        });
-    }
-
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         egui::menu::bar(ui, |ui| {
@@ -901,7 +830,35 @@ impl App {
                 }
                 if ui.button("Export Mixdown…    ⌘E").clicked() {
                     ui.close_menu();
-                    self.open_export();
+                    export::open(self, export::What::Mix);
+                }
+                if ui.button("Export Stems…     ⇧⌘E").clicked() {
+                    ui.close_menu();
+                    export::open(self, export::What::Stems);
+                }
+                let track = self
+                    .selected_track
+                    .filter(|&id| self.session.project.track(id).is_some());
+                if ui
+                    .add_enabled(track.is_some(), egui::Button::new("Export Selected Track…"))
+                    .clicked()
+                {
+                    ui.close_menu();
+                    if let Some(id) = track {
+                        export::open(self, export::What::Track(id));
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        self.selected_clip.is_some(),
+                        egui::Button::new("Export Selected Clip…"),
+                    )
+                    .clicked()
+                {
+                    ui.close_menu();
+                    if let Some(id) = self.selected_clip {
+                        export::open(self, export::What::Clip(id));
+                    }
                 }
                 ui.separator();
                 if ui.button("Quit                       ⌘Q").clicked() {
@@ -1084,89 +1041,7 @@ impl App {
             }
         }
 
-        if self.export.is_some() {
-            let mut open = true;
-            let mut go = false;
-            let has_loop = self.session.project.looping.end > self.session.project.looping.start;
-            egui::Window::new("Export Mixdown")
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    let d = self.export.as_mut().unwrap();
-                    egui::Grid::new("export")
-                        .num_columns(2)
-                        .spacing([12.0, 8.0])
-                        .show(ui, |ui| {
-                            ui.label("Sample rate");
-                            egui::ComboBox::from_id_salt("rate")
-                                .selected_text(format!("{} Hz", d.sample_rate))
-                                .show_ui(ui, |ui| {
-                                    for r in [44100, 48000, 96000] {
-                                        ui.selectable_value(&mut d.sample_rate, r, format!("{r} Hz"));
-                                    }
-                                });
-                            ui.end_row();
-                            ui.label("Format");
-                            egui::ComboBox::from_id_salt("format")
-                                .selected_text(d.format.label())
-                                .show_ui(ui, |ui| {
-                                    for f in WavFormat::ALL {
-                                        ui.selectable_value(&mut d.format, f, f.label());
-                                    }
-                                });
-                            ui.end_row();
-                            ui.label("Range");
-                            ui.horizontal(|ui| {
-                                ui.radio_value(&mut d.loop_only, false, "Whole song");
-                                ui.add_enabled_ui(has_loop, |ui| {
-                                    ui.radio_value(&mut d.loop_only, true, "Loop region")
-                                });
-                            });
-                            ui.end_row();
-                            ui.label("Tail");
-                            ui.add(egui::Slider::new(&mut d.tail, 0.0..=10.0).suffix(" s"));
-                            ui.end_row();
-                        });
-                    ui.add_space(8.0);
-                    if ui.button("Export WAV…").clicked() {
-                        go = true;
-                    }
-                });
-            if go {
-                self.start_export();
-            } else if !open {
-                self.export = None;
-            }
-        }
-
-        if let Some(job) = &self.export_job {
-            match job.done.try_recv() {
-                Ok(result) => {
-                    self.status = match result {
-                        Ok(path) => format!("Exported {}", path.display()),
-                        Err(e) => format!("Export failed: {e}"),
-                    };
-                    self.export_job = None;
-                }
-                Err(_) => {
-                    let progress = f32::from_bits(job.progress.load(Ordering::Relaxed));
-                    egui::Window::new("Exporting")
-                        .collapsible(false)
-                        .resizable(false)
-                        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                        .show(ctx, |ui| {
-                            ui.add(
-                                egui::ProgressBar::new(progress)
-                                    .show_percentage()
-                                    .desired_width(260.0),
-                            );
-                        });
-                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
-                }
-            }
-        }
+        export::window(self, ctx);
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
@@ -1230,7 +1105,7 @@ impl eframe::App for App {
         if !dropped.is_empty() {
             self.import_files(dropped);
         }
-        if self.pending.is_none() && self.export.is_none() {
+        if self.pending.is_none() && !self.export.open {
             self.shortcuts(ctx);
         }
 

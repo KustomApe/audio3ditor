@@ -20,7 +20,7 @@
 - **Mixer**: volume, pan, mute, solo and peak meters. Insert effects on tracks and the master: EQ, compressor, delay, reverb and distortion.
 - **Recording**: from a microphone or audio interface into an armed (R) audio track.
 - **Transport**: play and stop, loop region, metronome, tempo and time signature, playhead follow.
-- **Export**: WAV at 16 or 24-bit or 32-bit float, 44.1, 48 or 96 kHz, of the whole song or the loop region, with the reverb tail.
+- **Export**: WAV or AIFF at 16 or 24-bit or 32-bit float, 44.1, 48 or 96 kHz. Export the mixdown, one stem per track, or just the selected track or clip, over the whole song or the loop region, with the reverb tail. Normalization and dither are optional.
 - **Projects**: saved as a `.a3d` folder (`project.json` plus `audio/`). Undo and redo work per gesture.
 
 A demo song opens at launch, so you can press Space to play it straight away.
