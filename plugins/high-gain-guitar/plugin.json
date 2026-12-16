@@ -1,0 +1,20 @@
+{
+  "format": 1,
+  "id": "com.ask35.audio3ditor.high-gain-guitar",
+  "name": "High-Gain Guitar",
+  "version": "1.0.0",
+  "author": "Audio3ditor",
+  "description": "A saturated lead and palm-muted riff tone. Turn Mute down for sustained leads.",
+  "engine": {
+    "type": "guitar",
+    "pick_position": 0.12,
+    "sustain": 2.5,
+    "damping": 0.5,
+    "mute": 0.35,
+    "release": 0.05,
+    "drive": 35.0,
+    "cabinet_hz": 3800,
+    "mid_db": 4.0,
+    "gain_db": -16.0
+  }
+}

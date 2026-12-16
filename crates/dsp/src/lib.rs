@@ -2,14 +2,16 @@
 //! synth, insert effects, volume, pan, solo/mute, the metronome and peak meters. The same engine
 //! drives realtime playback and offline export.
 
+pub mod drums;
 pub mod effects;
+pub mod guitar;
 pub mod synth;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use audio3ditor_types::{ClipKind, Id, Project, Track, TrackKind, db_to_gain};
+use audio3ditor_types::{ClipKind, Id, MidiClip, PluginEngine, Project, Track, TrackKind, db_to_gain};
 
 use effects::{Biquad, Chain, FilterType};
 
@@ -52,6 +54,7 @@ impl Meters {
 #[derive(Default)]
 struct TrackState {
     filter: [Biquad; 2],
+    mid: [Biquad; 2],
     chain: Chain,
 }
 
@@ -133,14 +136,7 @@ impl Engine {
             }
             render_clips(project, track, t0, sr, l, r);
             if track.kind == TrackKind::Instrument {
-                let synth = &track.synth;
-                for (ch, buf) in [&mut *l, &mut *r].into_iter().enumerate() {
-                    let f = &mut state.filter[ch];
-                    f.set(FilterType::LowPass, synth.cutoff_hz, synth.resonance, 0.0, srf);
-                    for x in buf.iter_mut() {
-                        *x = f.process(*x);
-                    }
-                }
+                instrument_post(track, state, srf, l, r);
             }
             state.chain.process(&track.effects, l, r, srf);
             let gain = db_to_gain(track.volume_db);
@@ -216,33 +212,144 @@ fn render_clips(project: &Project, track: &Track, t0: f64, sr: f64, l: &mut [f32
                 }
             }
             ClipKind::Midi(m) => {
-                if track.kind != TrackKind::Instrument {
-                    continue;
+                if track.kind == TrackKind::Instrument {
+                    render_notes(project, track, m, start, t0, sr, l, r);
                 }
+            }
+        }
+    }
+}
+
+/// The amp after a guitar, or the filter after the synth.
+fn instrument_post(track: &Track, state: &mut TrackState, srf: f32, l: &mut [f32], r: &mut [f32]) {
+    match track.plugin.as_ref().map(|p| &p.engine) {
+        None => {
+            let synth = &track.synth;
+            for (ch, buf) in [l, r].into_iter().enumerate() {
+                let f = &mut state.filter[ch];
+                f.set(FilterType::LowPass, synth.cutoff_hz, synth.resonance, 0.0, srf);
+                for x in buf.iter_mut() {
+                    *x = f.process(*x);
+                }
+            }
+        }
+        Some(PluginEngine::Guitar(g)) => {
+            let gain = db_to_gain(g.gain_db);
+            for (ch, buf) in [l, r].into_iter().enumerate() {
+                let mid = &mut state.mid[ch];
+                mid.set(FilterType::Peak, 800.0, 0.8, g.mid_db, srf);
+                let cab = &mut state.filter[ch];
+                cab.set(FilterType::LowPass, g.cabinet_hz, 0.9, 0.0, srf);
+                for x in buf.iter_mut() {
+                    *x = cab.process(mid.process(guitar::drive(*x, g.drive))) * gain;
+                }
+            }
+        }
+        Some(PluginEngine::Drums(_)) => {}
+    }
+}
+
+/// Seconds an instrument keeps sounding after a clip's last note ends.
+fn tail_secs(track: &Track) -> f64 {
+    match track.plugin.as_ref().map(|p| &p.engine) {
+        None => track.synth.release.max(0.001) as f64,
+        Some(PluginEngine::Guitar(g)) => guitar::release(g),
+        Some(PluginEngine::Drums(kit)) => kit
+            .pads
+            .iter()
+            .map(|p| drums::length(&p.sound))
+            .fold(0.0, f64::max),
+    }
+}
+
+/// Plays the notes of MIDI clip `m`, which starts `start` seconds into the timeline, through the
+/// track's synth or plugin.
+#[allow(clippy::too_many_arguments)]
+fn render_notes(
+    project: &Project,
+    track: &Track,
+    m: &MidiClip,
+    start: f64,
+    t0: f64,
+    sr: f64,
+    l: &mut [f32],
+    r: &mut [f32],
+) {
+    let n = l.len();
+    let t1 = t0 + n as f64 / sr;
+    let frame = |t: f64| (((t - t0) * sr - 1e-6).ceil().max(0.0) as usize).min(n);
+    let clip_end = start + project.beats_to_secs(m.length);
+    if clip_end + tail_secs(track) <= t0 || start >= t1 {
+        return;
+    }
+    let engine = track.plugin.as_ref().map(|p| &p.engine);
+    for note in &m.notes {
+        if note.start >= m.length || note.length <= 0.0 {
+            continue;
+        }
+        let on = start + project.beats_to_secs(note.start);
+        if on >= t1 {
+            continue;
+        }
+        let gate = project.beats_to_secs(note.length.min(m.length - note.start));
+        let velocity = note.velocity as f64 / 127.0;
+        match engine {
+            None => {
                 let synth = &track.synth;
-                let release = synth.release.max(0.001) as f64;
-                let level = db_to_gain(synth.gain_db) as f64;
-                let clip_end = start + project.beats_to_secs(m.length);
-                if clip_end + release <= t0 || start >= t1 {
+                let off = on + gate + synth.release.max(0.001) as f64;
+                if off <= t0 {
                     continue;
                 }
-                for note in &m.notes {
-                    if note.start >= m.length || note.length <= 0.0 {
-                        continue;
-                    }
-                    let on = start + project.beats_to_secs(note.start);
-                    let gate = project.beats_to_secs(note.length.min(m.length - note.start));
-                    let off = on + gate + release;
-                    if off <= t0 || on >= t1 {
-                        continue;
-                    }
-                    let velocity = note.velocity as f64 / 127.0;
-                    for i in frame(on)..frame(off) {
-                        let t = t0 + i as f64 / sr - on;
-                        let v = (synth::voice(synth, note.pitch, velocity, t, gate, sr) * level) as f32;
-                        l[i] += v;
-                        r[i] += v;
-                    }
+                let level = db_to_gain(synth.gain_db) as f64;
+                for i in frame(on)..frame(off) {
+                    let t = t0 + i as f64 / sr - on;
+                    let v = (synth::voice(synth, note.pitch, velocity, t, gate, sr) * level) as f32;
+                    l[i] += v;
+                    r[i] += v;
+                }
+            }
+            Some(PluginEngine::Guitar(g)) => {
+                let off = on + gate + guitar::release(g);
+                if off <= t0 {
+                    continue;
+                }
+                for i in frame(on)..frame(off) {
+                    let t = t0 + i as f64 / sr - on;
+                    let v = guitar::voice(g, note.pitch, velocity, t, gate, sr) as f32;
+                    l[i] += v;
+                    r[i] += v;
+                }
+            }
+            Some(PluginEngine::Drums(kit)) => {
+                let Some(pad) = kit.pad(note.pitch) else { continue };
+                let mut off = on + drums::length(&pad.sound);
+                if off <= t0 {
+                    continue;
+                }
+                // The next hit in the same choke group cuts this one off.
+                const CHOKE_FADE: f64 = 0.005;
+                let choke = (pad.choke != 0)
+                    .then(|| {
+                        m.notes
+                            .iter()
+                            .filter(|o| o.start > note.start && o.start < m.length)
+                            .filter(|o| kit.pad(o.pitch).is_some_and(|p| p.choke == pad.choke))
+                            .map(|o| start + project.beats_to_secs(o.start))
+                            .fold(f64::INFINITY, f64::min)
+                    })
+                    .filter(|at| at.is_finite());
+                if let Some(at) = choke {
+                    off = off.min(at + CHOKE_FADE);
+                }
+                let gain = velocity * db_to_gain(pad.gain_db + kit.gain_db) as f64;
+                let pan = pad.pan.clamp(-1.0, 1.0) as f64;
+                let (gl, gr) = (gain * (1.0 - pan).min(1.0), gain * (1.0 + pan).min(1.0));
+                for i in frame(on)..frame(off) {
+                    let now = t0 + i as f64 / sr;
+                    let (a, b) = drums::voice(&pad.sound, now - on, sr);
+                    let fade = choke.map_or(1.0, |at| (1.0 - (now - at) / CHOKE_FADE).clamp(0.0, 1.0));
+                    l[i] += (a * gl * fade) as f32;
+                    r[i] += (b * gr * fade) as f32;
                 }
             }
         }
@@ -279,7 +386,7 @@ fn add_metronome(project: &Project, t0: f64, sr: f64, l: &mut [f32], r: &mut [f3
 mod tests {
     use std::sync::Arc;
 
-    use audio3ditor_types::{AudioClip, AudioData, Clip, MidiClip, Note, Source};
+    use audio3ditor_types::{AudioClip, AudioData, Clip, DrumKit, DrumPad, DrumSound, Guitar, Note, Source};
 
     use super::*;
 
@@ -374,6 +481,105 @@ mod tests {
             l[24000..30000].iter().any(|v| v.abs() > 0.01),
             "sounds during the note"
         );
+    }
+
+    fn plugin_track(engine: PluginEngine, notes: Vec<Note>) -> Project {
+        let mut p = Project::default();
+        let t = p.add_track(TrackKind::Instrument);
+        let track = p.track_mut(t).unwrap();
+        track.plugin = Some(audio3ditor_types::PluginInstance {
+            id: "test".into(),
+            name: "Test".into(),
+            version: "1".into(),
+            engine,
+        });
+        track.clips.push(Clip {
+            id: 1,
+            name: "m".into(),
+            start: 0.0,
+            kind: ClipKind::Midi(MidiClip { length: 8.0, notes }),
+        });
+        p
+    }
+
+    fn note(pitch: u8, start: f64) -> Note {
+        Note {
+            pitch,
+            velocity: 127,
+            start,
+            length: 0.25,
+        }
+    }
+
+    fn hat_kit() -> DrumKit {
+        let hat = |note, decay| DrumPad {
+            note,
+            name: "Hat".into(),
+            gain_db: 0.0,
+            pan: 0.0,
+            choke: 1,
+            sound: DrumSound::Metal {
+                tone_hz: 300.0,
+                decay,
+            },
+        };
+        DrumKit {
+            gain_db: 0.0,
+            pads: vec![hat(42, 0.1), hat(46, 1.5)],
+        }
+    }
+
+    #[test]
+    fn plays_drum_pads_and_chokes_open_hats() {
+        // At 120 BPM a beat is 0.5 s: the open hat at beat 0 is choked by the closed hat at beat 1.
+        let p = plugin_track(
+            PluginEngine::Drums(hat_kit()),
+            vec![note(46, 0.0), note(42, 1.0), note(60, 2.0)],
+        );
+        let mut e = Engine::new(8000);
+        let (mut l, mut r) = (vec![0.0; 16000], vec![0.0; 16000]);
+        e.render(&p, 0.0, &mut l, &mut r, None);
+        assert!(l[100..2000].iter().any(|v| v.abs() > 0.05), "the open hat sounds");
+        assert!(
+            l[3800..3990].iter().any(|v| v.abs() > 0.01),
+            "and rings until choked"
+        );
+        assert!(
+            l[4000 + 800 + 40..8000].iter().all(|v| v.abs() < 1e-3),
+            "both have stopped once the closed hat fades"
+        );
+        assert!(
+            l[8000..].iter().all(|v| *v == 0.0),
+            "a note without a pad is silent"
+        );
+    }
+
+    #[test]
+    fn renders_guitar_through_the_amp() {
+        let clean = plugin_track(
+            PluginEngine::Guitar(Guitar::default()),
+            vec![Note {
+                velocity: 40,
+                ..note(40, 0.0)
+            }],
+        );
+        let mut driven = clean.clone();
+        if let Some(plugin) = &mut driven.tracks[0].plugin {
+            plugin.engine = PluginEngine::Guitar(Guitar {
+                drive: 30.0,
+                ..Guitar::default()
+            });
+        }
+        let peak = |p: &Project| {
+            let mut e = Engine::new(48000);
+            let (mut l, mut r) = (vec![0.0; 9600], vec![0.0; 9600]);
+            e.render(p, 0.0, &mut l, &mut r, None);
+            assert_eq!(l, r);
+            l.iter().fold(0.0f32, |a, v| a.max(v.abs()))
+        };
+        let (a, b) = (peak(&clean), peak(&driven));
+        assert!(a > 0.01, "{a}");
+        assert!(b > 1.5 * a, "drive brings a soft pick up: {b} > {a}");
     }
 
     #[test]

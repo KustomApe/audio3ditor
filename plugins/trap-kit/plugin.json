@@ -1,0 +1,21 @@
+{
+  "format": 1,
+  "id": "com.ask35.audio3ditor.trap-kit",
+  "name": "808 Trap Kit",
+  "version": "1.0.0",
+  "author": "Audio3ditor",
+  "description": "A long, distorted 808 kick, a tight snare and clap, and crisp hats for trap and hip-hop beats.",
+  "engine": {
+    "type": "drums",
+    "gain_db": -3.0,
+    "pads": [
+      { "note": 36, "name": "808 Kick", "sound": { "type": "kick", "start_hz": 130, "end_hz": 45, "sweep": 0.06, "decay": 1.6, "click": 0.2, "drive": 3.0 } },
+      { "note": 37, "name": "Rim", "gain_db": -6, "sound": { "type": "tom", "hz": 480, "decay": 0.05 } },
+      { "note": 38, "name": "Snare", "sound": { "type": "snare", "tone_hz": 210, "tone_decay": 0.09, "noise_decay": 0.18, "snappy": 1.0 } },
+      { "note": 39, "name": "Clap", "sound": { "type": "clap", "decay": 0.3 } },
+      { "note": 42, "name": "Closed Hat", "gain_db": -7, "pan": 0.15, "choke": 1, "sound": { "type": "metal", "tone_hz": 380, "decay": 0.04 } },
+      { "note": 46, "name": "Open Hat", "gain_db": -8, "pan": 0.15, "choke": 1, "sound": { "type": "metal", "tone_hz": 380, "decay": 0.35 } },
+      { "note": 49, "name": "Crash", "gain_db": -10, "pan": -0.2, "sound": { "type": "metal", "tone_hz": 450, "decay": 2.2 } }
+    ]
+  }
+}

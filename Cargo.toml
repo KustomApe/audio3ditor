@@ -28,6 +28,7 @@ symphonia = { version = "0.5", features = ["all"] }
 hound = "3.5"
 midly = "0.5"
 rfd = "0.15"
+zip = { version = "7.3", default-features = false, features = ["deflate"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

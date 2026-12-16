@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use audio3ditor_types::{
-    AudioClip, AudioData, Clip, ClipKind, Id, MidiClip, Note, Project, Source, TrackKind, gain_to_db,
+    AudioClip, AudioData, Clip, ClipKind, Id, MidiClip, Note, PluginInstance, Project, Source, TrackKind,
+    gain_to_db,
 };
 
 /// The shortest a clip may be trimmed to, in beats.
@@ -321,6 +322,33 @@ pub fn transpose_notes(project: &mut Project, clip: Id, semitones: i32) {
             n.pitch = (n.pitch as i32 + semitones).clamp(0, 127) as u8;
         }
     }
+}
+
+/// Plays instrument track `track` with `plugin`, or with the built-in synth when `None`. A track
+/// still named after its old instrument takes the new one's name.
+pub fn set_plugin(project: &mut Project, track: Id, plugin: Option<PluginInstance>) -> bool {
+    let Some(t) = project.track_mut(track) else {
+        return false;
+    };
+    if t.kind != TrackKind::Instrument {
+        return false;
+    }
+    let old_name = t.plugin.as_ref().map(|p| p.name.clone());
+    let auto_named = old_name.as_deref() == Some(t.name.as_str()) || t.name.starts_with("Synth ");
+    if auto_named {
+        if let Some(p) = &plugin {
+            t.name = p.name.clone();
+        }
+    }
+    t.plugin = plugin;
+    true
+}
+
+/// Adds an instrument track played by `plugin`.
+pub fn add_plugin_track(project: &mut Project, plugin: PluginInstance) -> Id {
+    let id = project.add_track(TrackKind::Instrument);
+    set_plugin(project, id, Some(plugin));
+    id
 }
 
 pub fn delete_track(project: &mut Project, track: Id) {

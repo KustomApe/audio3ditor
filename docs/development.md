@@ -14,9 +14,9 @@ just install                  # copy the bundle to /Applications
 
 | Location       | What belongs here                                                                                     | Workspace dependencies |
 | -------------- | ----------------------------------------------------------------------------------------------------- | ---------------------- |
-| `crates/types` | The project model: tracks, clips, notes, synth and effect settings, sources                          | None                   |
-| `crates/dsp`   | The mixing engine shared by playback and export: clip playback, synth voices, effects, meters         | types                  |
-| `crates/core`  | Editing operations, undo history (`Session`), audio/MIDI import, WAV export, project files, demo song | types, dsp             |
+| `crates/types` | The project model: tracks, clips, notes, synth, plugin and effect settings, sources                  | None                   |
+| `crates/dsp`   | The mixing engine shared by playback and export: clip playback, synth, drum and guitar voices, effects, meters | types                  |
+| `crates/core`  | Editing operations, undo history (`Session`), audio/MIDI import, WAV export, project files, plugin install, demo song | types, dsp             |
 | `crates/audio` | CoreAudio output and input through cpal: the realtime callback, transport and recorder               | types, dsp             |
 | `crates/ui`    | The egui window: transport, timeline, piano roll, clip editor, mixer, dialogs                         | all of the above       |
 | `src/`         | The binary: command-line handling and `audio3ditor_ui::run`                                           | ui                     |
@@ -26,6 +26,8 @@ Timeline positions are in beats so clips stay on the grid when the tempo changes
 Edits change `Session::project` directly. At the end of each frame, when no pointer button is held and no text field has focus, the UI calls `Session::commit`, which records whatever changed as one undo step, so a whole drag or knob turn undoes at once.
 
 The synth is stateless per sample (each voice is a function of the time since its note began), so playback can start anywhere and export renders exactly what playback plays. Filters, delays and reverbs keep their state per track in the engine and are reset when playback starts.
+
+Instrument plugins are data packages that drive the engine modules in dsp; see [Plugins](plugins.md).
 
 Put pure logic in types, dsp or core with unit tests; keep egui out of them, and keep cpal in audio.
 
