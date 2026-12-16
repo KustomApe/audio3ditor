@@ -1,0 +1,37 @@
+{
+  "format": 1,
+  "id": "com.ask35.audio3ditor.rock-kit",
+  "name": "Rock Kit",
+  "version": "1.0.0",
+  "author": "Audio3ditor",
+  "description": "A punchy band kit spread across the stereo field, covering the full General MIDI drum map from Kick 2 to Crash 2, so imported MIDI drum parts play every hit.",
+  "engine": {
+    "type": "drums",
+    "gain_db": -3.0,
+    "pads": [
+      { "note": 35, "name": "Kick 2", "sound": { "type": "kick", "start_hz": 120, "end_hz": 55, "sweep": 0.02, "decay": 0.35, "click": 0.6, "drive": 1.3 } },
+      { "note": 36, "name": "Kick", "sound": { "type": "kick", "start_hz": 140, "end_hz": 60, "sweep": 0.025, "decay": 0.3, "click": 0.7, "drive": 1.8 } },
+      { "note": 37, "name": "Side Stick", "gain_db": -6, "sound": { "type": "tom", "hz": 620, "decay": 0.04 } },
+      { "note": 38, "name": "Snare", "sound": { "type": "snare", "tone_hz": 200, "tone_decay": 0.15, "noise_decay": 0.3, "snappy": 0.85 } },
+      { "note": 39, "name": "Clap", "gain_db": -3, "pan": 0.1, "sound": { "type": "clap", "decay": 0.25 } },
+      { "note": 40, "name": "Rimshot", "sound": { "type": "snare", "tone_hz": 240, "tone_decay": 0.1, "noise_decay": 0.25, "snappy": 1.0 } },
+      { "note": 41, "name": "Low Floor Tom", "pan": -0.45, "sound": { "type": "tom", "hz": 80, "decay": 0.7 } },
+      { "note": 42, "name": "Closed Hat", "gain_db": -7, "pan": 0.25, "choke": 1, "sound": { "type": "metal", "tone_hz": 360, "decay": 0.05 } },
+      { "note": 43, "name": "High Floor Tom", "pan": -0.35, "sound": { "type": "tom", "hz": 95, "decay": 0.65 } },
+      { "note": 44, "name": "Pedal Hat", "gain_db": -9, "pan": 0.25, "choke": 1, "sound": { "type": "metal", "tone_hz": 360, "decay": 0.035 } },
+      { "note": 45, "name": "Low Tom", "pan": -0.15, "sound": { "type": "tom", "hz": 115, "decay": 0.55 } },
+      { "note": 46, "name": "Open Hat", "gain_db": -8, "pan": 0.25, "choke": 1, "sound": { "type": "metal", "tone_hz": 360, "decay": 0.5 } },
+      { "note": 47, "name": "Low-Mid Tom", "sound": { "type": "tom", "hz": 135, "decay": 0.5 } },
+      { "note": 48, "name": "Hi-Mid Tom", "pan": 0.15, "sound": { "type": "tom", "hz": 160, "decay": 0.45 } },
+      { "note": 49, "name": "Crash", "gain_db": -9, "pan": -0.3, "sound": { "type": "metal", "tone_hz": 400, "decay": 2.2 } },
+      { "note": 50, "name": "High Tom", "pan": 0.3, "sound": { "type": "tom", "hz": 190, "decay": 0.4 } },
+      { "note": 51, "name": "Ride", "gain_db": -12, "pan": 0.35, "sound": { "type": "metal", "tone_hz": 560, "decay": 1.6 } },
+      { "note": 52, "name": "China", "gain_db": -10, "pan": -0.4, "sound": { "type": "metal", "tone_hz": 300, "decay": 1.6 } },
+      { "note": 53, "name": "Ride Bell", "gain_db": -11, "pan": 0.35, "sound": { "type": "metal", "tone_hz": 700, "decay": 0.9 } },
+      { "note": 54, "name": "Tambourine", "gain_db": -12, "pan": 0.4, "sound": { "type": "metal", "tone_hz": 900, "decay": 0.18 } },
+      { "note": 55, "name": "Splash", "gain_db": -11, "pan": 0.25, "sound": { "type": "metal", "tone_hz": 480, "decay": 0.9 } },
+      { "note": 56, "name": "Cowbell", "gain_db": -10, "pan": 0.2, "sound": { "type": "tom", "hz": 800, "decay": 0.2 } },
+      { "note": 57, "name": "Crash 2", "gain_db": -9, "pan": 0.3, "sound": { "type": "metal", "tone_hz": 440, "decay": 2.0 } }
+    ]
+  }
+}
