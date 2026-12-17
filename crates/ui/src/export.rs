@@ -279,10 +279,20 @@ pub fn window(app: &mut App, ctx: &Context) {
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut e.normalize, "");
                             ui.add_enabled_ui(e.normalize, |ui| {
-                                ui.radio_value(&mut e.by_loudness, false, "Peak");
+                                // Show the mode that applies: stems always use peak, but the
+                                // loudness choice is kept for when the export kind changes back.
+                                let loudness = e.loudness();
+                                if ui.radio(!loudness, "Peak").clicked() {
+                                    e.by_loudness = false;
+                                }
                                 ui.add_enabled_ui(e.what != What::Stems, |ui| {
-                                    ui.radio_value(&mut e.by_loudness, true, "Loudness")
-                                        .on_disabled_hover_text("Stems are normalised by peak, so their balance stays the same");
+                                    if ui
+                                        .radio(loudness, "Loudness")
+                                        .on_disabled_hover_text("Stems are normalised by peak, so their balance stays the same")
+                                        .clicked()
+                                    {
+                                        e.by_loudness = true;
+                                    }
                                 });
                             });
                         })
