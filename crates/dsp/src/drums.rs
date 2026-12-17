@@ -11,6 +11,47 @@ const SIXTY_DB: f64 = 6.907_755;
 /// The 808's six square-wave frequencies, relative to the lowest.
 const METAL_RATIOS: [f64; 6] = [1.0, 1.4827, 1.8003, 2.5461, 2.6303, 3.8968];
 
+/// The modes of a struck circular membrane, as (frequency relative to the fundamental, level).
+const MEMBRANE_MODES: [(f64, f64); 8] = [
+    (1.0, 1.0),
+    (1.593, 0.6),
+    (2.136, 0.45),
+    (2.296, 0.4),
+    (2.653, 0.3),
+    (2.918, 0.25),
+    (3.156, 0.2),
+    (3.501, 0.15),
+];
+
+/// Number of partials in a cymbal.
+const CYMBAL_PARTIALS: u64 = 40;
+
+/// Partials of a cymbal's bell, relative to its lowest partial.
+const BELL_PARTIALS: [f64; 3] = [2.0, 2.76, 5.4];
+
+/// How one hit is played: its strength, 0–1, and a seed that makes each hit slightly different,
+/// as no two strokes on a real drum are the same.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hit {
+    pub velocity: f64,
+    pub seed: u64,
+}
+
+impl Default for Hit {
+    fn default() -> Self {
+        Self {
+            velocity: 1.0,
+            seed: 0,
+        }
+    }
+}
+
+/// A number in [0, 1) drawn from `seed`.
+#[inline]
+fn unit(seed: u64) -> f64 {
+    0.5 * (noise(0, seed) + 1.0)
+}
+
 /// White noise in [-1, 1) for sample `n`.
 #[inline]
 fn noise(n: i64, seed: u64) -> f64 {
@@ -45,6 +86,26 @@ fn glide_phase(t: f64, from: f64, to: f64, sweep: f64) -> f64 {
     to * t + (from - to) * sweep * (1.0 - (-t / sweep).exp())
 }
 
+/// Noise averaged over `width` samples and with the lows taken out: a band of noise that is darker
+/// the wider it is.
+#[inline]
+fn band_noise(t: f64, sr: f64, seed: u64, width: i64) -> f64 {
+    let n = (t * sr).round() as i64;
+    let width = width.max(1);
+    let avg = |n: i64| (0..width).map(|k| noise(n - k, seed)).sum::<f64>() / width as f64;
+    (avg(n) - avg(n - width)) * (width as f64).sqrt() * 0.5
+}
+
+/// [`band_noise`] smoothed once more, so little leaks above its band: a darker, rounder noise.
+#[inline]
+fn soft_band_noise(t: f64, sr: f64, seed: u64, width: i64) -> f64 {
+    let width = width.max(1);
+    (0..width)
+        .map(|k| band_noise(t - k as f64 / sr, sr, seed, width))
+        .sum::<f64>()
+        / (width as f64).sqrt()
+}
+
 #[inline]
 fn square(phase: f64) -> f64 {
     if phase.fract() < 0.5 { 1.0 } else { -1.0 }
@@ -62,13 +123,148 @@ pub fn length(sound: &DrumSound) -> f64 {
             ..
         } => tone_decay.max(*noise_decay) as f64,
         DrumSound::Clap { decay } => 0.03 + *decay as f64,
+        DrumSound::Drum {
+            decay,
+            wires,
+            wire_decay,
+            ..
+        } => {
+            let wires = if *wires > 0.0 { wire_secs(*wire_decay) } else { 0.0 };
+            (*decay as f64).max(wires).max(0.05)
+        }
+        DrumSound::Cymbal { decay, .. } => *decay as f64,
         DrumSound::Sample(s) => s.data.duration(),
     }
     .max(0.0)
 }
 
-/// The left and right output of `sound`, `t` seconds after it was hit, before velocity and gain.
-pub fn voice(sound: &DrumSound, t: f64, sr: f64) -> (f64, f64) {
+fn wire_secs(wire_decay: f32) -> f64 {
+    if wire_decay > 0.0 { wire_decay as f64 } else { 0.25 }
+}
+
+/// An acoustic drum head, `t` seconds after `hit`.
+#[allow(clippy::too_many_arguments)]
+fn drum(
+    hz: f32,
+    d: f32,
+    bend: f32,
+    overtones: f32,
+    attack: f32,
+    wires: f32,
+    wire_decay: f32,
+    t: f64,
+    sr: f64,
+    hit: Hit,
+) -> f64 {
+    let v = hit.velocity.clamp(0.0, 1.0);
+    // Harder hits excite the upper modes and the attack more than the fundamental.
+    let bright = 0.35 + 0.65 * v;
+    // No two strokes land on the same spot: a little tuning and level drift per hit.
+    let detune = 1.0 + 0.006 * (unit(hit.seed ^ 11) - 0.5);
+    let hz = hz as f64 * detune;
+    let base = glide_phase(t, hz * (1.0 + bend as f64 * v), hz, 0.03);
+    let overtones = overtones.clamp(0.0, 1.0) as f64;
+    let mut head = 0.0;
+    for (k, (ratio, level)) in MEMBRANE_MODES.iter().enumerate() {
+        let level = if k == 0 {
+            1.0
+        } else {
+            level * overtones * bright * (1.0 + 0.3 * (unit(hit.seed ^ k as u64) - 0.5))
+        };
+        let env = decay(t, d / (1.0 + 0.9 * k as f32));
+        if env < 1e-4 {
+            continue;
+        }
+        head += level * env * (base * ratio * TAU).sin();
+    }
+    head /= 1.0 + overtones;
+    // The stick or beater: a short burst of noise, brighter on harder hits.
+    let width = (5.0 - 4.0 * v).round() as i64;
+    let click = attack as f64 * bright * band_noise(t, sr, hit.seed ^ 21, width) * 2.5 * (-t / 0.004).exp();
+    // The wires buzz as the head drives them, so they start a moment late.
+    let wires = if wires > 0.0 {
+        let rise = 1.0 - (-t / 0.002).exp();
+        wires as f64
+            * (0.6 + 0.4 * v)
+            // Most of a snare's buzz lies between 2 and 8 kHz: a thin, fizzy band alone sounds
+            // like a drum machine.
+            * (0.8 * soft_band_noise(t, sr, hit.seed ^ 31, band_width(sr, 3000.0))
+                + 0.3 * band_noise(t, sr, hit.seed ^ 33, band_width(sr, 6000.0)))
+            * 1.6
+            * rise
+            * decay(t, wire_secs(wire_decay) as f32)
+    } else {
+        0.0
+    };
+    (head + click + wires).tanh()
+}
+
+/// The averaging width for [`band_noise`] whose band is centred near `hz`.
+fn band_width(sr: f64, hz: f64) -> i64 {
+    (sr / (2.0 * hz.max(1.0))).round().clamp(1.0, 64.0) as i64
+}
+
+/// An acoustic cymbal, `t` seconds after `hit`, in stereo: a real cymbal is too big to sound the
+/// same from two microphones.
+fn cymbal(hz: f32, d: f32, bell: f32, t: f64, sr: f64, hit: Hit) -> (f64, f64) {
+    let v = hit.velocity.clamp(0.0, 1.0);
+    let hz = hz as f64;
+    let nyquist = sr * 0.45;
+    // The partials are fixed for a given cymbal, so the same cymbal always has the same voice.
+    let voice_seed = hz.to_bits();
+    // The metal takes a moment to break into its full shimmer.
+    let rise = 1.0 - (-t / 0.0015).exp();
+    let (mut ring_l, mut ring_r) = (0.0, 0.0);
+    for i in 0..CYMBAL_PARTIALS {
+        // A cymbal's modes crowd together higher up.
+        let u = unit(voice_seed ^ (i * 0x5151)).powf(0.7);
+        let f = hz * 20f64.powf(u) * (1.0 + 0.002 * (unit(hit.seed ^ i) - 0.5));
+        if f > nyquist {
+            continue;
+        }
+        // Higher partials die sooner, and soft hits barely reach them.
+        let env = decay(t, d * (1.0 - 0.5 * u as f32));
+        if env < 1e-4 {
+            continue;
+        }
+        let level = (0.5 + 0.5 * u) * (1.0 - 0.7 * u * (1.0 - v));
+        let pl = unit(hit.seed ^ voice_seed ^ (i << 8));
+        let pr = unit(hit.seed ^ voice_seed ^ (i << 8) ^ 0x77);
+        ring_l += level * env * ((f * t + pl) * TAU).sin();
+        ring_r += level * env * ((f * t + pr) * TAU).sin();
+    }
+    let norm = 1.6 / (CYMBAL_PARTIALS as f64).sqrt();
+    let (ring_l, ring_r) = (ring_l * norm * rise, ring_r * norm * rise);
+    // The wash: noise in the cymbal's main band, which carries most of its sound.
+    let wide = band_width(sr, hz * 16.0);
+    let wash_env = decay(t, d * 0.7) * rise * (0.55 + 0.45 * v);
+    let wash = |seed: u64| {
+        wash_env * (0.7 * band_noise(t, sr, seed, wide) + 0.4 * band_noise(t, sr, seed ^ 5, wide * 2))
+    };
+    let (wash_l, wash_r) = (wash(hit.seed ^ 41), wash(hit.seed ^ 47));
+    // The stick: a short tick where it lands.
+    let ping = 0.5 * v * band_noise(t, sr, hit.seed ^ 43, band_width(sr, 9000.0)) * (-t / 0.002).exp();
+    let bell = bell.clamp(0.0, 1.0) as f64;
+    let bell = if bell > 0.0 {
+        bell * decay(t, d * 0.7)
+            * BELL_PARTIALS
+                .iter()
+                .map(|r| (hz * r * t * TAU).sin())
+                .sum::<f64>()
+            / BELL_PARTIALS.len() as f64
+    } else {
+        0.0
+    };
+    let mid = ping + bell;
+    let (l, r) = (ring_l + wash_l, ring_r + wash_r);
+    // Two microphones over one cymbal hear partly the same thing.
+    const BLEED: f64 = 0.25;
+    let (l, r) = ((l + BLEED * r) / (1.0 + BLEED), (r + BLEED * l) / (1.0 + BLEED));
+    ((l + mid).tanh(), (r + mid).tanh())
+}
+
+/// The left and right output of `sound`, `t` seconds after `hit`, before velocity and gain.
+pub fn voice(sound: &DrumSound, t: f64, sr: f64, hit: Hit) -> (f64, f64) {
     if t < 0.0 {
         return (0.0, 0.0);
     }
@@ -126,6 +322,27 @@ pub fn voice(sound: &DrumSound, t: f64, sr: f64) -> (f64, f64) {
             let tail = if t >= 0.03 { decay(t - 0.03, *d) } else { 0.0 };
             (bright_noise(t, sr, 4) * (bursts + 0.7 * tail) * 1.4).clamp(-1.0, 1.0)
         }
+        DrumSound::Drum {
+            hz,
+            decay: d,
+            bend,
+            overtones,
+            attack,
+            wires,
+            wire_decay,
+        } => drum(
+            *hz,
+            *d,
+            *bend,
+            *overtones,
+            *attack,
+            *wires,
+            *wire_decay,
+            t,
+            sr,
+            hit,
+        ),
+        DrumSound::Cymbal { hz, decay: d, bell } => return cymbal(*hz, *d, *bell, t, sr, hit),
         DrumSound::Sample(s) => {
             let data = &s.data;
             if data.sample_rate == 0 {
@@ -171,6 +388,34 @@ mod tests {
                 decay: 0.4,
             },
             DrumSound::Clap { decay: 0.2 },
+            DrumSound::Drum {
+                hz: 190.0,
+                decay: 0.3,
+                bend: 0.1,
+                overtones: 0.6,
+                attack: 0.6,
+                wires: 0.8,
+                wire_decay: 0.25,
+            },
+            DrumSound::Drum {
+                hz: 55.0,
+                decay: 0.4,
+                bend: 0.3,
+                overtones: 0.2,
+                attack: 0.8,
+                wires: 0.0,
+                wire_decay: 0.0,
+            },
+            DrumSound::Cymbal {
+                hz: 400.0,
+                decay: 2.0,
+                bell: 0.0,
+            },
+            DrumSound::Cymbal {
+                hz: 700.0,
+                decay: 0.9,
+                bell: 0.8,
+            },
         ]
     }
 
@@ -180,13 +425,68 @@ mod tests {
         for sound in sounds() {
             let len = length(&sound);
             let peak = (0..(len * sr) as usize)
-                .map(|i| voice(&sound, i as f64 / sr, sr).0.abs())
+                .map(|i| voice(&sound, i as f64 / sr, sr, Hit::default()).0.abs())
                 .fold(0.0, f64::max);
             assert!(peak > 0.1, "{sound:?} is audible ({peak})");
             assert!(peak <= 1.0 + 1e-9, "{sound:?} stays in range ({peak})");
-            let end = voice(&sound, len, sr).0.abs();
+            let end = voice(&sound, len, sr, Hit::default()).0.abs();
             assert!(end < 0.01, "{sound:?} has faded at its length ({end})");
         }
+    }
+
+    #[test]
+    fn acoustic_hits_vary_and_brighten_with_velocity() {
+        let sr = 48000.0;
+        let snare = &sounds()[5];
+        let render = |hit: Hit| -> Vec<f64> {
+            (0..4800)
+                .map(|i| voice(snare, i as f64 / sr, sr, hit).0)
+                .collect()
+        };
+        let a = render(Hit {
+            velocity: 1.0,
+            seed: 1,
+        });
+        let b = render(Hit {
+            velocity: 1.0,
+            seed: 2,
+        });
+        assert_ne!(a, b, "each hit is a little different");
+        assert_eq!(
+            a,
+            render(Hit {
+                velocity: 1.0,
+                seed: 1
+            }),
+            "but the same hit repeats exactly"
+        );
+        // Brightness: the share of energy in the sample-to-sample differences.
+        let bright = |x: &[f64]| {
+            let diff: f64 = x.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum();
+            diff / x.iter().map(|v| v * v).sum::<f64>()
+        };
+        let soft = render(Hit {
+            velocity: 0.2,
+            seed: 1,
+        });
+        assert!(bright(&a) > bright(&soft), "hard hits are brighter");
+    }
+
+    #[test]
+    fn cymbals_ring_in_stereo() {
+        let sr = 48000.0;
+        let crash = &sounds()[7];
+        let (mut same, mut energy) = (0.0, 0.0);
+        for i in 0..9600 {
+            let (l, r) = voice(crash, i as f64 / sr, sr, Hit::default());
+            same += l * r;
+            energy += 0.5 * (l * l + r * r);
+        }
+        let correlation = same / energy;
+        assert!(
+            correlation > 0.1 && correlation < 0.8,
+            "left and right differ, but not entirely ({correlation})"
+        );
     }
 
     #[test]
@@ -207,7 +507,7 @@ mod tests {
             }),
         });
         assert_eq!(length(&sound), 1.0);
-        assert_eq!(voice(&sound, 0.25, 48000.0), (1.0, 0.5));
-        assert_eq!(voice(&sound, 2.0, 48000.0), (0.0, 0.0));
+        assert_eq!(voice(&sound, 0.25, 48000.0, Hit::default()), (1.0, 0.5));
+        assert_eq!(voice(&sound, 2.0, 48000.0, Hit::default()), (0.0, 0.0));
     }
 }

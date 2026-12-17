@@ -166,7 +166,7 @@ pub struct Reverb {
 }
 
 impl Reverb {
-    fn new(sample_rate: f32) -> Self {
+    pub(crate) fn new(sample_rate: f32) -> Self {
         const COMBS: [usize; 8] = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617];
         const ALLPASSES: [usize; 4] = [556, 441, 341, 225];
         const SPREAD: usize = 23;
@@ -186,7 +186,7 @@ impl Reverb {
         }
     }
 
-    fn process(&mut self, l: f32, r: f32, room: f32, damping: f32) -> (f32, f32) {
+    pub(crate) fn process(&mut self, l: f32, r: f32, room: f32, damping: f32) -> (f32, f32) {
         let input = (l + r) * 0.015;
         let feedback = room.clamp(0.0, 1.0) * 0.28 + 0.7;
         let damp = damping.clamp(0.0, 1.0) * 0.4;
