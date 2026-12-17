@@ -364,6 +364,7 @@ mod tests {
             description: String::new(),
             engine: PluginEngine::Drums(DrumKit {
                 gain_db: 0.0,
+                room: 0.0,
                 pads: vec![
                     pad(36, "Kick", DrumSound::Tom { hz: 60.0, decay: 0.3 }),
                     pad(

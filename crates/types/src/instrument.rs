@@ -102,6 +102,10 @@ impl PartialEq for SampleRef {
 pub struct DrumKit {
     #[serde(default)]
     pub gain_db: f32,
+    /// How much of a small room's reverb is mixed in, 0–1, as when an acoustic kit is miked in a
+    /// room.
+    #[serde(default)]
+    pub room: f32,
     pub pads: Vec<DrumPad>,
 }
 
@@ -161,6 +165,38 @@ pub enum DrumSound {
     Clap {
         decay: f32,
     },
+    /// An acoustic drum: a struck head ringing at its inharmonic modes, the stick or beater's
+    /// attack and, on a snare, the wires. Harder hits are brighter and bend the pitch more.
+    Drum {
+        /// The head's fundamental.
+        hz: f32,
+        /// Seconds the fundamental takes to fall 60 dB; the higher modes die sooner.
+        decay: f32,
+        /// How far above `hz` the pitch starts on a full-strength hit, as a fraction of `hz`.
+        #[serde(default)]
+        bend: f32,
+        /// Level of the higher modes, 0–1: the head's ring.
+        #[serde(default)]
+        overtones: f32,
+        /// Level of the stick or beater's click, 0–1.
+        #[serde(default)]
+        attack: f32,
+        /// Level of the snare wires, 0–1.
+        #[serde(default)]
+        wires: f32,
+        /// Seconds the wires take to fall 60 dB.
+        #[serde(default)]
+        wire_decay: f32,
+    },
+    /// An acoustic cymbal or hi-hat: many inharmonic partials over a wash of noise.
+    Cymbal {
+        /// The lowest partial; the rest spread up to about twenty times higher.
+        hz: f32,
+        decay: f32,
+        /// Level of the bell's few strong partials, 0–1: for a ride bell or a cowbell-like clank.
+        #[serde(default)]
+        bell: f32,
+    },
     Sample(SampleRef),
 }
 
@@ -172,6 +208,8 @@ impl DrumSound {
             DrumSound::Metal { .. } => "Metal",
             DrumSound::Tom { .. } => "Tom",
             DrumSound::Clap { .. } => "Clap",
+            DrumSound::Drum { .. } => "Drum",
+            DrumSound::Cymbal { .. } => "Cymbal",
             DrumSound::Sample(_) => "Sample",
         }
     }
