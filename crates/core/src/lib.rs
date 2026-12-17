@@ -5,6 +5,7 @@ pub mod demo;
 pub mod edit;
 pub mod export;
 pub mod io;
+pub mod mixing;
 pub mod plugins;
 
 use std::path::PathBuf;
@@ -37,6 +38,7 @@ impl Default for Session {
 /// Whether two projects are the same; audio data is compared by identity, as sources never change.
 pub fn same_project(a: &Project, b: &Project) -> bool {
     a.tracks == b.tracks
+        && a.buses == b.buses
         && a.master == b.master
         && a.bpm == b.bpm
         && a.beats_per_bar == b.beats_per_bar

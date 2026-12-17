@@ -1,10 +1,11 @@
 //! The mixing engine: renders a span of the project's timeline to stereo, with clips, the built-in
-//! synth, insert effects, volume, pan, solo/mute, the metronome and peak meters. The same engine
-//! drives realtime playback and offline export.
+//! synth, insert effects, volume, pan, solo/mute, sends to buses, the metronome, peak meters and a
+//! loudness meter on the master. The same engine drives realtime playback and offline export.
 
 pub mod drums;
 pub mod effects;
 pub mod guitar;
+pub mod loudness;
 pub mod synth;
 
 use std::collections::HashMap;
@@ -14,17 +15,52 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use audio3ditor_types::{ClipKind, Id, MidiClip, PluginEngine, Project, Track, TrackKind, db_to_gain};
 
 use effects::{Biquad, Chain, FilterType};
+pub use loudness::{Loudness, LoudnessReading};
 
 pub const MAX_BLOCK: usize = 512;
 
-/// Peak levels since the UI last read them.
-#[derive(Debug, Default)]
+/// Peak levels of tracks, buses and the master since the UI last read them, and the latest loudness
+/// of the master.
+#[derive(Debug)]
 pub struct Meters {
     tracks: Mutex<HashMap<Id, [f32; 2]>>,
     master: [AtomicU32; 2],
+    loudness: [AtomicU32; 4],
+}
+
+impl Default for Meters {
+    fn default() -> Self {
+        let none = f32::NEG_INFINITY.to_bits();
+        Self {
+            tracks: Mutex::default(),
+            master: Default::default(),
+            loudness: [0; 4].map(|_| AtomicU32::new(none)),
+        }
+    }
 }
 
 impl Meters {
+    /// The master's loudness as of the last block played.
+    pub fn loudness(&self) -> LoudnessReading {
+        let [m, s, i, p] = [0, 1, 2, 3].map(|k| f32::from_bits(self.loudness[k].load(Ordering::Relaxed)));
+        LoudnessReading {
+            momentary: m,
+            short_term: s,
+            integrated: i,
+            peak_db: p,
+        }
+    }
+
+    fn post_loudness(&self, r: LoudnessReading) {
+        for (slot, v) in self
+            .loudness
+            .iter()
+            .zip([r.momentary, r.short_term, r.integrated, r.peak_db])
+        {
+            slot.store(v.to_bits(), Ordering::Relaxed);
+        }
+    }
+
     fn post(&self, tracks: &[(Id, [f32; 2])], master: [f32; 2]) {
         if let Ok(mut map) = self.tracks.try_lock() {
             for (id, peak) in tracks {
@@ -58,10 +94,34 @@ struct TrackState {
     chain: Chain,
 }
 
+struct BusState {
+    chain: Chain,
+    l: Vec<f32>,
+    r: Vec<f32>,
+}
+
+impl Default for BusState {
+    fn default() -> Self {
+        Self {
+            chain: Chain::default(),
+            l: vec![0.0; MAX_BLOCK],
+            r: vec![0.0; MAX_BLOCK],
+        }
+    }
+}
+
+/// Left and right gains for `pan` from -1 to 1: the far side fades out, the near side stays.
+fn pan_gains(gain: f32, pan: f32) -> (f32, f32) {
+    let pan = pan.clamp(-1.0, 1.0);
+    (gain * (1.0 - pan).min(1.0), gain * (1.0 + pan).min(1.0))
+}
+
 pub struct Engine {
     sample_rate: f64,
     tracks: HashMap<Id, TrackState>,
+    buses: HashMap<Id, BusState>,
     master: Chain,
+    loudness: Loudness,
     track_l: Vec<f32>,
     track_r: Vec<f32>,
     mix_l: Vec<f32>,
@@ -75,7 +135,9 @@ impl Engine {
         Self {
             sample_rate: sample_rate as f64,
             tracks: HashMap::new(),
+            buses: HashMap::new(),
             master: Chain::default(),
+            loudness: Loudness::new(sample_rate),
             track_l: vec![0.0; MAX_BLOCK],
             track_r: vec![0.0; MAX_BLOCK],
             mix_l: vec![0.0; MAX_BLOCK],
@@ -95,10 +157,18 @@ impl Engine {
         self.sample_rate as u32
     }
 
-    /// Clears filter, delay and reverb memory, as when playback restarts.
+    /// Clears filter, delay and reverb memory and the loudness meter, as when playback restarts.
     pub fn reset(&mut self) {
         self.tracks.clear();
+        self.buses.clear();
         self.master = Chain::default();
+        self.loudness = Loudness::new(self.sample_rate as u32);
+    }
+
+    /// The loudness of everything rendered since the engine was made or reset, before the
+    /// metronome.
+    pub fn loudness(&self) -> LoudnessReading {
+        self.loudness.reading()
     }
 
     /// Renders `out_l.len()` frames starting `start` seconds into the timeline.
@@ -130,6 +200,13 @@ impl Engine {
         self.peaks.clear();
         self.tracks
             .retain(|id, _| project.tracks.iter().any(|t| t.id == *id));
+        self.buses
+            .retain(|id, _| project.buses.iter().any(|b| b.id == *id));
+        for bus in &project.buses {
+            let state = self.buses.entry(bus.id).or_default();
+            state.l[..n].fill(0.0);
+            state.r[..n].fill(0.0);
+        }
         let any_solo = project.any_solo();
 
         for track in &project.tracks {
@@ -147,9 +224,22 @@ impl Engine {
                 instrument_post(track, state, srf, l, r);
             }
             state.chain.process(&track.effects, l, r, srf);
-            let gain = db_to_gain(track.volume_db);
-            let pan = track.pan.clamp(-1.0, 1.0);
-            let (gl, gr) = (gain * (1.0 - pan).min(1.0), gain * (1.0 + pan).min(1.0));
+            let (gl, gr) = pan_gains(db_to_gain(track.volume_db), track.pan);
+            for send in &track.sends {
+                let Some(bus) = self.buses.get_mut(&send.bus) else {
+                    continue;
+                };
+                let level = db_to_gain(send.level_db);
+                let (sl, sr) = if send.pre_fader {
+                    (level, level)
+                } else {
+                    (level * gl, level * gr)
+                };
+                for i in 0..n {
+                    bus.l[i] += l[i] * sl;
+                    bus.r[i] += r[i] * sr;
+                }
+            }
             let mut peak = [0.0f32; 2];
             for i in 0..n {
                 let (a, b) = (l[i] * gl, r[i] * gr);
@@ -161,6 +251,29 @@ impl Engine {
             self.peaks.push((track.id, peak));
         }
 
+        // Buses stay audible while tracks are soloed, so a soloed track keeps its reverb.
+        for bus in &project.buses {
+            let Some(state) = self.buses.get_mut(&bus.id) else {
+                continue;
+            };
+            if bus.mute {
+                self.peaks.push((bus.id, [0.0; 2]));
+                continue;
+            }
+            let (l, r) = (&mut state.l[..n], &mut state.r[..n]);
+            state.chain.process(&bus.effects, l, r, srf);
+            let (gl, gr) = pan_gains(db_to_gain(bus.volume_db), bus.pan);
+            let mut peak = [0.0f32; 2];
+            for i in 0..n {
+                let (a, b) = (l[i] * gl, r[i] * gr);
+                peak[0] = peak[0].max(a.abs());
+                peak[1] = peak[1].max(b.abs());
+                self.mix_l[i] += a;
+                self.mix_r[i] += b;
+            }
+            self.peaks.push((bus.id, peak));
+        }
+
         self.master.process(
             &project.master.effects,
             &mut self.mix_l[..n],
@@ -168,19 +281,25 @@ impl Engine {
             srf,
         );
         let gain = db_to_gain(project.master.volume_db);
+        for x in self.mix_l[..n].iter_mut().chain(&mut self.mix_r[..n]) {
+            *x *= gain;
+        }
+        self.loudness.process(&self.mix_l[..n], &self.mix_r[..n]);
         if project.metronome {
-            add_metronome(project, t0, sr, &mut self.mix_l[..n], &mut self.mix_r[..n]);
+            add_metronome(project, t0, sr, gain, &mut self.mix_l[..n], &mut self.mix_r[..n]);
         }
         let mut peak = [0.0f32; 2];
         for i in 0..n {
             for (ch, buf) in [&mut self.mix_l, &mut self.mix_r].into_iter().enumerate() {
-                let v = buf[i] * gain;
-                peak[ch] = peak[ch].max(v.abs());
-                buf[i] = if self.limit { v.clamp(-1.0, 1.0) } else { v };
+                peak[ch] = peak[ch].max(buf[i].abs());
+                if self.limit {
+                    buf[i] = buf[i].clamp(-1.0, 1.0);
+                }
             }
         }
         if let Some(meters) = meters {
             meters.post(&self.peaks, peak);
+            meters.post_loudness(self.loudness.reading());
         }
     }
 }
@@ -364,7 +483,7 @@ fn render_notes(
     }
 }
 
-fn add_metronome(project: &Project, t0: f64, sr: f64, l: &mut [f32], r: &mut [f32]) {
+fn add_metronome(project: &Project, t0: f64, sr: f64, level: f32, l: &mut [f32], r: &mut [f32]) {
     const CLICK: f64 = 0.05;
     let spb = project.seconds_per_beat();
     let n = l.len();
@@ -382,7 +501,7 @@ fn add_metronome(project: &Project, t0: f64, sr: f64, l: &mut [f32], r: &mut [f3
         let to = (((at + CLICK - t0) * sr).ceil().max(0.0) as usize).min(n);
         for i in from..to {
             let t = t0 + i as f64 / sr - at;
-            let v = ((t * hz * std::f64::consts::TAU).sin() * (-t * 80.0).exp() * 0.5) as f32;
+            let v = ((t * hz * std::f64::consts::TAU).sin() * (-t * 80.0).exp() * 0.5) as f32 * level;
             l[i] += v;
             r[i] += v;
         }
@@ -395,6 +514,8 @@ mod tests {
     use std::sync::Arc;
 
     use audio3ditor_types::{AudioClip, AudioData, Clip, DrumKit, DrumPad, DrumSound, Guitar, Note, Source};
+
+    use audio3ditor_types::gain_to_db;
 
     use super::*;
 
@@ -588,6 +709,64 @@ mod tests {
         let (a, b) = (peak(&clean), peak(&driven));
         assert!(a > 0.01, "{a}");
         assert!(b > 1.5 * a, "drive brings a soft pick up: {b} > {a}");
+    }
+
+    #[test]
+    fn sends_feed_buses() {
+        let mut p = project_with_tone();
+        let echo = p.add_bus("Bus", Vec::new());
+        p.tracks[0].volume_db = -96.0;
+        p.tracks[0].sends.push(audio3ditor_types::TrackSend {
+            bus: echo,
+            level_db: 0.0,
+            pre_fader: false,
+        });
+        let (l, _) = render(&p, 1.0, 10);
+        assert_eq!(l[0], 0.0, "a post-fader send follows the fader");
+        p.tracks[0].sends[0].pre_fader = true;
+        let (l, _) = render(&p, 1.0, 10);
+        assert_eq!(l[0], 0.5, "a pre-fader send doesn't");
+        p.buses[0].pan = 1.0;
+        let (l, r) = render(&p, 1.0, 10);
+        assert_eq!((l[0], r[0]), (0.0, 0.5), "the bus pans its return");
+        let other = p.add_track(TrackKind::Audio);
+        p.track_mut(other).unwrap().solo = true;
+        p.tracks[0].solo = true;
+        let (_, r) = render(&p, 1.0, 10);
+        assert_eq!(r[0], 0.5, "buses stay audible under solo");
+        p.buses[0].mute = true;
+        let (_, r) = render(&p, 1.0, 10);
+        assert_eq!(r[0], 0.0);
+        p.remove_bus(echo);
+        assert!(p.tracks[0].sends.is_empty());
+    }
+
+    #[test]
+    fn measures_master_loudness() {
+        // A 0.5 sine from 1 s to 2 s; the DC tone of `project_with_tone` would be weighted away.
+        let mut p = project_with_tone();
+        let sine = (0..48000)
+            .map(|i| (i as f32 * 997.0 * std::f32::consts::TAU / 48000.0).sin() * 0.5)
+            .collect();
+        p.sources.get_mut(&7).unwrap().data = Arc::new(AudioData {
+            sample_rate: 48000,
+            channels: vec![sine],
+        });
+        if let ClipKind::Audio(a) = &mut p.tracks[0].clips[0].kind {
+            a.length = 1.0;
+        }
+        let meters = Meters::default();
+        assert_eq!(meters.loudness(), LoudnessReading::default());
+        let mut e = Engine::new(48000);
+        let (mut l, mut r) = (vec![0.0; 48000], vec![0.0; 48000]);
+        e.render(&p, 1.0, &mut l, &mut r, Some(&meters));
+        let reading = meters.loudness();
+        // Half scale in both channels: -3 LUFS for one full-scale channel, +3 for two, -6 for half.
+        assert!((reading.integrated + 6.02).abs() < 0.1, "{reading:?}");
+        assert_eq!(reading, e.loudness());
+        assert!((reading.peak_db - gain_to_db(0.5)).abs() < 1e-4);
+        e.reset();
+        assert_eq!(e.loudness(), LoudnessReading::default());
     }
 
     #[test]
