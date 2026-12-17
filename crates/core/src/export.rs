@@ -1,16 +1,17 @@
 //! Offline rendering to audio files: the mixdown, one track or clip on its own, and stems.
 //!
 //! Every export renders through the same [`Engine`] as playback, with the metronome off. The
-//! engine's output limiter is turned off, so normalisation can measure the true peak (one extra
-//! rendering pass) and every overload is handled once, when samples are quantised.
+//! engine's output limiter is turned off, so normalisation can measure the true peak or the
+//! loudness (one extra rendering pass) and every overload is handled once, when samples are
+//! quantised.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use audio3ditor_dsp::Engine;
-use audio3ditor_types::{Id, Project, db_to_gain};
+use audio3ditor_dsp::{Engine, Loudness, LoudnessReading};
+use audio3ditor_types::{Id, Project, db_to_gain, gain_to_db};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileType {
@@ -78,6 +79,42 @@ pub enum Target {
     Clip(Id),
 }
 
+/// How an export is brought to a level.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Normalize {
+    /// Scale so the loudest sample peaks at this level in dBFS.
+    Peak(f32),
+    /// Scale so the integrated loudness (EBU R128) is `lufs`, without lifting the peak above
+    /// `ceiling_db` dBFS. Only for single files: stems have no loudness of their own to aim for.
+    Loudness { lufs: f32, ceiling_db: f32 },
+}
+
+/// What a single-file export wrote.
+#[derive(Debug, Clone, Copy)]
+pub struct ExportReport {
+    /// The loudness and peak of the file as written.
+    pub loudness: LoudnessReading,
+    /// The gain normalisation applied, in dB.
+    pub gain_db: f32,
+    /// Whether the peak ceiling kept loudness normalisation short of its target.
+    pub limited_by_ceiling: bool,
+}
+
+/// The gain in dB that brings `measured` to `lufs` without lifting its peak over `ceiling_db`, and
+/// whether the ceiling held it back. Silence gets no gain.
+pub fn loudness_gain(measured: LoudnessReading, lufs: f32, ceiling_db: f32) -> (f32, bool) {
+    if !measured.integrated.is_finite() || !measured.peak_db.is_finite() {
+        return (0.0, false);
+    }
+    let wanted = lufs - measured.integrated;
+    let room = ceiling_db - measured.peak_db;
+    if wanted > room {
+        (room, true)
+    } else {
+        (wanted, false)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExportOptions {
     pub sample_rate: u32,
@@ -88,9 +125,9 @@ pub struct ExportOptions {
     pub end: f64,
     /// Seconds rendered past `end` for reverb and delay tails.
     pub tail: f64,
-    /// Peak level in dBFS to scale the result to; `None` keeps the level as mixed. Stems share
-    /// one gain, so their balance is kept.
-    pub normalize: Option<f32>,
+    /// The level to scale the result to; `None` keeps the level as mixed. Stems share one gain,
+    /// so their balance is kept.
+    pub normalize: Option<Normalize>,
     /// Adds triangular (TPDF) dither before rounding to 16 or 24 bits.
     pub dither: bool,
 }
@@ -116,7 +153,7 @@ pub fn export(
     path: &Path,
     options: &ExportOptions,
     progress: impl FnMut(f32),
-) -> Result<()> {
+) -> Result<ExportReport> {
     let mut p = offline(project);
     let (start, end) = match target {
         Target::Mix => (options.start, options.end),
@@ -140,11 +177,16 @@ pub fn export(
     if end <= start {
         bail!("there is nothing to export");
     }
-    render(
+    let (mut files, gain_db, limited_by_ceiling) = render(
         &[options.pass(p, path.to_path_buf(), start, end)],
         options,
         progress,
-    )
+    )?;
+    Ok(ExportReport {
+        loudness: files.remove(0),
+        gain_db,
+        limited_by_ceiling,
+    })
 }
 
 /// The tracks that get a stem: those audible in the mix that have clips.
@@ -174,6 +216,9 @@ pub fn export_stems(
     }
     if options.end <= options.start {
         bail!("there is nothing to export");
+    }
+    if matches!(options.normalize, Some(Normalize::Loudness { .. })) {
+        bail!("stems can't be normalised to a loudness; use peak normalisation");
     }
     let ext = options.file_type.extension();
     let passes: Vec<Pass> = tracks
@@ -247,7 +292,13 @@ struct Pass {
     path: PathBuf,
 }
 
-fn render(passes: &[Pass], options: &ExportOptions, mut progress: impl FnMut(f32)) -> Result<()> {
+/// Renders every pass to its file. Returns the loudness of each file as written, the gain applied
+/// in dB, and whether a loudness target was held back by its ceiling.
+fn render(
+    passes: &[Pass],
+    options: &ExportOptions,
+    mut progress: impl FnMut(f32),
+) -> Result<(Vec<LoudnessReading>, f32, bool)> {
     let rate = options.sample_rate;
     let frames: usize = passes.iter().map(|p| p.frames).sum();
     let work = (frames * if options.normalize.is_some() { 2 } else { 1 }).max(1) as f64;
@@ -257,8 +308,8 @@ fn render(passes: &[Pass], options: &ExportOptions, mut progress: impl FnMut(f32
         progress((done as f64 / work).min(1.0) as f32);
     };
 
-    let gain = match options.normalize {
-        Some(db) => {
+    let (gain, limited) = match options.normalize {
+        Some(Normalize::Peak(db)) => {
             let mut peak = 0.0f32;
             for pass in passes {
                 render_pass(pass, rate, |l, r| {
@@ -267,19 +318,38 @@ fn render(passes: &[Pass], options: &ExportOptions, mut progress: impl FnMut(f32
                     Ok(())
                 })?;
             }
-            if peak > 0.0 { db_to_gain(db) / peak } else { 1.0 }
+            (if peak > 0.0 { db_to_gain(db) / peak } else { 1.0 }, false)
         }
-        None => 1.0,
+        Some(Normalize::Loudness { lufs, ceiling_db }) => {
+            let mut meter = Loudness::new(rate);
+            for pass in passes {
+                render_pass(pass, rate, |l, r| {
+                    meter.process(l, r);
+                    report(l.len());
+                    Ok(())
+                })?;
+            }
+            let (db, limited) = loudness_gain(meter.reading(), lufs, ceiling_db);
+            (db_to_gain(db), limited)
+        }
+        None => (1.0, false),
     };
 
+    let mut readings = Vec::with_capacity(passes.len());
     for pass in passes {
         let mut out = Output::create(&pass.path, options, pass.frames)
             .with_context(|| format!("couldn't create {}", pass.path.display()))?;
         let mut q = Quantizer::new(options.format, options.dither);
+        let mut meter = Loudness::new(rate);
+        let (mut l_out, mut r_out) = (Vec::new(), Vec::new());
         render_pass(pass, rate, |l, r| {
-            for (&a, &b) in l.iter().zip(r) {
-                for v in [a * gain, b * gain] {
-                    let v = v.clamp(-1.0, 1.0);
+            l_out.clear();
+            r_out.clear();
+            l_out.extend(l.iter().map(|v| (v * gain).clamp(-1.0, 1.0)));
+            r_out.extend(r.iter().map(|v| (v * gain).clamp(-1.0, 1.0)));
+            meter.process(&l_out, &r_out);
+            for (&a, &b) in l_out.iter().zip(&r_out) {
+                for v in [a, b] {
                     if options.format.is_float() {
                         out.float(v)?;
                     } else {
@@ -292,9 +362,10 @@ fn render(passes: &[Pass], options: &ExportOptions, mut progress: impl FnMut(f32
         })
         .and_then(|()| out.finish())
         .with_context(|| format!("couldn't write {}", pass.path.display()))?;
+        readings.push(meter.reading());
     }
     progress(1.0);
-    Ok(())
+    Ok((readings, gain_to_db(gain), limited))
 }
 
 fn render_pass(pass: &Pass, rate: u32, mut each: impl FnMut(&[f32], &[f32]) -> Result<()>) -> Result<()> {
@@ -582,10 +653,41 @@ mod tests {
         p.master.volume_db = 24.0;
         let file = temp_dir("normalize").join("loud.wav");
         let mut o = options(&p, FileType::Wav, SampleFormat::Float32);
-        o.normalize = Some(-1.0);
+        o.normalize = Some(Normalize::Peak(-1.0));
         export(&p, Target::Mix, &file, &o, |_| {}).unwrap();
         let data = io::decode_audio(&file).unwrap();
         assert!((peak(&data) - db_to_gain(-1.0)).abs() < 1e-4, "{}", peak(&data));
+    }
+
+    #[test]
+    fn normalizes_to_a_loudness_target() {
+        let (p, _) = song();
+        let dir = temp_dir("loudness");
+        let mut o = options(&p, FileType::Wav, SampleFormat::Float32);
+        o.normalize = Some(Normalize::Loudness {
+            lufs: -20.0,
+            ceiling_db: -1.0,
+        });
+        let report = export(&p, Target::Mix, &dir.join("a.wav"), &o, |_| {}).unwrap();
+        assert!(!report.limited_by_ceiling);
+        assert!((report.loudness.integrated + 20.0).abs() < 0.2, "{report:?}");
+        let data = io::decode_audio(&dir.join("a.wav")).unwrap();
+        assert!((gain_to_db(peak(&data)) - report.loudness.peak_db).abs() < 0.01);
+
+        // A target the ceiling can't reach stops at the ceiling.
+        o.normalize = Some(Normalize::Loudness {
+            lufs: 0.0,
+            ceiling_db: -1.0,
+        });
+        let report = export(&p, Target::Mix, &dir.join("b.wav"), &o, |_| {}).unwrap();
+        assert!(report.limited_by_ceiling);
+        assert!((report.loudness.peak_db + 1.0).abs() < 0.01, "{report:?}");
+        assert!(report.loudness.integrated < -1.0);
+
+        assert!(
+            export_stems(&p, &dir, &o, |_| {}).is_err(),
+            "stems have no loudness target"
+        );
     }
 
     #[test]

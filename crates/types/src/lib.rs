@@ -163,10 +163,31 @@ pub enum EffectKind {
         drive: f32,
         mix: f32,
     },
+    /// Splits the signal into three bands at `low_hz` and `high_hz` and compresses each on its own.
+    Multiband {
+        low_hz: f32,
+        high_hz: f32,
+        /// Thresholds of the low, mid and high bands.
+        threshold_db: [f32; 3],
+        ratio: f32,
+        attack_ms: f32,
+        release_ms: f32,
+        makeup_db: f32,
+    },
+    /// Mid/side width: 0 is mono, 1 leaves the image alone, 2 doubles the side signal.
+    StereoWidth {
+        width: f32,
+    },
+    /// A look-ahead brickwall limiter: `gain_db` drives the input into a ceiling it never exceeds.
+    Limiter {
+        gain_db: f32,
+        ceiling_db: f32,
+        release_ms: f32,
+    },
 }
 
 impl EffectKind {
-    pub fn defaults() -> [EffectKind; 5] {
+    pub fn defaults() -> [EffectKind; 8] {
         [
             EffectKind::Eq {
                 low_db: 0.0,
@@ -193,6 +214,21 @@ impl EffectKind {
                 mix: 0.25,
             },
             EffectKind::Distortion { drive: 4.0, mix: 0.5 },
+            EffectKind::Multiband {
+                low_hz: 200.0,
+                high_hz: 3000.0,
+                threshold_db: [-20.0, -18.0, -16.0],
+                ratio: 2.5,
+                attack_ms: 20.0,
+                release_ms: 200.0,
+                makeup_db: 0.0,
+            },
+            EffectKind::StereoWidth { width: 1.0 },
+            EffectKind::Limiter {
+                gain_db: 0.0,
+                ceiling_db: -1.0,
+                release_ms: 80.0,
+            },
         ]
     }
 
@@ -203,6 +239,9 @@ impl EffectKind {
             EffectKind::Delay { .. } => "Delay",
             EffectKind::Reverb { .. } => "Reverb",
             EffectKind::Distortion { .. } => "Distortion",
+            EffectKind::Multiband { .. } => "Multiband",
+            EffectKind::StereoWidth { .. } => "Stereo Width",
+            EffectKind::Limiter { .. } => "Limiter",
         }
     }
 
@@ -298,6 +337,31 @@ pub struct Track {
     /// The plugin that plays the track's MIDI instead of `synth`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin: Option<PluginInstance>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sends: Vec<TrackSend>,
+}
+
+/// A copy of a track's signal sent to a bus.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackSend {
+    pub bus: Id,
+    pub level_db: f32,
+    /// Taken before the track's volume and pan, so the fader doesn't change it.
+    #[serde(default)]
+    pub pre_fader: bool,
+}
+
+/// An effect return: tracks send to it, it runs its effects and feeds the master.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Bus {
+    pub id: Id,
+    pub name: String,
+    pub color: [u8; 3],
+    pub volume_db: f32,
+    /// -1 (left) to 1 (right).
+    pub pan: f32,
+    pub mute: bool,
+    pub effects: Vec<Effect>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -329,6 +393,8 @@ pub struct Project {
     pub bpm: f64,
     pub beats_per_bar: u32,
     pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub buses: Vec<Bus>,
     pub master: Master,
     pub sources: BTreeMap<Id, Source>,
     pub looping: LoopRegion,
@@ -343,6 +409,7 @@ impl Default for Project {
             bpm: DEFAULT_BPM,
             beats_per_bar: 4,
             tracks: Vec::new(),
+            buses: Vec::new(),
             master: Master::default(),
             sources: BTreeMap::new(),
             looping: LoopRegion {
@@ -444,8 +511,37 @@ impl Project {
             effects: Vec::new(),
             synth: Synth::default(),
             plugin: None,
+            sends: Vec::new(),
         });
         id
+    }
+
+    pub fn bus(&self, id: Id) -> Option<&Bus> {
+        self.buses.iter().find(|b| b.id == id)
+    }
+
+    /// Adds an empty bus named `name` and returns its id.
+    pub fn add_bus(&mut self, name: impl Into<String>, effects: Vec<Effect>) -> Id {
+        let id = self.alloc_id();
+        let n = self.buses.len();
+        self.buses.push(Bus {
+            id,
+            name: name.into(),
+            color: TRACK_COLORS[(n + 5) % TRACK_COLORS.len()],
+            volume_db: 0.0,
+            pan: 0.0,
+            mute: false,
+            effects,
+        });
+        id
+    }
+
+    /// Removes bus `id` and every send to it.
+    pub fn remove_bus(&mut self, id: Id) {
+        self.buses.retain(|b| b.id != id);
+        for track in &mut self.tracks {
+            track.sends.retain(|s| s.bus != id);
+        }
     }
 }
 

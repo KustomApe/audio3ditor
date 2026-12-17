@@ -130,6 +130,7 @@ pub struct App {
     pub(crate) peaks: waveform::PeakCache,
     pub(crate) track_meters: HashMap<Id, [f32; 2]>,
     pub(crate) master_meter: [f32; 2],
+    pub(crate) loudness: audio3ditor_dsp::LoudnessReading,
     pub(crate) status: String,
     clipboard: Option<(Clip, Id)>,
     loads: (mpsc::Sender<Loaded>, mpsc::Receiver<Loaded>),
@@ -184,6 +185,7 @@ impl App {
             peaks: Default::default(),
             track_meters: HashMap::new(),
             master_meter: [0.0; 2],
+            loudness: Default::default(),
             status,
             clipboard: None,
             loads: mpsc::channel(),
@@ -1080,6 +1082,7 @@ impl App {
                 self.master_meter[0].max(master[0]),
                 self.master_meter[1].max(master[1]),
             ];
+            self.loudness = o.meters.loudness();
         }
     }
 }

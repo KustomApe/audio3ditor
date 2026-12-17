@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 
-use audio3ditor_core::export::{self, ExportOptions, FileType, SampleFormat, Target};
+use audio3ditor_core::export::{self, ExportOptions, FileType, Normalize, SampleFormat, Target};
+use audio3ditor_core::mixing::LOUDNESS_TARGETS;
 use audio3ditor_types::{Id, Project};
 use egui::Context;
 
@@ -48,7 +49,11 @@ pub struct Exporter {
     loop_only: bool,
     tail: f64,
     normalize: bool,
+    /// Normalise to `lufs` rather than to the peak `normalize_db`.
+    by_loudness: bool,
     normalize_db: f32,
+    lufs: f32,
+    ceiling_db: f32,
     dither: bool,
     job: Option<Job>,
 }
@@ -71,10 +76,18 @@ impl Exporter {
             loop_only: false,
             tail: 2.0,
             normalize: false,
+            by_loudness: true,
             normalize_db: -1.0,
+            lufs: -14.0,
+            ceiling_db: -1.0,
             dither: true,
             job: None,
         }
+    }
+
+    /// Whether the export will be normalised to a loudness: never for stems.
+    fn loudness(&self) -> bool {
+        self.by_loudness && self.what != What::Stems
     }
 
     fn options(&self, p: &Project) -> ExportOptions {
@@ -90,7 +103,16 @@ impl Exporter {
             start,
             end,
             tail: self.tail,
-            normalize: self.normalize.then_some(self.normalize_db),
+            normalize: self.normalize.then(|| {
+                if self.loudness() {
+                    Normalize::Loudness {
+                        lufs: self.lufs,
+                        ceiling_db: self.ceiling_db,
+                    }
+                } else {
+                    Normalize::Peak(self.normalize_db)
+                }
+            }),
             dither: self.dither && !self.format.is_float(),
         }
     }
@@ -157,8 +179,21 @@ fn start(app: &mut App) {
     std::thread::spawn(move || {
         let report = |f: f32| report.store(f.to_bits(), Ordering::Relaxed);
         let result = match target {
-            Some(target) => export::export(&project, target, &path, &options, report)
-                .map(|()| format!("Exported {}", path.display())),
+            Some(target) => export::export(&project, target, &path, &options, report).map(|r| {
+                let mut msg = format!(
+                    "Exported {} · {:.1} LUFS · peak {:.1} dB",
+                    path.display(),
+                    r.loudness.integrated,
+                    r.loudness.peak_db
+                );
+                if r.gain_db.abs() >= 0.05 {
+                    msg += &format!(" · gain {:+.1} dB", r.gain_db);
+                }
+                if r.limited_by_ceiling {
+                    msg += " · held back by the peak ceiling; add a Limiter to the master to go louder";
+                }
+                msg
+            }),
             None => export::export_stems(&project, &path, &options, report)
                 .map(|files| format!("Exported {} stems to {}", files.len(), path.display())),
         };
@@ -243,18 +278,67 @@ pub fn window(app: &mut App, ctx: &Context) {
                         ui.label("Normalize");
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut e.normalize, "");
-                            ui.add_enabled(
-                                e.normalize,
+                            ui.add_enabled_ui(e.normalize, |ui| {
+                                // Show the mode that applies: stems always use peak, but the
+                                // loudness choice is kept for when the export kind changes back.
+                                let loudness = e.loudness();
+                                if ui.radio(!loudness, "Peak").clicked() {
+                                    e.by_loudness = false;
+                                }
+                                ui.add_enabled_ui(e.what != What::Stems, |ui| {
+                                    if ui
+                                        .radio(loudness, "Loudness")
+                                        .on_disabled_hover_text("Stems are normalised by peak, so their balance stays the same")
+                                        .clicked()
+                                    {
+                                        e.by_loudness = true;
+                                    }
+                                });
+                            });
+                        })
+                        .response
+                        .on_hover_text("Peak scales the export so its loudest sample hits a level. Loudness measures it (EBU R128) and brings it to a LUFS target. Stems share one gain, so their balance stays the same.");
+                        ui.end_row();
+                        if e.normalize && e.loudness() {
+                            ui.label("Target");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut e.lufs)
+                                        .range(-30.0..=-5.0)
+                                        .speed(0.1)
+                                        .fixed_decimals(1)
+                                        .suffix(" LUFS"),
+                                );
+                                egui::ComboBox::from_id_salt("lufs")
+                                    .selected_text("Presets")
+                                    .show_ui(ui, |ui| {
+                                        for (label, lufs) in LOUDNESS_TARGETS {
+                                            ui.selectable_value(&mut e.lufs, lufs, label);
+                                        }
+                                    });
+                            });
+                            ui.end_row();
+                            ui.label("Peak ceiling");
+                            ui.add(
+                                egui::DragValue::new(&mut e.ceiling_db)
+                                    .range(-6.0..=0.0)
+                                    .speed(0.1)
+                                    .fixed_decimals(1)
+                                    .suffix(" dBFS"),
+                            )
+                            .on_hover_text("Loudness normalisation never lifts the peak above this");
+                            ui.end_row();
+                        } else if e.normalize {
+                            ui.label("Peak");
+                            ui.add(
                                 egui::DragValue::new(&mut e.normalize_db)
                                     .range(-24.0..=0.0)
                                     .speed(0.1)
                                     .fixed_decimals(1)
-                                    .suffix(" dBFS peak"),
+                                    .suffix(" dBFS"),
                             );
-                        })
-                        .response
-                        .on_hover_text("Scales the export so its loudest peak hits this level. Stems share one gain, so their balance stays the same.");
-                        ui.end_row();
+                            ui.end_row();
+                        }
                         ui.label("Range");
                         if matches!(e.what, What::Clip(_)) {
                             ui.label("The clip");

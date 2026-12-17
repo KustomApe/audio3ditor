@@ -17,10 +17,11 @@
 - **Audio editing**: import WAV, AIFF, MP3, FLAC, Ogg, M4A (AAC or ALAC) and CAF. Waveform display, gain, fade in and out, normalize and reverse.
 - **Music production**: a piano roll for drawing, moving, resizing, quantizing and transposing notes. A built-in polyphonic synth with sine, triangle, saw and square waves, detune, ADSR and a resonant lowpass filter. MIDI file import.
 - **Plugins**: add drum kits (beats) and guitar tones as modules. Install `.a3dplugin` files downloaded from the website and play an instrument track with them. See [Plugins](./docs/plugins.md).
-- **Mixer**: volume, pan, mute, solo and peak meters. Insert effects on tracks and the master: EQ, compressor, delay, reverb and distortion.
+- **Mixing**: volume, pan, mute, solo and peak meters. Insert effects on tracks, buses and the master: EQ, compressor, delay, reverb, distortion, multiband compressor, stereo width and limiter. Send/return buses with pre- or post-fader sends.
+- **Mastering**: mastering presets (Streaming, Loud, Gentle), an EBU R128 loudness meter (momentary, short-term, integrated, peak), and normalisation to a target LUFS on export.
 - **Recording**: from a microphone or audio interface into an armed (R) audio track.
 - **Transport**: play and stop, loop region, metronome, tempo and time signature, playhead follow.
-- **Export**: WAV or AIFF at 16 or 24-bit or 32-bit float, 44.1, 48 or 96 kHz. Export the mixdown, one stem per track, or just the selected track or clip, over the whole song or the loop region, with the reverb tail. Normalization and dither are optional.
+- **Export**: WAV or AIFF at 16 or 24-bit or 32-bit float, 44.1, 48 or 96 kHz. Export the mixdown, one stem per track, or just the selected track or clip, over the whole song or the loop region, with the reverb tail. Peak or loudness (LUFS) normalisation and dither are optional.
 - **Projects**: saved as a `.a3d` folder (`project.json` plus `audio/`). Undo and redo work per gesture.
 
 A demo song opens at launch, so you can press Space to play it straight away.

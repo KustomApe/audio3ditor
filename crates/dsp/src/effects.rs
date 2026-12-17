@@ -6,6 +6,7 @@ use audio3ditor_types::{Effect, EffectKind, db_to_gain, gain_to_db};
 #[derive(Debug, Clone, Copy)]
 pub enum FilterType {
     LowPass,
+    HighPass,
     Peak,
     LowShelf,
     HighShelf,
@@ -24,6 +25,19 @@ pub struct Biquad {
 }
 
 impl Biquad {
+    /// A filter with coefficients already divided by `a0`.
+    pub fn from_coefficients(b0: f32, b1: f32, b2: f32, a1: f32, a2: f32) -> Self {
+        Self {
+            b0,
+            b1,
+            b2,
+            a1,
+            a2,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
     pub fn set(&mut self, kind: FilterType, hz: f32, q: f32, gain_db: f32, sample_rate: f32) {
         let hz = hz.clamp(10.0, sample_rate * 0.49);
         let w0 = std::f32::consts::TAU * hz / sample_rate;
@@ -36,6 +50,14 @@ impl Biquad {
                 (1.0 - cos) / 2.0,
                 1.0 - cos,
                 (1.0 - cos) / 2.0,
+                1.0 + alpha,
+                -2.0 * cos,
+                1.0 - alpha,
+            ),
+            FilterType::HighPass => (
+                (1.0 + cos) / 2.0,
+                -(1.0 + cos),
+                (1.0 + cos) / 2.0,
                 1.0 + alpha,
                 -2.0 * cos,
                 1.0 - alpha,
@@ -183,6 +205,162 @@ impl Reverb {
     }
 }
 
+/// The gain reduction, in dB, of a compressor whose envelope is `env_db`, after a sample at
+/// `level_db`. `att` and `rel` are one-pole coefficients.
+#[inline]
+fn compress(env_db: &mut f32, level_db: f32, threshold_db: f32, slope: f32, att: f32, rel: f32) -> f32 {
+    let target = (level_db - threshold_db).max(0.0) * slope;
+    let c = if target > *env_db { att } else { rel };
+    *env_db = c * *env_db + (1.0 - c) * target;
+    *env_db
+}
+
+fn one_pole(ms: f32, sample_rate: f32) -> f32 {
+    (-1.0 / (ms.max(0.1) * 0.001 * sample_rate)).exp()
+}
+
+/// A fourth-order Linkwitz-Riley crossover: low and high outputs that sum to an all-pass.
+#[derive(Debug, Clone, Copy, Default)]
+struct Crossover {
+    low: [Biquad; 2],
+    high: [Biquad; 2],
+}
+
+impl Crossover {
+    fn set(&mut self, hz: f32, sample_rate: f32) {
+        for f in &mut self.low {
+            f.set(
+                FilterType::LowPass,
+                hz,
+                std::f32::consts::FRAC_1_SQRT_2,
+                0.0,
+                sample_rate,
+            );
+        }
+        for f in &mut self.high {
+            f.set(
+                FilterType::HighPass,
+                hz,
+                std::f32::consts::FRAC_1_SQRT_2,
+                0.0,
+                sample_rate,
+            );
+        }
+    }
+
+    #[inline]
+    fn split(&mut self, x: f32) -> (f32, f32) {
+        let low = self.low[0].process(x);
+        let low = self.low[1].process(low);
+        let high = self.high[0].process(x);
+        let high = self.high[1].process(high);
+        (low, high)
+    }
+}
+
+/// One channel of the multiband splitter. The low band also goes through the upper crossover's
+/// all-pass so the three bands stay in phase and sum flat.
+#[derive(Debug, Clone, Copy, Default)]
+struct Bands {
+    lower: Crossover,
+    upper: Crossover,
+    phase: Crossover,
+}
+
+impl Bands {
+    #[inline]
+    fn split(&mut self, x: f32) -> [f32; 3] {
+        let (low, rest) = self.lower.split(x);
+        let (mid, high) = self.upper.split(rest);
+        let (a, b) = self.phase.split(low);
+        [a + b, mid, high]
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Multiband {
+    bands: [Bands; 2],
+    env_db: [f32; 3],
+}
+
+/// A look-ahead brickwall limiter. The gain needed by each sample is held for the look-ahead and
+/// then smoothed by a moving average of the same length, so the gain is already down when the peak
+/// leaves the delay line.
+#[derive(Debug, Clone)]
+pub struct Limiter {
+    delay: [Vec<f32>; 2],
+    /// Held gain over the window, as a monotonic queue of (gain, sample index).
+    queue: Vec<(f32, u64)>,
+    head: usize,
+    len: usize,
+    average: Vec<f32>,
+    sum: f64,
+    pos: usize,
+    count: u64,
+    release: f32,
+}
+
+impl Limiter {
+    /// Look-ahead in seconds.
+    pub const LOOKAHEAD: f32 = 0.005;
+
+    fn new(sample_rate: f32) -> Self {
+        let n = ((sample_rate * Self::LOOKAHEAD) as usize).max(1);
+        Self {
+            delay: [vec![0.0; n], vec![0.0; n]],
+            queue: vec![(1.0, 0); n],
+            head: 0,
+            len: 0,
+            average: vec![1.0; n],
+            sum: n as f64,
+            pos: 0,
+            count: 0,
+            release: 1.0,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, l: f32, r: f32, ceiling: f32, release: f32) -> (f32, f32) {
+        let n = self.average.len();
+        let peak = l.abs().max(r.abs());
+        let want = if peak > ceiling { ceiling / peak } else { 1.0 };
+        // Push into the monotonic queue of minimums over the last `n` samples.
+        let cap = self.queue.len();
+        while self.len > 0 {
+            let back = (self.head + self.len - 1) % cap;
+            if self.queue[back].0 >= want {
+                self.len -= 1;
+            } else {
+                break;
+            }
+        }
+        self.queue[(self.head + self.len) % cap] = (want, self.count);
+        self.len += 1;
+        if self.queue[self.head].1 + n as u64 <= self.count {
+            self.head = (self.head + 1) % cap;
+            self.len -= 1;
+        }
+        let held = self.queue[self.head].0;
+        self.count += 1;
+        // Recover at the release rate, never above what the window needs.
+        self.release = if held < self.release {
+            held
+        } else {
+            held + (self.release - held) * release
+        };
+        self.sum += (self.release - self.average[self.pos]) as f64;
+        self.average[self.pos] = self.release;
+        let gain = ((self.sum / n as f64) as f32).min(1.0);
+        let out_l = std::mem::replace(&mut self.delay[0][self.pos], l);
+        let out_r = std::mem::replace(&mut self.delay[1][self.pos], r);
+        self.pos = (self.pos + 1) % n;
+        (
+            (out_l * gain).clamp(-ceiling, ceiling),
+            (out_r * gain).clamp(-ceiling, ceiling),
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum EffectState {
     Eq([[Biquad; 3]; 2]),
@@ -190,6 +368,9 @@ pub enum EffectState {
     Delay { buf: [Vec<f32>; 2], pos: usize },
     Reverb(Box<Reverb>),
     Distortion,
+    Multiband(Box<Multiband>),
+    StereoWidth,
+    Limiter(Box<Limiter>),
 }
 
 impl EffectState {
@@ -206,6 +387,12 @@ impl EffectState {
             }
             EffectKind::Reverb { .. } => EffectState::Reverb(Box::new(Reverb::new(sample_rate))),
             EffectKind::Distortion { .. } => EffectState::Distortion,
+            EffectKind::Multiband { .. } => EffectState::Multiband(Box::new(Multiband {
+                bands: [Bands::default(); 2],
+                env_db: [0.0; 3],
+            })),
+            EffectKind::StereoWidth { .. } => EffectState::StereoWidth,
+            EffectKind::Limiter { .. } => EffectState::Limiter(Box::new(Limiter::new(sample_rate))),
         }
     }
 
@@ -217,6 +404,9 @@ impl EffectState {
                 | (EffectState::Delay { .. }, EffectKind::Delay { .. })
                 | (EffectState::Reverb(_), EffectKind::Reverb { .. })
                 | (EffectState::Distortion, EffectKind::Distortion { .. })
+                | (EffectState::Multiband(_), EffectKind::Multiband { .. })
+                | (EffectState::StereoWidth, EffectKind::StereoWidth { .. })
+                | (EffectState::Limiter(_), EffectKind::Limiter { .. })
         )
     }
 
@@ -252,15 +442,15 @@ impl EffectState {
                     makeup_db,
                 },
             ) => {
-                let coeff = |ms: f32| (-1.0 / (ms.max(0.1) * 0.001 * sample_rate)).exp();
-                let (att, rel) = (coeff(*attack_ms), coeff(*release_ms));
+                let (att, rel) = (
+                    one_pole(*attack_ms, sample_rate),
+                    one_pole(*release_ms, sample_rate),
+                );
                 let slope = 1.0 - 1.0 / ratio.max(1.0);
                 for (a, b) in l.iter_mut().zip(r.iter_mut()) {
                     let level = gain_to_db(a.abs().max(b.abs()));
-                    let target = (level - threshold_db).max(0.0) * slope;
-                    let c = if target > *env_db { att } else { rel };
-                    *env_db = c * *env_db + (1.0 - c) * target;
-                    let g = db_to_gain(makeup_db - *env_db);
+                    let reduction = compress(env_db, level, *threshold_db, slope, att, rel);
+                    let g = db_to_gain(makeup_db - reduction);
                     *a *= g;
                     *b *= g;
                 }
@@ -301,6 +491,71 @@ impl EffectState {
                 let mix = mix.clamp(0.0, 1.0);
                 for x in l.iter_mut().chain(r.iter_mut()) {
                     *x = *x * (1.0 - mix) + (*x * drive).tanh() * norm * mix;
+                }
+            }
+            (
+                EffectState::Multiband(mb),
+                EffectKind::Multiband {
+                    low_hz,
+                    high_hz,
+                    threshold_db,
+                    ratio,
+                    attack_ms,
+                    release_ms,
+                    makeup_db,
+                },
+            ) => {
+                let low = low_hz.clamp(20.0, sample_rate * 0.45);
+                let high = high_hz.clamp(low * 1.5, sample_rate * 0.45);
+                for bands in &mut mb.bands {
+                    bands.lower.set(low, sample_rate);
+                    bands.upper.set(high, sample_rate);
+                    bands.phase.set(high, sample_rate);
+                }
+                let (att, rel) = (
+                    one_pole(*attack_ms, sample_rate),
+                    one_pole(*release_ms, sample_rate),
+                );
+                let slope = 1.0 - 1.0 / ratio.max(1.0);
+                let makeup = db_to_gain(*makeup_db);
+                for (a, b) in l.iter_mut().zip(r.iter_mut()) {
+                    let left = mb.bands[0].split(*a);
+                    let right = mb.bands[1].split(*b);
+                    let (mut out_l, mut out_r) = (0.0, 0.0);
+                    for band in 0..3 {
+                        let level = gain_to_db(left[band].abs().max(right[band].abs()));
+                        let reduction =
+                            compress(&mut mb.env_db[band], level, threshold_db[band], slope, att, rel);
+                        let g = db_to_gain(-reduction);
+                        out_l += left[band] * g;
+                        out_r += right[band] * g;
+                    }
+                    *a = out_l * makeup;
+                    *b = out_r * makeup;
+                }
+            }
+            (EffectState::StereoWidth, EffectKind::StereoWidth { width }) => {
+                let width = width.clamp(0.0, 2.0);
+                for (a, b) in l.iter_mut().zip(r.iter_mut()) {
+                    let mid = (*a + *b) * 0.5;
+                    let side = (*a - *b) * 0.5 * width;
+                    *a = mid + side;
+                    *b = mid - side;
+                }
+            }
+            (
+                EffectState::Limiter(lim),
+                EffectKind::Limiter {
+                    gain_db,
+                    ceiling_db,
+                    release_ms,
+                },
+            ) => {
+                let gain = db_to_gain(*gain_db);
+                let ceiling = db_to_gain(ceiling_db.min(0.0)).max(1e-4);
+                let release = one_pole(*release_ms, sample_rate);
+                for (a, b) in l.iter_mut().zip(r.iter_mut()) {
+                    (*a, *b) = lim.process(*a * gain, *b * gain, ceiling, release);
                 }
             }
             _ => {}
@@ -367,6 +622,104 @@ mod tests {
         let mut r = l.clone();
         chain.process(&fx, &mut l, &mut r, 48000.0);
         assert!(l[4799] < 0.2, "{}", l[4799]);
+    }
+
+    fn run(kind: EffectKind, l: &mut [f32], r: &mut [f32], sample_rate: f32) {
+        let fx = [Effect { enabled: true, kind }];
+        Chain::default().process(&fx, l, r, sample_rate);
+    }
+
+    fn sine(hz: f32, amp: f32, frames: usize) -> Vec<f32> {
+        (0..frames)
+            .map(|i| (i as f32 * hz * std::f32::consts::TAU / 48000.0).sin() * amp)
+            .collect()
+    }
+
+    #[test]
+    fn limiter_holds_the_ceiling_without_clipping_the_start() {
+        let mut l = sine(100.0, 2.0, 48000);
+        let mut r = l.clone();
+        run(
+            EffectKind::Limiter {
+                gain_db: 6.0,
+                ceiling_db: -1.0,
+                release_ms: 50.0,
+            },
+            &mut l,
+            &mut r,
+            48000.0,
+        );
+        let ceiling = db_to_gain(-1.0);
+        assert!(l.iter().all(|v| v.abs() <= ceiling + 1e-6));
+        let delay = (48000.0 * Limiter::LOOKAHEAD) as usize;
+        assert!(
+            l[..delay].iter().all(|v| *v == 0.0),
+            "the look-ahead delays the signal"
+        );
+        // The gain is already down when the first peak comes out, so the wave isn't squared off.
+        let flat = l.windows(2).filter(|w| w[0] == w[1] && w[0].abs() > 0.5).count();
+        assert!(flat < 10, "{flat} clipped samples");
+        assert!(l.iter().fold(0.0f32, |a, v| a.max(v.abs())) > ceiling * 0.95);
+    }
+
+    #[test]
+    fn limiter_leaves_quiet_signal_alone() {
+        let input = sine(440.0, 0.25, 4800);
+        let (mut l, mut r) = (input.clone(), input.clone());
+        run(EffectKind::defaults()[7].clone(), &mut l, &mut r, 48000.0);
+        let delay = (48000.0 * Limiter::LOOKAHEAD) as usize;
+        for (a, b) in l[delay..].iter().zip(&input) {
+            assert!((a - b).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn stereo_width_zero_is_mono() {
+        let (mut l, mut r) = (vec![1.0, 0.5], vec![0.0, 0.5]);
+        run(EffectKind::StereoWidth { width: 0.0 }, &mut l, &mut r, 48000.0);
+        assert_eq!((l, r), (vec![0.5, 0.5], vec![0.5, 0.5]));
+    }
+
+    #[test]
+    fn multiband_bands_sum_flat() {
+        // Above every threshold nothing is compressed, so the bands must add back up.
+        let kind = EffectKind::Multiband {
+            low_hz: 200.0,
+            high_hz: 3000.0,
+            threshold_db: [0.0; 3],
+            ratio: 4.0,
+            attack_ms: 10.0,
+            release_ms: 100.0,
+            makeup_db: 0.0,
+        };
+        for hz in [60.0, 200.0, 1000.0, 3000.0, 9000.0] {
+            let input = sine(hz, 0.5, 48000);
+            let (mut l, mut r) = (input.clone(), input.clone());
+            run(kind.clone(), &mut l, &mut r, 48000.0);
+            let peak = l[24000..].iter().fold(0.0f32, |a, v| a.max(v.abs()));
+            assert!((peak - 0.5).abs() < 0.01, "{hz} Hz: {peak}");
+        }
+    }
+
+    #[test]
+    fn multiband_compresses_only_the_loud_band() {
+        let kind = EffectKind::Multiband {
+            low_hz: 200.0,
+            high_hz: 3000.0,
+            threshold_db: [-30.0, 0.0, 0.0],
+            ratio: 10.0,
+            attack_ms: 1.0,
+            release_ms: 100.0,
+            makeup_db: 0.0,
+        };
+        let level = |hz: f32| {
+            let mut l = sine(hz, 0.5, 48000);
+            let mut r = l.clone();
+            run(kind.clone(), &mut l, &mut r, 48000.0);
+            l[24000..].iter().fold(0.0f32, |a, v| a.max(v.abs()))
+        };
+        assert!(level(50.0) < 0.15, "the low band is held down");
+        assert!((level(1000.0) - 0.5).abs() < 0.02, "the mids pass");
     }
 
     #[test]

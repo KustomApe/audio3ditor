@@ -38,6 +38,20 @@ Drum kits and guitar tones come as plugins. Download a `.a3dplugin` file from th
 
 A track saves its own copy of the settings, so a song still plays after you remove a plugin, except for pads that use samples. Reset goes back to the plugin's own settings. [Plugins](./plugins.md) describes the plugin format.
 
+## Mixing and mastering
+
+**Buses (sends and returns)**: add a Reverb, Delay or empty bus with "＋ Bus" in the mixer. With a track selected, it also gets a send to the new bus. Set how much each track sends with the knobs under "Sends"; "Pre" makes a send pre-fader, so the track's volume and pan don't change it. A bus has its own effects, volume, pan and mute, and stays audible while tracks are soloed, so a soloed track keeps its reverb. The bus's × deletes it along with every send to it.
+
+**Mastering effects**: "＋ Effect" has three more effects, for any track, bus or the master:
+
+- **Multiband**: splits the signal at two crossovers into low, mid and high bands and compresses each with its own threshold.
+- **Stereo Width**: mid/side width (0% is mono, 100% leaves the image alone, 200% doubles the side signal).
+- **Limiter**: a brickwall limiter with 5 ms look-ahead. Gain drives the signal into a ceiling it never exceeds; the look-ahead delays the sound by 5 ms.
+
+**Mastering presets**: the master's "Mastering" menu replaces the master effects with a chain: Streaming (EQ, Multiband, Width and Limiter for about −14 LUFS), Loud (heavier, for club tracks) or Gentle (light compression and a safety limiter). ⌘Z undoes it.
+
+**Loudness meter**: the master shows loudness as EBU R128 / ITU-R BS.1770 define it: Momentary (400 ms), Short-term (3 s), Integrated (gated, since playback started) and Peak (the highest sample since playback started, red above −1 dB). It resets each time playback starts.
+
 ## Exporting
 
 Open the Export window from the File menu, or from the right-click menu of a track name or a clip. It can write four things:
@@ -47,7 +61,7 @@ Open the Export window from the File menu, or from the right-click menu of a tra
 - **Track**: the selected track as it sounds when soloed.
 - **Clip**: only the selected clip, over its own length.
 
-Files are WAV or AIFF, at 16 or 24-bit or 32-bit float. **Normalize** scales the export so its loudest peak reaches the level you set, in dBFS. Stems all get the same gain, so the balance between tracks stays as mixed. **Dither** adds a faint noise before rounding to 16 or 24 bits, so quiet fades don't distort. The metronome is never exported.
+Files are WAV or AIFF, at 16 or 24-bit or 32-bit float. **Normalize** measures the export first, then sets its level. **Peak** scales it so its loudest peak reaches the level you set, in dBFS. **Loudness** brings its integrated loudness (EBU R128) to a LUFS target: a preset (Streaming −14, Apple Music −16, broadcast −23, Club −9) or any value. Loudness never lifts the peak over the peak ceiling; when that stops it short, the status bar says so (add a Limiter to the master to go louder). Stems are normalised by peak only, and all get the same gain, so the balance between tracks stays as mixed. After an export, the status bar shows the file's loudness and peak. **Dither** adds a faint noise before rounding to 16 or 24 bits, so quiet fades don't distort. The metronome is never exported.
 
 ## Recording
 
