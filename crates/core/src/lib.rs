@@ -1,6 +1,7 @@
 //! Editing, undo history and file I/O for Audio3ditor projects. Nothing here touches the GUI or the
 //! audio hardware.
 
+pub mod catalog;
 pub mod demo;
 pub mod edit;
 pub mod export;

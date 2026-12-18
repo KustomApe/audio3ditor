@@ -8,21 +8,33 @@ use audio3ditor_core::{edit, io};
 use audio3ditor_types::{DrumKit, DrumSound, Guitar, Id, PluginEngine, Track, TrackKind};
 use egui::{Context, RichText, Ui};
 
-use crate::{App, theme, widgets};
+use crate::catalog::Browser;
+use crate::{App, catalog, theme, widgets};
 
-/// The installed plugins and where they live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Installed,
+    Browse,
+}
+
+/// The installed plugins and where they live, and the download site's catalogue.
 pub struct Library {
     pub dir: Option<PathBuf>,
     pub installed: Vec<Installed>,
     pub window: bool,
+    pub tab: Tab,
+    pub browser: Browser,
 }
 
 impl Library {
-    pub fn new() -> Self {
+    /// `catalog_url` is the catalogue address saved last time.
+    pub fn new(catalog_url: Option<String>) -> Self {
         let mut lib = Self {
             dir: plugins::default_dir(),
             installed: Vec::new(),
             window: false,
+            tab: Tab::Installed,
+            browser: Browser::new(catalog_url),
         };
         lib.refresh();
         lib
@@ -124,9 +136,16 @@ pub fn menu(app: &mut App, ui: &mut Ui) {
             ui.close_menu();
             app.install_plugin_dialog();
         }
+        if ui.button("Browse Plugins…").clicked() {
+            app.plugins.refresh();
+            app.plugins.window = true;
+            app.plugins.tab = Tab::Browse;
+            ui.close_menu();
+        }
         if ui.button("Plugin Manager").clicked() {
             app.plugins.refresh();
             app.plugins.window = true;
+            app.plugins.tab = Tab::Installed;
             ui.close_menu();
         }
         ui.separator();
@@ -156,6 +175,7 @@ enum Action {
 }
 
 pub fn manager(app: &mut App, ctx: &Context) {
+    catalog::poll(app, ctx);
     if !app.plugins.window {
         return;
     }
@@ -170,9 +190,18 @@ pub fn manager(app: &mut App, ctx: &Context) {
         .default_width(460.0)
         .default_height(380.0)
         .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut app.plugins.tab, Tab::Installed, "Installed");
+                ui.selectable_value(&mut app.plugins.tab, Tab::Browse, "Browse");
+            });
+            ui.separator();
+            if app.plugins.tab == Tab::Browse {
+                catalog::browse(app, ui);
+                return;
+            }
             ui.label(
-                "Download drum kits and guitar tones as .a3dplugin files, then install them here \
-                 or drop them on the window.",
+                "Install drum kits and guitar tones from Browse, or open a downloaded .a3dplugin \
+                 file here or drop it on the window.",
             );
             ui.horizontal(|ui| {
                 if ui.button("Install Plugin…").clicked() {
