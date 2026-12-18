@@ -1,5 +1,6 @@
 //! The Audio3ditor window: transport, arrangement timeline, piano roll, clip editor and mixer.
 
+mod catalog;
 mod editor;
 mod export;
 mod mixer;
@@ -194,7 +195,7 @@ impl App {
             pending: None,
             allow_close: false,
             title: String::new(),
-            plugins: plugins::Library::new(),
+            plugins: plugins::Library::new(cc.storage.and_then(|s| s.get_string(catalog::URL_KEY))),
         };
         app.selected_track = app.session.project.tracks.first().map(|t| t.id);
         if let Some(path) = open {
@@ -1088,6 +1089,10 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string(catalog::URL_KEY, self.plugins.browser.url.trim().to_string());
+    }
+
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.session.dirty {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);

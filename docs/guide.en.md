@@ -31,7 +31,7 @@ Select a MIDI clip and open the Editor tab. Click an empty spot to add a note (d
 
 ## Plugins
 
-Drum kits and guitar tones come as plugins. Download a `.a3dplugin` file from the website, then choose **Plugins ▸ Install Plugin…** or drop the file on the window to install it. The Plugins menu adds a new track that plays an installed plugin. To use a plugin on an existing instrument track, choose it under Instrument in the Editor tab.
+Drum kits and guitar tones come as plugins. **Plugins ▸ Browse Plugins…** lists the plugins on the download site: Install downloads and installs one, and Update (or Update All) brings installed plugins up to the site's newest version. Set where the list comes from by entering the address of the site's `index.json` in the Catalogue field; the app remembers it. Each download is checked against the size and SHA-256 the site lists before it is installed, so a damaged or replaced file never gets in. A `.a3dplugin` file downloaded in a browser installs with **Plugins ▸ Install Plugin…** or by dropping it on the window. The Plugins menu adds a new track that plays an installed plugin. To use a plugin on an existing instrument track, choose it under Instrument in the Editor tab.
 
 - **Drums**: each note plays a pad (kick, snare, hi-hat and so on), and the piano roll's keys show the pad names. The panel on the right sets each pad's level and pan.
 - **Guitar**: knobs set the pick position, sustain and palm muting, and the amp's drive, mid and cabinet.

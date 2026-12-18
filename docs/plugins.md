@@ -143,7 +143,17 @@ This command checks each folder and packs it into `dist/plugins/<id>-<version>.a
 }
 ```
 
-Upload the packages and `index.json` together. The site can build its plugin list from the index. The index also gives a future in-app browser what it needs to download a plugin and check the download with `sha256`. To pack one folder by hand, run `cargo run -p audio3ditor-core --example pack_plugin -- <folder> <package>`.
+Upload the packages and `index.json` together. The site can build its plugin list from the index, and the app's **Plugins ▸ Browse Plugins…** reads it to list, install and update plugins.
+
+### The in-app browser
+
+The Browse tab of the Plugins window loads the catalogue from the address in its Catalogue field, which the app remembers. A build can come with a default: set `AUDIO3DITOR_PLUGIN_INDEX` to the catalogue's URL when building (`AUDIO3DITOR_PLUGIN_INDEX=https://example.com/plugins/index.json just bundle`). The same variable at run time overrides the saved address.
+
+- `url` may be absolute or relative to `index.json`. The pack script writes relative URLs when run without a base URL, so the packages and the index can move together.
+- A download must have exactly `size` bytes and the `sha256` of the catalogue, or it is thrown away before anything is installed. The package's `id` must also match the entry.
+- A plugin whose catalogue `version` is newer than the installed one shows an Update button. Versions compare part by part, numerically where both parts are numbers (`1.10` is newer than `1.9`).
+- Downloads use HTTPS with the system's trusted certificates. The catalogue may also be a `file://` URL or a local path, to try a site's files before uploading them: `just pack-plugins` then point the field at `dist/plugins/index.json`.
+- A catalogue with a `format` newer than 1 is refused with a message to update Audio3ditor. To pack one folder by hand, run `cargo run -p audio3ditor-core --example pack_plugin -- <folder> <package>`.
 
 Serve packages as `application/zip` or `application/octet-stream`. Browsers keep the `.a3dplugin` extension.
 
