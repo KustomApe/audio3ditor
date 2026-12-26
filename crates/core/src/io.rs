@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use audio3ditor_types::{AudioData, ClipKind, Id, Note, PluginEngine, Project, TrackKind};
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
+use symphonia::core::codecs::{CODEC_TYPE_AAC, CODEC_TYPE_NULL, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
@@ -58,6 +58,12 @@ pub fn decode_audio(path: &Path) -> Result<AudioData> {
         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
         .ok_or_else(|| anyhow!("no audio track"))?;
     let track_id = track.id;
+    // symphonia trims MP3 and Ogg itself, but not AAC in MP4.
+    let trim = if track.codec_params.codec == CODEC_TYPE_AAC {
+        crate::m4a::trim(path)
+    } else {
+        None
+    };
     let mut sample_rate = track.codec_params.sample_rate.unwrap_or(0);
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
@@ -98,6 +104,19 @@ pub fn decode_audio(path: &Path) -> Result<AudioData> {
     }
     if channels.is_empty() || sample_rate == 0 {
         bail!("{} contains no audio", path.display());
+    }
+    if let Some(trim) = trim {
+        let (start, frames) = trim.at_rate(sample_rate);
+        let len = channels[0].len();
+        // A trim that would leave nothing is wrong about this file: keep the audio as decoded.
+        if start < len {
+            for ch in &mut channels {
+                ch.drain(..start);
+                if let Some(frames) = frames {
+                    ch.truncate(frames);
+                }
+            }
+        }
     }
     Ok(AudioData {
         sample_rate,
