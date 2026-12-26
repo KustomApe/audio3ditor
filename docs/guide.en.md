@@ -12,13 +12,15 @@ English · [日本語](./guide.md)
 
 | Action | Result |
 | --- | --- |
-| Drag a clip | Move it, also to another track (audio clips only to audio tracks, MIDI clips only to instrument tracks) |
+| Click a clip / Shift- or ⌘-click | Select it / add it to or remove it from the selection |
+| Drag a clip | Move it, with the rest of the selection, also to another track (audio clips only to audio tracks, MIDI clips only to instrument tracks) |
 | Drag a clip's left or right edge | Trim |
 | Hold ⌥ while dragging | Ignore the grid |
-| Click an empty spot | Move the playhead |
+| Click an empty spot | Move the playhead and clear the selection |
+| Drag over empty space | Select the clips it touches (Shift or ⌘ adds to the selection) |
 | Double-click an empty spot on an instrument track | Create a one-bar MIDI clip |
 | Double-click a clip | Open it in the Editor |
-| Right-click | Split, duplicate, normalize, reverse, delete |
+| Right-click | Split, duplicate, normalize, reverse, delete (every selected clip) |
 | Click or drag the ruler | Move the playhead |
 | Shift-drag the ruler | Set the loop region |
 | Right-click the ruler | Add a marker; on a marker, rename it, loop to the next marker or delete it |
@@ -91,9 +93,10 @@ Press R on an audio track to arm it, start recording with ⏺ or the R key, and 
 | L / K | Loop / metronome |
 | M | Add a marker at the playhead |
 | ⌥← / ⌥→ | Previous / next marker |
-| ⌫ | Delete the selected clip (or notes) |
+| ⌫ | Delete the selected clips (or notes) |
+| ⌘A / Esc | Select all clips / clear the selection |
 | ⌘Z / ⇧⌘Z | Undo / redo |
-| ⌘C / ⌘V / ⌘D | Copy / paste at the playhead / duplicate |
+| ⌘C / ⌘V / ⌘D | Copy / paste at the playhead, keeping the spacing / duplicate after the selection |
 | ⌘T / ⇧⌘T | Add an audio / instrument track |
 | ⌘N / ⌘O / ⌘S / ⇧⌘S | New / open / save / save as |
 | ⌘I / ⌘E / ⇧⌘E | Import audio / export the mixdown / export stems |

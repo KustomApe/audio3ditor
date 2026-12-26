@@ -5,6 +5,7 @@ mod editor;
 mod export;
 mod mixer;
 mod plugins;
+mod selection;
 mod theme;
 mod timeline;
 mod transport;
@@ -18,7 +19,7 @@ use std::sync::mpsc;
 use audio3ditor_audio::{Output, Recorder};
 use audio3ditor_core::io::{self, AUDIO_EXTENSIONS, MIDI_EXTENSIONS, MidiScope, PROJECT_EXTENSION};
 use audio3ditor_core::{APP_NAME, Session, demo, edit};
-use audio3ditor_types::{AudioData, Clip, ClipKind, Id, Project, TrackKind};
+use audio3ditor_types::{AudioData, Clip, Id, Project, TrackKind};
 use egui::{Context, Key, KeyboardShortcut, Modifiers};
 
 pub use audio3ditor_core::APP_NAME as NAME;
@@ -111,6 +112,9 @@ pub struct PianoView {
     pub note_length: f64,
     pub velocity: u8,
     pub selected_note: Option<usize>,
+    /// The primary clip when the note selection was last checked: `selected_note` is a note of
+    /// it, and is forgotten once another clip becomes primary.
+    pub note_clip: Option<Id>,
     pub centered_on: Option<Id>,
 }
 
@@ -120,7 +124,11 @@ pub struct App {
     idle_position: f64,
     recording: Option<Recording>,
     pub(crate) selected_track: Option<Id>,
-    pub(crate) selected_clip: Option<Id>,
+    pub(crate) selection: selection::Selection,
+    /// While a marquee is dragged: the clips selected before it began, and its rectangle.
+    pub(crate) marquee: Option<(Vec<Id>, egui::Rect)>,
+    /// While clips are dragged: where each of them was when the drag began.
+    pub(crate) move_origins: Vec<edit::ClipOrigin>,
     pub(crate) view: TimelineView,
     pub(crate) piano: PianoView,
     pub(crate) snap: Snap,
@@ -135,7 +143,8 @@ pub struct App {
     pub(crate) master_meter: [f32; 2],
     pub(crate) loudness: audio3ditor_dsp::LoudnessReading,
     pub(crate) status: String,
-    clipboard: Option<(Clip, Id)>,
+    /// Copied clips, each with the track it was copied from.
+    clipboard: Vec<(Clip, Id)>,
     loads: (mpsc::Sender<Loaded>, mpsc::Receiver<Loaded>),
     loading: usize,
     pub(crate) export: export::Exporter,
@@ -163,7 +172,9 @@ impl App {
             idle_position: 0.0,
             recording: None,
             selected_track: None,
-            selected_clip: None,
+            selection: Default::default(),
+            marquee: None,
+            move_origins: Vec::new(),
             ruler_menu: None,
             view: TimelineView {
                 px_per_beat: 28.0,
@@ -179,6 +190,7 @@ impl App {
                 note_length: 1.0,
                 velocity: 100,
                 selected_note: None,
+                note_clip: None,
                 centered_on: None,
             },
             snap: Snap::Sixteenth,
@@ -191,7 +203,7 @@ impl App {
             master_meter: [0.0; 2],
             loudness: Default::default(),
             status,
-            clipboard: None,
+            clipboard: Vec::new(),
             loads: mpsc::channel(),
             loading: 0,
             export: export::Exporter::new(device_rate),
@@ -314,7 +326,8 @@ impl App {
             .count();
         let name = format!("Take {}", takes + 1);
         let source = edit::add_source(project, name, data);
-        self.selected_clip = edit::add_audio_clip(project, rec.track, source, rec.start);
+        let clip = edit::add_audio_clip(project, rec.track, source, rec.start);
+        self.selection.set(clip);
         self.status = "Recording added".into();
     }
 
@@ -354,21 +367,24 @@ impl App {
         if self.selected_track == Some(id) {
             self.selected_track = self.session.project.tracks.first().map(|t| t.id);
         }
-        if self
-            .selected_clip
-            .is_some_and(|c| self.session.project.clip(c).is_none())
-        {
-            self.selected_clip = None;
-        }
+        let p = &self.session.project;
+        self.selection.retain(|&c| p.clip(c).is_some());
     }
 
     pub(crate) fn split_at_playhead(&mut self) {
         let at = self.position_beats();
         let project = &mut self.session.project;
         let bpm = project.bpm;
-        let targets: Vec<Id> = match self.selected_clip {
-            Some(c) => vec![c],
-            None => project
+        let selected: Vec<Id> = self
+            .selection
+            .ids()
+            .iter()
+            .copied()
+            .filter(|&id| project.clip(id).is_some_and(|c| c.start < at && c.end(bpm) > at))
+            .collect();
+        let targets: Vec<Id> = match self.selection.is_empty() {
+            false => selected,
+            true => project
                 .tracks
                 .iter()
                 .filter(|t| Some(t.id) == self.selected_track)
@@ -406,51 +422,66 @@ impl App {
         }
     }
 
-    pub(crate) fn delete_selection(&mut self) {
-        if let Some(id) = self.selected_clip.take() {
-            edit::delete_clip(&mut self.session.project, id);
+    /// Forgets the selected note once another clip is primary, however the selection changed: the
+    /// note's index means nothing in another clip.
+    pub(crate) fn forget_stale_note(&mut self) {
+        let primary = self.selection.primary();
+        if self.piano.note_clip != primary {
+            self.piano.selected_note = None;
+            self.piano.note_clip = primary;
         }
     }
 
+    pub(crate) fn select_all_clips(&mut self) {
+        let p = &self.session.project;
+        self.selection
+            .set_all(p.tracks.iter().flat_map(|t| &t.clips).map(|c| c.id));
+    }
+
+    pub(crate) fn delete_selection(&mut self) {
+        for &id in self.selection.ids() {
+            edit::delete_clip(&mut self.session.project, id);
+        }
+        self.selection.clear();
+    }
+
     pub(crate) fn duplicate_selection(&mut self) {
-        if let Some(id) = self.selected_clip {
-            self.selected_clip = edit::duplicate_clip(&mut self.session.project, id).or(Some(id));
+        if !self.selection.is_empty() {
+            let copies = edit::duplicate_clips(&mut self.session.project, self.selection.ids());
+            self.selection.set_all(copies);
         }
     }
 
     fn copy_selection(&mut self) {
-        if let Some(id) = self.selected_clip {
-            let p = &self.session.project;
-            if let (Some(clip), Some((t, _))) = (p.clip(id), p.find_clip(id)) {
-                self.clipboard = Some((clip.clone(), p.tracks[t].id));
-                self.status = format!("Copied {}", clip.name);
-            }
+        let p = &self.session.project;
+        let copied: Vec<(Clip, Id)> = self
+            .selection
+            .ids()
+            .iter()
+            .filter_map(|&id| Some((p.clip(id)?.clone(), p.tracks[p.find_clip(id)?.0].id)))
+            .collect();
+        match copied.as_slice() {
+            [] => return,
+            [(clip, _)] => self.status = format!("Copied {}", clip.name),
+            many => self.status = format!("Copied {} clips", many.len()),
         }
+        self.clipboard = copied;
     }
 
     fn paste(&mut self) {
-        let Some((clip, from)) = self.clipboard.clone() else {
+        if self.clipboard.is_empty() {
             return;
-        };
+        }
         let at = self.position_beats();
-        let p = &mut self.session.project;
-        let wanted = match clip.kind {
-            ClipKind::Audio(_) => TrackKind::Audio,
-            ClipKind::Midi(_) => TrackKind::Instrument,
-        };
-        let track = self
-            .selected_track
-            .filter(|id| p.track(*id).is_some_and(|t| t.kind == wanted))
-            .or_else(|| p.track(from).map(|t| t.id));
-        let Some(track) = track else { return };
-        let id = p.alloc_id();
-        let Some(t) = p.track_mut(track) else { return };
-        t.clips.push(Clip {
-            id,
-            start: at,
-            ..clip
-        });
-        self.selected_clip = Some(id);
+        let pasted = edit::paste_clips(
+            &mut self.session.project,
+            &self.clipboard,
+            at,
+            self.selected_track,
+        );
+        if !pasted.is_empty() {
+            self.selection.set_all(pasted);
+        }
     }
 
     pub(crate) fn undo(&mut self) {
@@ -467,9 +498,7 @@ impl App {
 
     fn after_history(&mut self) {
         let p = &self.session.project;
-        if self.selected_clip.is_some_and(|c| p.clip(c).is_none()) {
-            self.selected_clip = None;
-        }
+        self.selection.retain(|&c| p.clip(c).is_some());
         if self.selected_track.is_some_and(|t| p.track(t).is_none()) {
             self.selected_track = p.tracks.first().map(|t| t.id);
         }
@@ -481,7 +510,7 @@ impl App {
     fn replace_session(&mut self, session: Session) {
         self.stop();
         self.session = session;
-        self.selected_clip = None;
+        self.selection.clear();
         self.selected_track = self.session.project.tracks.first().map(|t| t.id);
         self.piano.selected_note = None;
         self.seek_beats(0.0);
@@ -727,7 +756,8 @@ impl App {
                         }
                     };
                     let source = edit::add_source(p, name.clone(), data);
-                    self.selected_clip = edit::add_audio_clip(p, track, source, loaded.at);
+                    let clip = edit::add_audio_clip(p, track, source, loaded.at);
+                    self.selection.set(clip);
                     self.selected_track = Some(track);
                     self.status = format!("Imported {name}");
                 }
@@ -739,6 +769,7 @@ impl App {
     // Frame -------------------------------------------------------------------------------------
 
     fn shortcuts(&mut self, ctx: &Context) {
+        self.forget_stale_note();
         use egui::Event;
         let cmd = Modifiers::COMMAND;
         let shift_cmd = Modifiers::COMMAND | Modifiers::SHIFT;
@@ -783,6 +814,13 @@ impl App {
         if consume(cmd, Key::D) {
             self.duplicate_selection();
         }
+        if consume(cmd, Key::A) {
+            self.select_all_clips();
+        }
+        if consume(Modifiers::NONE, Key::Escape) {
+            self.selection.clear();
+            self.piano.selected_note = None;
+        }
         let (copy, paste) = ctx.input(|i| {
             (
                 i.events.iter().any(|e| matches!(e, Event::Copy)),
@@ -817,8 +855,9 @@ impl App {
             self.split_at_playhead();
         }
         if consume(none, Key::Delete) || consume(none, Key::Backspace) {
+            self.forget_stale_note();
             if let (Some(i), BottomTab::Editor, Some(clip)) =
-                (self.piano.selected_note, self.bottom, self.selected_clip)
+                (self.piano.selected_note, self.bottom, self.selection.primary())
             {
                 editor::delete_note(self, clip, i);
             } else {
@@ -911,13 +950,13 @@ impl App {
                 }
                 if ui
                     .add_enabled(
-                        self.selected_clip.is_some(),
+                        self.selection.primary().is_some(),
                         egui::Button::new("Export Selected Clip…"),
                     )
                     .clicked()
                 {
                     ui.close_menu();
-                    if let Some(id) = self.selected_clip {
+                    if let Some(id) = self.selection.primary() {
                         export::open(self, export::What::Clip(id));
                     }
                 }
@@ -949,7 +988,7 @@ impl App {
                     ui.close_menu();
                 }
                 ui.separator();
-                let has_clip = self.selected_clip.is_some();
+                let has_clip = self.selection.primary().is_some();
                 if ui
                     .add_enabled(has_clip, egui::Button::new("Copy                ⌘C"))
                     .clicked()
@@ -959,7 +998,7 @@ impl App {
                 }
                 if ui
                     .add_enabled(
-                        self.clipboard.is_some(),
+                        !self.clipboard.is_empty(),
                         egui::Button::new("Paste               ⌘V"),
                     )
                     .clicked()
@@ -1004,6 +1043,18 @@ impl App {
                     .clicked()
                 {
                     self.delete_selection();
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Select All Clips   ⌘A").clicked() {
+                    self.select_all_clips();
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(has_clip, egui::Button::new("Deselect             Esc"))
+                    .clicked()
+                {
+                    self.selection.clear();
                     ui.close_menu();
                 }
             });
