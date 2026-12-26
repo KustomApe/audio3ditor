@@ -141,6 +141,10 @@ File ▸ Audio Settings… (⌘,) picks the output device for playback, the inpu
 
 `Name.a3d` is a folder. `project.json` holds the tracks and clips, and `audio/<id>.wav` (32-bit float) holds the source audio. Sources never change once written, so saving writes only the new ones.
 
+**File ▸ Open Recent** lists up to 10 projects you opened or saved lately. One that can't be found is greyed out. **Clear Menu** empties the list.
+
+**Autosave and recovery**: while a project has unsaved changes, it is written every 2 minutes to `~/Library/Application Support/Audio3ditor/Autosave/` (only new source audio is written each time). Saving, or closing it without saving, removes that copy. If the app crashes or is forced to quit and leaves an autosave behind, the next launch asks "Recover unsaved changes?". **Recover** opens the last autosave (still unsaved, so save it to keep it) and **Discard** throws it away.
+
 ## Licences
 
 Audio3ditor is under the MIT licence. **Help ▸ Third-Party Licenses…** opens, in your browser, the list of the open-source libraries built into it and their licences.
