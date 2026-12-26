@@ -112,6 +112,7 @@ pub struct PianoView {
     pub velocity: u8,
     pub selected_note: Option<usize>,
     pub centered_on: Option<Id>,
+    pub tools: editor::NoteTools,
 }
 
 pub struct App {
@@ -177,6 +178,7 @@ impl App {
                 velocity: 100,
                 selected_note: None,
                 centered_on: None,
+                tools: Default::default(),
             },
             snap: Snap::Sixteenth,
             drag: None,

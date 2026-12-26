@@ -29,6 +29,14 @@ Drop files on the window to import them: audio files, `.mid` files and `.a3d` pr
 
 Select a MIDI clip and open the Editor tab. Click an empty spot to add a note (drag to set its length), drag a note to move it, drag its right edge to change its length, and right-click or double-click it to delete it. Delete also removes the selected notes, and the Velocity field changes their velocity. The panel on the right adjusts the track's synth: drag a knob up or down, hold Shift for fine steps, and double-click to reset it.
 
+**Quantize** snaps notes to the snap grid. Raise **Swing** next to it above 50% to delay the second of every two grid steps (67% gives a triplet feel). The **Tools** menu acts on every note of the clip:
+
+- **Humanize**: moves timing (± milliseconds) and velocity (±) a little, at random
+- **Set / Scale Velocity**: one velocity for all, or every velocity multiplied
+- **Velocity Ramp**: velocities change in a straight line from the first note to the last, for a crescendo or diminuendo
+- **Legato**: each note lasts until the next one starts (a chord's notes together)
+- **Fixed Length**: every note as long as the New notes length
+
 ## Plugins
 
 Drum kits and guitar tones come as plugins. **Plugins ▸ Browse Plugins…** lists the plugins on the download site: Install downloads and installs one, and Update (or Update All) brings installed plugins up to the site's newest version. Set where the list comes from by entering the address of the site's `index.json` in the Catalogue field; the app remembers it. Each download is checked against the size and SHA-256 the site lists before it is installed, so a damaged or replaced file never gets in. A `.a3dplugin` file downloaded in a browser installs with **Plugins ▸ Install Plugin…** or by dropping it on the window. The Plugins menu adds a new track that plays an installed plugin. To use a plugin on an existing instrument track, choose it under Instrument in the Editor tab.
