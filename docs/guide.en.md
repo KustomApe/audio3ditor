@@ -8,6 +8,8 @@ English · [日本語](./guide.md)
 - **Middle**: the timeline. Track headers on the left (name, M = mute, S = solo, R = record arm, volume, meter) and the ruler on top.
 - **Bottom**: the Mixer and Editor tabs (switch with Tab).
 
+**Tempo and metronome**: tap the Tap button next to BPM, or the T key, in time with the music, and the tempo follows the gaps between the last eight taps (pause for two seconds to start over). Right-click the Click button to set the metronome's volume and sound (Click, Woodblock or Beep), whether the first beat of each bar is accented, and whether it plays only while recording. The settings are saved with the project.
+
 ## Timeline
 
 | Action | Result |
@@ -91,6 +93,7 @@ Press R on an audio track to arm it, start recording with ⏺ or the R key, and 
 | ← → | Move the playhead by one grid step |
 | S | Split at the playhead |
 | L / K | Loop / metronome |
+| T | Tap tempo (tap twice or more and the tempo follows) |
 | M | Add a marker at the playhead |
 | ⌥← / ⌥→ | Previous / next marker |
 | ⌫ | Delete the selected clips (or notes) |

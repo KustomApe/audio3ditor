@@ -510,6 +510,50 @@ pub struct LoopRegion {
     pub end: f64,
 }
 
+/// The sound of the metronome.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClickSound {
+    #[default]
+    Click,
+    Woodblock,
+    Beep,
+}
+
+impl ClickSound {
+    pub const ALL: [ClickSound; 3] = [ClickSound::Click, ClickSound::Woodblock, ClickSound::Beep];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ClickSound::Click => "Click",
+            ClickSound::Woodblock => "Woodblock",
+            ClickSound::Beep => "Beep",
+        }
+    }
+}
+
+/// How the metronome sounds. Whether it plays at all is `Project::metronome`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Metronome {
+    pub volume_db: f32,
+    pub sound: ClickSound,
+    /// Play the first beat of each bar higher.
+    pub accent: bool,
+    /// Click only while recording.
+    pub only_recording: bool,
+}
+
+impl Default for Metronome {
+    fn default() -> Self {
+        Self {
+            volume_db: 0.0,
+            sound: ClickSound::Click,
+            accent: true,
+            only_recording: false,
+        }
+    }
+}
+
 /// A named position on the timeline, such as the start of a verse.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Marker {
@@ -531,6 +575,8 @@ pub struct Project {
     pub sources: BTreeMap<Id, Source>,
     pub looping: LoopRegion,
     pub metronome: bool,
+    #[serde(default)]
+    pub click: Metronome,
     pub next_id: Id,
     /// Sorted by position.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -553,6 +599,7 @@ impl Default for Project {
                 end: 16.0,
             },
             metronome: false,
+            click: Metronome::default(),
             next_id: 1,
             markers: Vec::new(),
         }
