@@ -4,6 +4,7 @@ mod catalog;
 mod devices;
 mod editor;
 mod export;
+mod licenses;
 mod mixer;
 mod plugins;
 mod selection;
@@ -1226,6 +1227,7 @@ impl App {
             ui.menu_button("Help", |ui| {
                 ui.label(format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION")));
                 update::menu(self, ui);
+                licenses::menu(self, ui);
                 ui.separator();
                 for (k, v) in [
                     ("Space", "Play / Stop"),

@@ -22,6 +22,10 @@ pack-plugins base_url="":
 render-kits:
     ./scripts/render-kits.nu
 
+# List the licences of the crates in the app in target/ThirdPartyLicenses.html (scripts/licenses.nu)
+licenses:
+    ./scripts/licenses.nu
+
 # Build target/bundle/Audio3ditor.app (scripts/bundle.nu)
 bundle:
     ./scripts/bundle.nu
