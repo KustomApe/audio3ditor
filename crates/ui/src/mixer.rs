@@ -3,7 +3,7 @@
 
 use audio3ditor_core::mixing::{self, BusPreset, DEFAULT_SEND_DB, MasteringPreset};
 use audio3ditor_dsp::LoudnessReading;
-use audio3ditor_types::{Effect, EffectKind, Id, TrackKind, TrackSend};
+use audio3ditor_types::{AmpModel, Cabinet, Effect, EffectKind, Id, TrackKind, TrackSend};
 use egui::{Color32, CornerRadius, RichText, Ui, vec2};
 
 use crate::{App, theme, widgets};
@@ -490,6 +490,53 @@ fn params(ui: &mut Ui, kind: &mut EffectKind) {
             widgets::knob(ui, gain_db, 0.0..=24.0, 0.0, "Gain", db);
             widgets::knob(ui, ceiling_db, -12.0..=0.0, -1.0, "Ceiling", db);
             widgets::knob(ui, release_ms, 1.0..=1000.0, 80.0, "Release", ms);
+        }
+        EffectKind::Amp {
+            model,
+            gain,
+            bass_db,
+            mid_db,
+            treble_db,
+            presence_db,
+            cabinet,
+            mic,
+            gate_db,
+            level_db,
+        } => {
+            ui.vertical(|ui| {
+                egui::ComboBox::from_id_salt(ui.next_auto_id())
+                    .selected_text(model.label())
+                    .show_ui(ui, |ui| {
+                        for m in AmpModel::ALL {
+                            ui.selectable_value(model, m, m.label());
+                        }
+                    });
+                egui::ComboBox::from_id_salt(ui.next_auto_id())
+                    .selected_text(cabinet.label())
+                    .show_ui(ui, |ui| {
+                        for c in Cabinet::ALL {
+                            ui.selectable_value(cabinet, c, c.label());
+                        }
+                    });
+            });
+            widgets::knob(ui, gain, 0.0..=1.0, 0.5, "Gain", pct);
+            widgets::knob(ui, bass_db, -12.0..=12.0, 0.0, "Bass", db);
+            widgets::knob(ui, mid_db, -12.0..=12.0, 0.0, "Mid", db);
+            widgets::knob(ui, treble_db, -12.0..=12.0, 0.0, "Treble", db);
+            widgets::knob(ui, presence_db, -12.0..=12.0, 0.0, "Presence", db);
+            widgets::knob(ui, mic, 0.0..=1.0, 0.3, "Mic", |v| {
+                if v < 0.15 {
+                    "Centre".into()
+                } else if v > 0.85 {
+                    "Edge".into()
+                } else {
+                    pct(v)
+                }
+            });
+            widgets::knob(ui, gate_db, -96.0..=-30.0, -96.0, "Gate", |v| {
+                if v <= -95.0 { "Off".into() } else { db(v) }
+            });
+            widgets::knob(ui, level_db, -24.0..=12.0, 0.0, "Level", db);
         }
     });
 }
