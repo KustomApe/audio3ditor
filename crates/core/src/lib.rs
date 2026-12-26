@@ -6,6 +6,7 @@ pub mod demo;
 pub mod edit;
 pub mod export;
 pub mod io;
+mod m4a;
 pub mod mixing;
 pub mod plugins;
 pub mod tap;
