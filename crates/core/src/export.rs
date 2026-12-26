@@ -10,8 +10,11 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use audio3ditor_dsp::{Engine, Loudness, LoudnessReading};
-use audio3ditor_types::{Id, Project, db_to_gain, gain_to_db};
+use audio3ditor_dsp::{Engine, Loudness, LoudnessReading, drums};
+use audio3ditor_types::{
+    Clip, ClipKind, Id, MidiClip, Note, PluginEngine, PluginInstance, Project, TrackKind, db_to_gain,
+    gain_to_db,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileType {
@@ -237,6 +240,75 @@ pub fn export_stems(
     render(&passes, options, progress)?;
     Ok(passes.into_iter().map(|p| p.path).collect())
 }
+
+/// The strengths each drum pad is rendered at by [`export_kit_samples`], as a name and a MIDI
+/// velocity, so another sampler can switch layers as a real drum brightens with harder hits.
+pub const VELOCITY_LAYERS: [(&str, u8); 3] = [("soft", 48), ("medium", 88), ("hard", 127)];
+
+/// Seconds of a kit's room reverb kept after a hit has died away.
+const ROOM_TAIL: f64 = 1.2;
+
+/// Renders every pad of drum kit `plugin` at each of [`VELOCITY_LAYERS`] to its own one-shot
+/// file in `dir`, named `<note> <pad> (<layer>).<ext>`, as the kit plays them, room included, for
+/// use in other samplers. `options.start`, `end` and `tail` are ignored, and the files keep the
+/// level each hit plays at, so soft hits stay quieter. Returns the files written.
+pub fn export_kit_samples(
+    plugin: &PluginInstance,
+    dir: &Path,
+    options: &ExportOptions,
+    progress: impl FnMut(f32),
+) -> Result<Vec<PathBuf>> {
+    let PluginEngine::Drums(kit) = &plugin.engine else {
+        bail!("{} is not a drum kit", plugin.name);
+    };
+    if matches!(options.normalize, Some(Normalize::Loudness { .. })) {
+        bail!("drum samples can't be normalised to a loudness; use peak normalisation");
+    }
+    let room = if kit.room > 0.0 { ROOM_TAIL } else { 0.0 };
+    let ext = options.file_type.extension();
+    let mut passes = Vec::new();
+    for pad in &kit.pads {
+        for (layer, velocity) in VELOCITY_LAYERS {
+            let mut p = Project::default();
+            let track = p.add_track(TrackKind::Instrument);
+            let clip = p.alloc_id();
+            let t = p.track_mut(track).context("the track was just added")?;
+            t.plugin = Some(plugin.clone());
+            t.clips.push(Clip {
+                id: clip,
+                name: pad.name.clone(),
+                start: 0.0,
+                kind: ClipKind::Midi(MidiClip {
+                    length: HIT_BEATS,
+                    notes: vec![Note {
+                        pitch: pad.note,
+                        velocity,
+                        start: 0.0,
+                        length: HIT_BEATS,
+                    }],
+                }),
+            });
+            let secs = drums::length(&pad.sound) + room;
+            let end = p.secs_to_beats(secs).max(HIT_BEATS);
+            let name = format!("{:02} {} ({layer}).{ext}", pad.note, safe_name(&pad.name));
+            passes.push(
+                ExportOptions {
+                    tail: 0.0,
+                    ..options.clone()
+                }
+                .pass(p, dir.join(name), 0.0, end),
+            );
+        }
+    }
+    if passes.is_empty() {
+        bail!("the kit has no pads");
+    }
+    render(&passes, options, progress)?;
+    Ok(passes.into_iter().map(|p| p.path).collect())
+}
+
+/// The length of the note that triggers a one-shot pad.
+const HIT_BEATS: f64 = 0.25;
 
 /// `<song> - 01 <track>.<ext>`, with characters that can't appear in file names replaced.
 pub fn stem_file_name(song: &str, index: usize, track: &str, ext: &str) -> String {
@@ -770,5 +842,28 @@ mod tests {
             "a_b - 01 hidden.wav"
         );
         assert_eq!(stem_file_name("", 11, "Kick", "aiff"), "Untitled - 12 Kick.aiff");
+    }
+
+    #[test]
+    fn renders_each_pad_at_each_strength() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/metal-kit");
+        let kit = crate::plugins::read_installed(&root).unwrap().manifest.instance();
+        let dir = temp_dir("kit-samples");
+        let p = Project::default();
+        let files = export_kit_samples(
+            &kit,
+            &dir,
+            &options(&p, FileType::Wav, SampleFormat::Int24),
+            |_| {},
+        )
+        .unwrap();
+        let PluginEngine::Drums(drums) = &kit.engine else {
+            unreachable!()
+        };
+        assert_eq!(files.len(), drums.pads.len() * VELOCITY_LAYERS.len());
+        let snare = |layer: &str| io::decode_audio(&dir.join(format!("38 Snare ({layer}).wav"))).unwrap();
+        let (soft, hard) = (snare("soft"), snare("hard"));
+        assert!(peak(&hard) > peak(&soft) * 1.5, "hard hits are louder");
+        assert!(peak(&hard) < 1.0, "and don't clip");
     }
 }
