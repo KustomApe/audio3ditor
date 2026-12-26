@@ -346,6 +346,13 @@ impl App {
         self.selected_track = Some(id);
     }
 
+    pub(crate) fn duplicate_track(&mut self, id: Id) {
+        if let Some(copy) = edit::duplicate_track(&mut self.session.project, id) {
+            self.selected_track = Some(copy);
+            self.selected_clip = None;
+        }
+    }
+
     pub(crate) fn delete_track(&mut self, id: Id) {
         edit::delete_track(&mut self.session.project, id);
         if self.selected_track == Some(id) {
@@ -945,6 +952,10 @@ impl App {
                     }
                     if ui.button("Move Down").clicked() {
                         edit::move_track(&mut self.session.project, id, 1);
+                        ui.close_menu();
+                    }
+                    if ui.button("Duplicate Track").clicked() {
+                        self.duplicate_track(id);
                         ui.close_menu();
                     }
                     if ui.button("Delete Track").clicked() {

@@ -339,6 +339,25 @@ pub struct Track {
     pub plugin: Option<PluginInstance>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sends: Vec<TrackSend>,
+    /// The track's height on the timeline, as a multiple of the usual height.
+    #[serde(
+        default = "Track::default_height",
+        skip_serializing_if = "Track::is_default_height"
+    )]
+    pub height: f32,
+}
+
+impl Track {
+    pub const MIN_HEIGHT: f32 = 0.5;
+    pub const MAX_HEIGHT: f32 = 4.0;
+
+    fn default_height() -> f32 {
+        1.0
+    }
+
+    fn is_default_height(h: &f32) -> bool {
+        *h == 1.0
+    }
 }
 
 /// A copy of a track's signal sent to a bus.
@@ -512,6 +531,7 @@ impl Project {
             synth: Synth::default(),
             plugin: None,
             sends: Vec::new(),
+            height: 1.0,
         });
         id
     }

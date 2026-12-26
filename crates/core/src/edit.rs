@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use audio3ditor_types::{
-    AudioClip, AudioData, Clip, ClipKind, Id, MidiClip, Note, PluginInstance, Project, Source, TrackKind,
-    gain_to_db,
+    AudioClip, AudioData, Clip, ClipKind, Id, MidiClip, Note, PluginInstance, Project, Source, Track,
+    TrackKind, gain_to_db,
 };
 
 /// The shortest a clip may be trimmed to, in beats.
@@ -355,6 +355,30 @@ pub fn delete_track(project: &mut Project, track: Id) {
     project.tracks.retain(|t| t.id != track);
 }
 
+/// Copies `track` with its clips, effects, sends and instrument to just below it, sharing the
+/// source audio. Returns the copy.
+pub fn duplicate_track(project: &mut Project, track: Id) -> Option<Id> {
+    let i = project.tracks.iter().position(|t| t.id == track)?;
+    let mut copy = project.tracks[i].clone();
+    copy.id = project.alloc_id();
+    copy.name = format!("{} copy", copy.name);
+    copy.solo = false;
+    copy.armed = false;
+    for clip in &mut copy.clips {
+        clip.id = project.alloc_id();
+    }
+    let id = copy.id;
+    project.tracks.insert(i + 1, copy);
+    Some(id)
+}
+
+/// Sets `track`'s height on the timeline, as a multiple of the usual height.
+pub fn set_track_height(project: &mut Project, track: Id, height: f32) {
+    if let Some(t) = project.track_mut(track) {
+        t.height = height.clamp(Track::MIN_HEIGHT, Track::MAX_HEIGHT);
+    }
+}
+
 /// Moves `track` one place up (`-1`) or down (`1`).
 pub fn move_track(project: &mut Project, track: Id, by: isize) {
     let Some(i) = project.tracks.iter().position(|t| t.id == track) else {
@@ -484,5 +508,36 @@ mod tests {
         move_clip(&mut p, clip, 8.0, other);
         assert_eq!(p.tracks[2].clips.len(), 1);
         assert!(p.track(track).unwrap().clips.is_empty());
+    }
+
+    #[test]
+    fn duplicates_tracks() {
+        let mut p = Project::default();
+        let a = p.add_track(TrackKind::Audio);
+        let b = p.add_track(TrackKind::Audio);
+        let s = add_source(
+            &mut p,
+            "tone",
+            AudioData {
+                sample_rate: 100,
+                channels: vec![vec![0.5; 100]],
+            },
+        );
+        let clip = add_audio_clip(&mut p, a, s, 2.0).unwrap();
+        p.track_mut(a).unwrap().solo = true;
+        let copy = duplicate_track(&mut p, a).unwrap();
+        let ids: Vec<Id> = p.tracks.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![a, copy, b], "the copy goes just below");
+        let t = p.track(copy).unwrap();
+        assert_eq!(t.name, "Audio 1 copy");
+        assert!(!t.solo);
+        assert_eq!(t.clips.len(), 1);
+        assert_ne!(t.clips[0].id, clip, "the clips get new ids");
+        assert_eq!(t.clips[0].start, 2.0);
+        assert_eq!(p.sources.len(), 1, "the audio is shared");
+        assert_eq!(duplicate_track(&mut p, 999), None);
+
+        set_track_height(&mut p, copy, 10.0);
+        assert_eq!(p.track(copy).unwrap().height, Track::MAX_HEIGHT);
     }
 }

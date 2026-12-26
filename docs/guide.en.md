@@ -19,6 +19,8 @@ English · [日本語](./guide.md)
 | Double-click an empty spot on an instrument track | Create a one-bar MIDI clip |
 | Double-click a clip | Open it in the Editor |
 | Right-click | Split, duplicate, normalize, reverse, delete |
+| Right-click a track name | Move it up or down, duplicate, export, change its color (from the palette or any color), reset its height, delete |
+| Drag the bottom edge of a track header | Change that track's height (⌥ for every track; double-click to reset) |
 | Click or drag the ruler | Move the playhead |
 | Shift-drag the ruler | Set the loop region |
 | Scroll / ⌘-scroll (pinch) | Scroll / zoom |
