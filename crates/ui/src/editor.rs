@@ -2,13 +2,13 @@
 //! audio clips.
 
 use audio3ditor_core::edit;
-use audio3ditor_types::{ClipKind, Id, Note, Synth, TrackKind, Waveform, db_to_gain, note_name};
+use audio3ditor_types::{ClipKind, FadeCurve, Id, Note, Synth, TrackKind, Waveform, db_to_gain, note_name};
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2,
     vec2,
 };
 
-use crate::{App, plugins, theme, waveform, widgets};
+use crate::{App, plugins, theme, timeline, waveform, widgets};
 
 const KEY_W: f32 = 46.0;
 const KEY_H: f32 = 12.0;
@@ -34,8 +34,10 @@ pub fn delete_note(app: &mut App, clip: Id, index: usize) {
 }
 
 pub fn show(app: &mut App, ui: &mut Ui) {
+    app.forget_stale_note();
     let clip = app
-        .selected_clip
+        .selection
+        .primary()
         .and_then(|id| app.session.project.clip(id).map(|c| (id, c.kind.clone())));
     match clip {
         Some((id, ClipKind::Midi(_))) => {
@@ -176,6 +178,18 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
                     .suffix(" s")
                     .fixed_decimals(2),
             );
+            ui.label("Curve");
+            egui::ComboBox::from_id_salt(("fade-curve", id))
+                .selected_text(a.fade_curve.label())
+                .show_ui(ui, |ui| {
+                    for curve in FadeCurve::ALL {
+                        ui.selectable_value(&mut a.fade_curve, curve, curve.label());
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "The shape of the fades, and of the crossfades where the clip overlaps another",
+                );
         });
         ui.horizontal(|ui| {
             ui.label(
@@ -254,12 +268,14 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
     );
     let fade = Stroke::new(1.5_f32, theme::TEXT.gamma_multiply(0.8));
     if a.fade_in > 0.0 {
-        let x = rect.left() + (a.fade_in / secs_per_px) as f32;
-        painter.line_segment([rect.left_bottom(), pos2(x, rect.top())], fade);
+        let w = (a.fade_in / secs_per_px) as f32;
+        let line = timeline::fade_line(rect, rect.left(), w, a.fade_curve, true);
+        painter.add(egui::Shape::line(line, fade));
     }
     if a.fade_out > 0.0 {
-        let x = rect.right() - (a.fade_out / secs_per_px) as f32;
-        painter.line_segment([pos2(x, rect.top()), rect.right_bottom()], fade);
+        let w = (a.fade_out / secs_per_px) as f32;
+        let line = timeline::fade_line(rect, rect.right() - w, w, a.fade_curve, false);
+        painter.add(egui::Shape::line(line, fade));
     }
     let local = (app.position_beats() - clip.start) * 60.0 / p.bpm;
     if local >= 0.0 && local <= a.length {
@@ -276,6 +292,7 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
     // Toolbar.
     let mut quantize = false;
     let mut transpose = 0;
+    let mut tool = None;
     {
         let Some(clip) = app.session.project.clip_mut(clip_id) else {
             return;
@@ -309,21 +326,49 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
             ui.separator();
             if ui
                 .button("Quantize")
-                .on_hover_text("Snap notes to the grid")
+                .on_hover_text("Snap notes to the grid, with the swing set next to it")
                 .clicked()
             {
                 quantize = true;
             }
+            ui.add(
+                egui::DragValue::new(&mut app.piano.tools.swing)
+                    .range(50.0..=75.0)
+                    .speed(0.25)
+                    .fixed_decimals(0)
+                    .prefix("Swing ")
+                    .suffix("%"),
+            )
+            .on_hover_text(
+                "How Quantize splits each pair of grid steps: 50% is straight, 67% a triplet feel",
+            );
             for (label, by) in [("−12", -12), ("−1", -1), ("+1", 1), ("+12", 12)] {
                 if ui.small_button(label).on_hover_text("Transpose").clicked() {
                     transpose = by;
                 }
             }
+            ui.menu_button("Tools", |ui| tool = tools_menu(ui, &mut app.piano.tools));
         });
     }
     if quantize {
         let grid = app.snap_beats().max(0.125);
-        edit::quantize_notes(&mut app.session.project, clip_id, grid);
+        let swing = app.piano.tools.swing as f64 / 100.0;
+        edit::swing_quantize_notes(&mut app.session.project, clip_id, grid, swing);
+    }
+    if let Some(tool) = tool {
+        let p = &mut app.session.project;
+        match tool {
+            Tool::Humanize => {
+                let t = &app.piano.tools;
+                // Milliseconds to beats at the current tempo.
+                let timing = t.humanize_ms as f64 / 1000.0 * p.bpm / 60.0;
+                let seed = ui.input(|i| i.time.to_bits());
+                edit::humanize_notes(p, clip_id, timing, t.humanize_velocity, seed);
+            }
+            Tool::Velocity(change) => edit::change_velocities(p, clip_id, change),
+            Tool::Legato => edit::legato_notes(p, clip_id),
+            Tool::Length => edit::set_note_lengths(p, clip_id, app.piano.note_length),
+        }
     }
     if transpose != 0 {
         edit::transpose_notes(&mut app.session.project, clip_id, transpose);
@@ -654,6 +699,123 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
             );
         }
     }
+}
+
+/// The settings of the piano roll's Tools menu and swing, kept between uses.
+pub struct NoteTools {
+    /// Percent, 50 (straight) to 75.
+    pub swing: f32,
+    pub humanize_ms: f32,
+    pub humanize_velocity: u8,
+    pub velocity: u8,
+    pub scale: f32,
+    pub ramp: (u8, u8),
+}
+
+impl Default for NoteTools {
+    fn default() -> Self {
+        Self {
+            swing: 50.0,
+            humanize_ms: 10.0,
+            humanize_velocity: 8,
+            velocity: 100,
+            scale: 1.2,
+            ramp: (40, 120),
+        }
+    }
+}
+
+enum Tool {
+    Humanize,
+    Velocity(edit::VelocityChange),
+    Legato,
+    Length,
+}
+
+/// The Tools menu: each row sets a tool's amount and applies it to every note of the clip.
+fn tools_menu(ui: &mut Ui, t: &mut NoteTools) -> Option<Tool> {
+    use edit::VelocityChange;
+    let mut tool = None;
+    let mut pick = |ui: &mut Ui, label: &str, hover: &str, what: Tool| {
+        if ui.button(label).on_hover_text(hover).clicked() {
+            tool = Some(what);
+            ui.close_menu();
+        }
+    };
+    ui.label(
+        RichText::new("Applies to every note of the clip")
+            .small()
+            .color(theme::TEXT_DIM),
+    );
+    ui.horizontal(|ui| {
+        pick(
+            ui,
+            "Humanize",
+            "Moves notes and changes their velocity a little, at random",
+            Tool::Humanize,
+        );
+        ui.add(
+            egui::DragValue::new(&mut t.humanize_ms)
+                .range(0.0..=100.0)
+                .prefix("±")
+                .suffix(" ms"),
+        );
+        ui.add(
+            egui::DragValue::new(&mut t.humanize_velocity)
+                .range(0..=64)
+                .prefix("vel ±"),
+        );
+    });
+    ui.separator();
+    ui.horizontal(|ui| {
+        pick(
+            ui,
+            "Set Velocity",
+            "Every note at this velocity",
+            Tool::Velocity(VelocityChange::Set(t.velocity)),
+        );
+        ui.add(egui::DragValue::new(&mut t.velocity).range(1..=127));
+    });
+    ui.horizontal(|ui| {
+        pick(
+            ui,
+            "Scale Velocity",
+            "Multiplies every velocity",
+            Tool::Velocity(VelocityChange::Scale(t.scale)),
+        );
+        ui.add(
+            egui::DragValue::new(&mut t.scale)
+                .range(0.1..=4.0)
+                .speed(0.01)
+                .prefix("×"),
+        );
+    });
+    ui.horizontal(|ui| {
+        let (from, to) = t.ramp;
+        pick(
+            ui,
+            "Velocity Ramp",
+            "From the first velocity at the earliest note to the second at the latest",
+            Tool::Velocity(VelocityChange::Ramp(from, to)),
+        );
+        ui.add(egui::DragValue::new(&mut t.ramp.0).range(1..=127));
+        ui.label("→");
+        ui.add(egui::DragValue::new(&mut t.ramp.1).range(1..=127));
+    });
+    ui.separator();
+    pick(
+        ui,
+        "Legato",
+        "Each note lasts until the next one starts",
+        Tool::Legato,
+    );
+    pick(
+        ui,
+        "Fixed Length",
+        "Every note as long as the New notes length",
+        Tool::Length,
+    );
+    tool
 }
 
 fn length_label(beats: f64) -> &'static str {

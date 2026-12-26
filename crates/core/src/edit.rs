@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use audio3ditor_types::{
-    AudioClip, AudioData, Clip, ClipKind, Id, MidiClip, Note, PluginInstance, Project, Source, Track,
-    TrackKind, gain_to_db,
+    AudioClip, AudioData, Clip, ClipKind, FadeCurve, Id, LoopRegion, Marker, MidiClip, Note, PluginInstance,
+    Project, Source, Track, TrackKind, gain_to_db,
 };
 
 /// The shortest a clip may be trimmed to, in beats.
@@ -40,6 +40,7 @@ pub fn add_audio_clip(project: &mut Project, track: Id, source: Id, start: f64) 
             gain_db: 0.0,
             fade_in: 0.0,
             fade_out: 0.0,
+            fade_curve: FadeCurve::default(),
         }),
     });
     Some(id)
@@ -160,6 +161,135 @@ pub fn move_clip(project: &mut Project, clip: Id, start: f64, track: Id) -> bool
         project.tracks[dest].clips.push(moved);
     }
     true
+}
+
+/// The track a clip of `kind` may go on: audio clips on audio tracks, MIDI clips on instrument
+/// tracks.
+fn track_kind_for(kind: &ClipKind) -> TrackKind {
+    match kind {
+        ClipKind::Audio(_) => TrackKind::Audio,
+        ClipKind::Midi(_) => TrackKind::Instrument,
+    }
+}
+
+/// Moves `clips` together by `beats` and `tracks` places down (up when negative). The move in time
+/// is held back so no clip goes before the start; a clip whose destination track is missing or
+/// of the other kind stays on its track.
+pub fn move_clips(project: &mut Project, clips: &[Id], beats: f64, tracks: isize) {
+    let origins = clip_origins(project, clips);
+    place_clips(project, &origins, beats, tracks);
+}
+
+/// Where a clip was when a move began.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipOrigin {
+    pub id: Id,
+    /// Beats.
+    pub start: f64,
+    /// The index of its track.
+    pub track: usize,
+}
+
+/// Where `clips` are now, to move them from with [`place_clips`].
+pub fn clip_origins(project: &Project, clips: &[Id]) -> Vec<ClipOrigin> {
+    clips
+        .iter()
+        .filter_map(|&id| {
+            let (t, c) = project.find_clip(id)?;
+            Some(ClipOrigin {
+                id,
+                start: project.tracks[t].clips[c].start,
+                track: t,
+            })
+        })
+        .collect()
+}
+
+/// Puts each clip `beats` and `tracks` places away from its origin, as [`move_clips`] does. A drag
+/// calls this with the whole offset since it began, so a clip held back on one frame still lines
+/// up with the rest once the offset allows it again.
+pub fn place_clips(project: &mut Project, origins: &[ClipOrigin], beats: f64, tracks: isize) {
+    let earliest = origins.iter().map(|o| o.start).fold(f64::INFINITY, f64::min);
+    if !earliest.is_finite() {
+        return;
+    }
+    let beats = beats.max(-earliest);
+    for o in origins {
+        let Some(clip) = project.clip(o.id) else {
+            continue;
+        };
+        let wanted = track_kind_for(&clip.kind);
+        let fits = |i: isize| {
+            usize::try_from(i)
+                .ok()
+                .and_then(|i| project.tracks.get(i))
+                .filter(|tr| tr.kind == wanted)
+                .map(|tr| tr.id)
+        };
+        let Some(track) = fits(o.track as isize + tracks).or_else(|| fits(o.track as isize)) else {
+            continue;
+        };
+        move_clip(project, o.id, o.start + beats, track);
+    }
+}
+
+/// Copies `clips` together to the space right after the last of them ends, each on its own track.
+/// Returns the copies.
+pub fn duplicate_clips(project: &mut Project, clips: &[Id]) -> Vec<Id> {
+    let bpm = project.bpm;
+    let found: Vec<&Clip> = clips.iter().filter_map(|&id| project.clip(id)).collect();
+    let start = found.iter().map(|c| c.start).fold(f64::INFINITY, f64::min);
+    let end = found.iter().map(|c| c.end(bpm)).fold(f64::NEG_INFINITY, f64::max);
+    if found.is_empty() {
+        return Vec::new();
+    }
+    let by = end - start;
+    let mut copies = Vec::new();
+    for &id in clips {
+        let Some((t, c)) = project.find_clip(id) else {
+            continue;
+        };
+        let mut copy = project.tracks[t].clips[c].clone();
+        copy.start += by;
+        copy.id = project.alloc_id();
+        copies.push(copy.id);
+        project.tracks[t].clips.push(copy);
+    }
+    copies
+}
+
+/// Pastes copied clips, each with the id of the track it was copied from, so the earliest starts at
+/// `at` and the rest keep their places relative to it. Clips copied from a single track go on
+/// `onto` when that track takes them; otherwise each goes back to its own track, if it still
+/// exists. Returns the new clips.
+pub fn paste_clips(project: &mut Project, clips: &[(Clip, Id)], at: f64, onto: Option<Id>) -> Vec<Id> {
+    let Some(first) = clips.iter().map(|(c, _)| c.start).reduce(f64::min) else {
+        return Vec::new();
+    };
+    let single_track = clips.windows(2).all(|w| w[0].1 == w[1].1);
+    let onto = onto.filter(|&id| {
+        single_track
+            && project
+                .track(id)
+                .is_some_and(|t| clips.iter().all(|(c, _)| track_kind_for(&c.kind) == t.kind))
+    });
+    let mut pasted = Vec::new();
+    for (clip, from) in clips {
+        let Some(track) = onto.or_else(|| project.track(*from).map(|t| t.id)) else {
+            continue;
+        };
+        let id = project.alloc_id();
+        let Some(t) = project.track_mut(track) else {
+            continue;
+        };
+        t.clips.push(Clip {
+            id,
+            start: (at + clip.start - first).max(0.0),
+            ..clip.clone()
+        });
+        pasted.push(id);
+    }
+    pasted
 }
 
 /// Moves the clip's left edge to `start` beats, keeping its content in place on the timeline.
@@ -297,19 +427,133 @@ pub fn reverse_clip(project: &mut Project, clip: Id) -> bool {
 }
 
 pub fn quantize_notes(project: &mut Project, clip: Id, grid: f64) {
+    swing_quantize_notes(project, clip, grid, 0.5);
+}
+
+/// Snaps notes to `grid` like [`quantize_notes`], then delays every second grid step so the pair
+/// splits `swing` to `1 - swing`: 0.5 is straight, about 0.67 a triplet feel, up to 0.75.
+pub fn swing_quantize_notes(project: &mut Project, clip: Id, grid: f64, swing: f64) {
     if grid <= 0.0 {
         return;
     }
+    let delay = (swing.clamp(0.5, 0.75) * 2.0 - 1.0) * grid;
+    with_notes(project, clip, |_, notes| {
+        for n in notes {
+            let step = (n.start / grid).round();
+            n.start = step * grid + if step as i64 % 2 == 1 { delay } else { 0.0 };
+            n.length = ((n.length / grid).round() * grid).max(grid);
+        }
+    });
+}
+
+/// Runs `f` on the notes of MIDI clip `clip`, with the clip's length.
+fn with_notes(project: &mut Project, clip: Id, f: impl FnOnce(f64, &mut Vec<Note>)) {
     if let Some(Clip {
         kind: ClipKind::Midi(m),
         ..
     }) = project.clip_mut(clip)
     {
-        for n in &mut m.notes {
-            n.start = (n.start / grid).round() * grid;
-            n.length = ((n.length / grid).round() * grid).max(grid);
-        }
+        f(m.length, &mut m.notes);
     }
+}
+
+/// A small, seeded random number generator (SplitMix64), so humanizing can be tested.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Evenly between -1 and 1.
+    fn signed(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+    }
+}
+
+/// Moves each note by up to `timing` beats either way and changes its velocity by up to `velocity`,
+/// at random. Notes stay inside the clip and velocities within 1–127. The same `seed` gives the
+/// same result.
+pub fn humanize_notes(project: &mut Project, clip: Id, timing: f64, velocity: u8, seed: u64) {
+    let mut random = Random(seed);
+    with_notes(project, clip, |length, notes| {
+        for n in notes {
+            let shift = random.signed() * timing.max(0.0);
+            n.start = (n.start + shift).clamp(0.0, (length - MIN_NOTE).max(0.0));
+            let change = (random.signed() * velocity as f64).round() as i32;
+            n.velocity = (n.velocity as i32 + change).clamp(1, 127) as u8;
+        }
+    });
+}
+
+/// The shortest a note gets from the MIDI tools, in beats.
+const MIN_NOTE: f64 = 1.0 / 64.0;
+
+/// A change to the velocities of a clip's notes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VelocityChange {
+    /// Every note at this velocity.
+    Set(u8),
+    /// Multiplied by this.
+    Scale(f32),
+    /// This much added (or taken away).
+    Add(i32),
+    /// From the first velocity at the earliest note to the second at the latest, in a straight
+    /// line, for a crescendo or diminuendo.
+    Ramp(u8, u8),
+}
+
+pub fn change_velocities(project: &mut Project, clip: Id, change: VelocityChange) {
+    with_notes(project, clip, |_, notes| {
+        let first = notes.iter().map(|n| n.start).fold(f64::INFINITY, f64::min);
+        let last = notes.iter().map(|n| n.start).fold(f64::NEG_INFINITY, f64::max);
+        for n in notes {
+            let v = match change {
+                VelocityChange::Set(v) => v as f64,
+                VelocityChange::Scale(k) => n.velocity as f64 * k as f64,
+                VelocityChange::Add(d) => n.velocity as f64 + d as f64,
+                VelocityChange::Ramp(from, to) => {
+                    let t = if last > first {
+                        (n.start - first) / (last - first)
+                    } else {
+                        0.0
+                    };
+                    from as f64 + (to as f64 - from as f64) * t
+                }
+            };
+            n.velocity = v.round().clamp(1.0, 127.0) as u8;
+        }
+    });
+}
+
+/// Lengthens or shortens each note to end where the next later note starts, so the notes join.
+/// Notes starting together (a chord) all reach the next one; the last notes keep their length.
+pub fn legato_notes(project: &mut Project, clip: Id) {
+    with_notes(project, clip, |length, notes| {
+        let mut starts: Vec<f64> = notes.iter().map(|n| n.start).collect();
+        starts.sort_by(f64::total_cmp);
+        for n in notes {
+            if let Some(&next) = starts.iter().find(|&&s| s > n.start + 1e-9) {
+                n.length = (next - n.start).max(MIN_NOTE);
+            } else {
+                n.length = n.length.min(length - n.start).max(MIN_NOTE);
+            }
+        }
+    });
+}
+
+/// Sets every note to `length` beats.
+pub fn set_note_lengths(project: &mut Project, clip: Id, length: f64) {
+    let length = length.max(MIN_NOTE);
+    with_notes(project, clip, |_, notes| {
+        for n in notes {
+            n.length = length;
+        }
+    });
 }
 
 pub fn transpose_notes(project: &mut Project, clip: Id, semitones: i32) {
@@ -388,6 +632,75 @@ pub fn move_track(project: &mut Project, track: Id, by: isize) {
     if j >= 0 && (j as usize) < project.tracks.len() {
         project.tracks.swap(i, j as usize);
     }
+}
+
+/// Two positions closer than this, in beats, are the same place.
+const SAME_BEAT: f64 = 1e-6;
+
+/// Adds a marker at `beat`, named after its place in the list, or returns the one already there.
+pub fn add_marker(project: &mut Project, beat: f64) -> Id {
+    let beat = beat.max(0.0);
+    if let Some(m) = project.markers.iter().find(|m| (m.beat - beat).abs() < SAME_BEAT) {
+        return m.id;
+    }
+    let id = project.alloc_id();
+    let number = project.markers.len() + 1;
+    project.markers.push(Marker {
+        id,
+        name: format!("Marker {number}"),
+        beat,
+    });
+    sort_markers(project);
+    id
+}
+
+pub fn delete_marker(project: &mut Project, marker: Id) {
+    project.markers.retain(|m| m.id != marker);
+}
+
+pub fn move_marker(project: &mut Project, marker: Id, beat: f64) {
+    if let Some(m) = project.markers.iter_mut().find(|m| m.id == marker) {
+        m.beat = beat.max(0.0);
+    }
+    sort_markers(project);
+}
+
+fn sort_markers(project: &mut Project) {
+    project.markers.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+}
+
+/// The first marker after `beat`.
+pub fn next_marker(project: &Project, beat: f64) -> Option<f64> {
+    project
+        .markers
+        .iter()
+        .map(|m| m.beat)
+        .find(|&b| b > beat + SAME_BEAT)
+}
+
+/// The last marker before `beat`.
+pub fn previous_marker(project: &Project, beat: f64) -> Option<f64> {
+    project
+        .markers
+        .iter()
+        .rev()
+        .map(|m| m.beat)
+        .find(|&b| b < beat - SAME_BEAT)
+}
+
+/// Loops from `marker` to the next marker, or to the end of the song after the last one.
+pub fn loop_marker(project: &mut Project, marker: Id) -> bool {
+    let Some(start) = project.markers.iter().find(|m| m.id == marker).map(|m| m.beat) else {
+        return false;
+    };
+    let bar = project.beats_per_bar.max(1) as f64;
+    let end = next_marker(project, start).unwrap_or_else(|| project.end_beats().max(start + bar));
+    project.looping = LoopRegion {
+        enabled: true,
+        start,
+        end,
+    };
+    true
 }
 
 /// Drops sources no clip uses.
@@ -539,5 +852,188 @@ mod tests {
 
         set_track_height(&mut p, copy, 10.0);
         assert_eq!(p.track(copy).unwrap().height, Track::MAX_HEIGHT);
+    }
+
+    fn midi_project(notes: Vec<Note>) -> (Project, Id) {
+        let mut p = Project::default();
+        let t = p.add_track(TrackKind::Instrument);
+        let c = add_midi_clip(&mut p, t, 0.0, 8.0, notes).unwrap();
+        (p, c)
+    }
+
+    fn notes_of(p: &Project, c: Id) -> Vec<Note> {
+        match &p.clip(c).unwrap().kind {
+            ClipKind::Midi(m) => m.notes.clone(),
+            ClipKind::Audio(_) => unreachable!(),
+        }
+    }
+
+    fn n(pitch: u8, start: f64, length: f64, velocity: u8) -> Note {
+        Note {
+            pitch,
+            velocity,
+            start,
+            length,
+        }
+    }
+
+    #[test]
+    fn swing_quantizes_every_second_step() {
+        let (mut p, c) = midi_project(vec![
+            n(60, 0.02, 0.5, 90),
+            n(62, 0.49, 0.5, 90),
+            n(64, 1.04, 0.5, 90),
+        ]);
+        swing_quantize_notes(&mut p, c, 0.5, 0.75);
+        let starts: Vec<f64> = notes_of(&p, c).iter().map(|n| n.start).collect();
+        assert_eq!(starts, vec![0.0, 0.75, 1.0]);
+        quantize_notes(&mut p, c, 0.5);
+        let starts: Vec<f64> = notes_of(&p, c).iter().map(|n| n.start).collect();
+        assert_eq!(
+            starts,
+            vec![0.0, 1.0, 1.0],
+            "straight quantize moves the swung note on"
+        );
+    }
+
+    #[test]
+    fn humanizes_within_limits_and_repeatably() {
+        let notes: Vec<Note> = (0..32)
+            .map(|i| n(60, i as f64 * 0.25, 0.25, if i == 0 { 1 } else { 120 }))
+            .collect();
+        let (mut p, c) = midi_project(notes.clone());
+        humanize_notes(&mut p, c, 0.05, 10, 7);
+        let a = notes_of(&p, c);
+        for (before, after) in notes.iter().zip(&a) {
+            assert!((after.start - before.start).abs() <= 0.05 + 1e-12);
+            assert!(after.start >= 0.0);
+            assert!((after.velocity as i32 - before.velocity as i32).abs() <= 10);
+            assert!((1..=127).contains(&after.velocity));
+        }
+        assert!(
+            a.iter().zip(&notes).any(|(x, y)| x.start != y.start),
+            "something moved"
+        );
+        let (mut q, d) = midi_project(notes);
+        humanize_notes(&mut q, d, 0.05, 10, 7);
+        assert_eq!(notes_of(&q, d), a, "the same seed gives the same result");
+    }
+
+    #[test]
+    fn changes_velocities() {
+        let (mut p, c) = midi_project(vec![
+            n(60, 0.0, 1.0, 100),
+            n(62, 2.0, 1.0, 50),
+            n(64, 4.0, 1.0, 10),
+        ]);
+        let velocities = |p: &Project| notes_of(p, c).iter().map(|n| n.velocity).collect::<Vec<_>>();
+        change_velocities(&mut p, c, VelocityChange::Scale(1.5));
+        assert_eq!(velocities(&p), vec![127, 75, 15]);
+        change_velocities(&mut p, c, VelocityChange::Add(-20));
+        assert_eq!(velocities(&p), vec![107, 55, 1]);
+        change_velocities(&mut p, c, VelocityChange::Ramp(40, 120));
+        assert_eq!(velocities(&p), vec![40, 80, 120]);
+        change_velocities(&mut p, c, VelocityChange::Set(0));
+        assert_eq!(velocities(&p), vec![1, 1, 1]);
+    }
+
+    #[test]
+    fn legato_and_fixed_lengths() {
+        let (mut p, c) = midi_project(vec![
+            n(60, 0.0, 0.25, 90),
+            n(64, 0.0, 0.5, 90),
+            n(67, 1.5, 0.25, 90),
+            n(72, 7.5, 2.0, 90),
+        ]);
+        legato_notes(&mut p, c);
+        let lengths: Vec<f64> = notes_of(&p, c).iter().map(|n| n.length).collect();
+        assert_eq!(
+            lengths,
+            vec![1.5, 1.5, 6.0, 0.5],
+            "the last note is cut at the clip's end"
+        );
+        set_note_lengths(&mut p, c, 0.25);
+        assert!(notes_of(&p, c).iter().all(|n| n.length == 0.25));
+    }
+
+    #[test]
+    fn moves_duplicates_and_pastes_clips_together() {
+        let mut p = Project::default();
+        let a = p.add_track(TrackKind::Instrument);
+        let b = p.add_track(TrackKind::Instrument);
+        let audio = p.add_track(TrackKind::Audio);
+        let x = add_midi_clip(&mut p, a, 4.0, 4.0, Vec::new()).unwrap();
+        let y = add_midi_clip(&mut p, b, 6.0, 2.0, Vec::new()).unwrap();
+        let track_of = |p: &Project, id| p.find_clip(id).map(|(t, _)| p.tracks[t].id);
+
+        // Down one track: x goes to b, y can't go to the audio track and stays.
+        move_clips(&mut p, &[x, y], 2.0, 1);
+        assert_eq!((p.clip(x).unwrap().start, track_of(&p, x)), (6.0, Some(b)));
+        assert_eq!((p.clip(y).unwrap().start, track_of(&p, y)), (8.0, Some(b)));
+        // Held back at the start of the song, keeping the gap between them.
+        move_clips(&mut p, &[x, y], -100.0, -1);
+        assert_eq!((p.clip(x).unwrap().start, track_of(&p, x)), (0.0, Some(a)));
+        assert_eq!((p.clip(y).unwrap().start, track_of(&p, y)), (2.0, Some(a)));
+
+        // A drag places clips from where they began, so going past the last track and back
+        // keeps them on their own tracks.
+        move_clip(&mut p, y, 2.0, b);
+        let origins = clip_origins(&p, &[x, y]);
+        place_clips(&mut p, &origins, 0.0, 1);
+        assert_eq!((track_of(&p, x), track_of(&p, y)), (Some(b), Some(b)));
+        place_clips(&mut p, &origins, 0.0, 0);
+        assert_eq!((track_of(&p, x), track_of(&p, y)), (Some(a), Some(b)));
+        // Repeating a frame changes nothing.
+        place_clips(&mut p, &origins, 0.0, 1);
+        place_clips(&mut p, &origins, 0.0, 1);
+        assert_eq!((track_of(&p, x), track_of(&p, y)), (Some(b), Some(b)));
+        place_clips(&mut p, &origins, 0.0, 0);
+
+        // The copies go after the whole group: it spans beats 0 to 4.
+        let copies = duplicate_clips(&mut p, &[x, y]);
+        let starts: Vec<f64> = copies.iter().map(|&c| p.clip(c).unwrap().start).collect();
+        assert_eq!(starts, vec![4.0, 6.0]);
+
+        // Pasting keeps the spacing; clips from one track go on the chosen track.
+        let copied: Vec<(Clip, Id)> = [x, y].iter().map(|&c| (p.clip(c).unwrap().clone(), a)).collect();
+        let pasted = paste_clips(&mut p, &copied, 10.0, Some(b));
+        assert_eq!(pasted.len(), 2);
+        assert_eq!(p.clip(pasted[0]).unwrap().start, 10.0);
+        assert_eq!(p.clip(pasted[1]).unwrap().start, 12.0);
+        assert!(pasted.iter().all(|&c| track_of(&p, c) == Some(b)));
+        // A track of the wrong kind is ignored: they go back to their own track.
+        let pasted = paste_clips(&mut p, &copied, 20.0, Some(audio));
+        assert!(pasted.iter().all(|&c| track_of(&p, c) == Some(a)));
+    }
+
+    #[test]
+    fn markers_stay_sorted_and_jump() {
+        let mut p = Project::default();
+        let b = add_marker(&mut p, 8.0);
+        let a = add_marker(&mut p, 0.0);
+        assert_eq!(add_marker(&mut p, 8.0), b);
+        assert_eq!(p.markers.iter().map(|m| m.id).collect::<Vec<_>>(), vec![a, b]);
+        assert_eq!(p.markers[0].name, "Marker 2");
+
+        assert_eq!(next_marker(&p, 0.0), Some(8.0));
+        assert_eq!(next_marker(&p, 8.0), None);
+        assert_eq!(previous_marker(&p, 8.0), Some(0.0));
+        assert_eq!(previous_marker(&p, 4.0), Some(0.0));
+        assert_eq!(previous_marker(&p, 0.0), None);
+
+        move_marker(&mut p, a, 12.0);
+        assert_eq!(p.markers[0].id, b);
+        assert!(loop_marker(&mut p, b));
+        assert_eq!(
+            (p.looping.start, p.looping.end, p.looping.enabled),
+            (8.0, 12.0, true)
+        );
+        // After the last marker the loop runs to the end of the song, at least a bar.
+        assert!(loop_marker(&mut p, a));
+        assert_eq!((p.looping.start, p.looping.end), (12.0, 16.0));
+
+        delete_marker(&mut p, a);
+        assert_eq!(p.markers.len(), 1);
+        assert!(!loop_marker(&mut p, a));
     }
 }
