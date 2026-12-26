@@ -48,6 +48,12 @@ A track saves its own copy of the settings, so a song still plays after you remo
 - **Stereo Width**: mid/side width (0% is mono, 100% leaves the image alone, 200% doubles the side signal).
 - **Limiter**: a brickwall limiter with 5 ms look-ahead. Gain drives the signal into a ceiling it never exceeds; the look-ahead delays the sound by 5 ms.
 
+**Guitar amp**: the **Amp** effect in "＋ Effect" puts a guitar, recorded or from the Guitar plugin, through a valve amp and speaker cabinet: noise gate → input filter → valve preamp stages (4× oversampled) → tone stack → a power amp whose supply sags → cabinet and microphone.
+
+- **Model**: Clean (one stage), Crunch (two), Lead (three) or High Gain (four). More stages distort more and keep the low end tighter.
+- **Cabinet**: 1×12 open back, 2×12 or 4×12 closed back, or no cabinet for a direct signal.
+- **Knobs**: Gain, Bass, Mid, Treble, Presence, Mic (bright at the cone's centre, darker at its edge), Gate (Off disables it) and Level.
+
 **Mastering presets**: the master's "Mastering" menu replaces the master effects with a chain: Streaming (EQ, Multiband, Width and Limiter for about −14 LUFS), Loud (heavier, for club tracks) or Gentle (light compression and a safety limiter). ⌘Z undoes it.
 
 **Loudness meter**: the master shows loudness as EBU R128 / ITU-R BS.1770 define it: Momentary (400 ms), Short-term (3 s), Integrated (gated, since playback started) and Peak (the highest sample since playback started, red above −1 dB). It resets each time playback starts.

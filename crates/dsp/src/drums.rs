@@ -152,6 +152,8 @@ fn drum(
     attack: f32,
     wires: f32,
     wire_decay: f32,
+    click_hz: f32,
+    drive: f32,
     t: f64,
     sr: f64,
     hit: Hit,
@@ -178,9 +180,17 @@ fn drum(
         head += level * env * (base * ratio * TAU).sin();
     }
     head /= 1.0 + overtones;
-    // The stick or beater: a short burst of noise, brighter on harder hits.
-    let width = (5.0 - 4.0 * v).round() as i64;
-    let click = attack as f64 * bright * band_noise(t, sr, hit.seed ^ 21, width) * 2.5 * (-t / 0.004).exp();
+    // The stick or beater: a short burst of noise, brighter on harder hits, or centred where the
+    // kit asks, with a pitched snap there as a hard beater on a click pad has.
+    let click = if click_hz > 0.0 {
+        let f = click_hz as f64;
+        let snap = (f * t * TAU).sin() * (-t / 0.0015).exp();
+        band_noise(t, sr, hit.seed ^ 21, band_width(sr, f)) * 2.0 + snap
+    } else {
+        let width = (5.0 - 4.0 * v).round() as i64;
+        band_noise(t, sr, hit.seed ^ 21, width) * 2.5
+    };
+    let click = attack as f64 * bright * click * (-t / 0.004).exp();
     // The wires buzz as the head drives them, so they start a moment late.
     let wires = if wires > 0.0 {
         let rise = 1.0 - (-t / 0.002).exp();
@@ -196,7 +206,19 @@ fn drum(
     } else {
         0.0
     };
-    (head + click + wires).tanh()
+    saturate(head + click + wires, drive)
+}
+
+/// `tanh` with more gain before it for a `drive` above 1, scaled so quiet signals keep their level
+/// relative to `drive` 1: louder drive squashes the peak and lifts the ring under it.
+#[inline]
+fn saturate(x: f64, drive: f32) -> f64 {
+    let d = (drive as f64).max(1.0);
+    if d > 1.0 {
+        (x * d).tanh() * 1f64.tanh() / d.tanh()
+    } else {
+        x.tanh()
+    }
 }
 
 /// The averaging width for [`band_noise`] whose band is centred near `hz`.
@@ -206,7 +228,7 @@ fn band_width(sr: f64, hz: f64) -> i64 {
 
 /// An acoustic cymbal, `t` seconds after `hit`, in stereo: a real cymbal is too big to sound the
 /// same from two microphones.
-fn cymbal(hz: f32, d: f32, bell: f32, t: f64, sr: f64, hit: Hit) -> (f64, f64) {
+fn cymbal(hz: f32, d: f32, bell: f32, trash: f32, t: f64, sr: f64, hit: Hit) -> (f64, f64) {
     let v = hit.velocity.clamp(0.0, 1.0);
     let hz = hz as f64;
     let nyquist = sr * 0.45;
@@ -234,10 +256,20 @@ fn cymbal(hz: f32, d: f32, bell: f32, t: f64, sr: f64, hit: Hit) -> (f64, f64) {
         ring_r += level * env * ((f * t + pr) * TAU).sin();
     }
     let norm = 1.6 / (CYMBAL_PARTIALS as f64).sqrt();
-    let (ring_l, ring_r) = (ring_l * norm * rise, ring_r * norm * rise);
+    let (mut ring_l, mut ring_r) = (ring_l * norm * rise, ring_r * norm * rise);
+    // A trashy cymbal's bent edge makes its modes beat against each other: ring modulation by an
+    // inharmonic tone gives the clashing sum and difference partials, and the roar dies sooner.
+    let trash = trash.clamp(0.0, 1.0) as f64;
+    if trash > 0.0 {
+        let clash = (hz * 2.71 * t * TAU).sin() * 1.4;
+        let fade = 1.0 - trash + trash * (-t / (0.35 * d.max(0.01) as f64)).exp();
+        ring_l *= (1.0 - trash + trash * clash) * fade;
+        ring_r *= (1.0 - trash - trash * clash) * fade;
+    }
     // The wash: noise in the cymbal's main band, which carries most of its sound.
     let wide = band_width(sr, hz * 16.0);
-    let wash_env = decay(t, d * 0.7) * rise * (0.55 + 0.45 * v);
+    let wash_env =
+        decay(t, d * 0.7 * (1.0 - 0.4 * trash as f32)) * rise * (0.55 + 0.45 * v) * (1.0 + 0.6 * trash);
     let wash = |seed: u64| {
         wash_env * (0.7 * band_noise(t, sr, seed, wide) + 0.4 * band_noise(t, sr, seed ^ 5, wide * 2))
     };
@@ -330,6 +362,8 @@ pub fn voice(sound: &DrumSound, t: f64, sr: f64, hit: Hit) -> (f64, f64) {
             attack,
             wires,
             wire_decay,
+            click_hz,
+            drive,
         } => drum(
             *hz,
             *d,
@@ -338,11 +372,18 @@ pub fn voice(sound: &DrumSound, t: f64, sr: f64, hit: Hit) -> (f64, f64) {
             *attack,
             *wires,
             *wire_decay,
+            *click_hz,
+            *drive,
             t,
             sr,
             hit,
         ),
-        DrumSound::Cymbal { hz, decay: d, bell } => return cymbal(*hz, *d, *bell, t, sr, hit),
+        DrumSound::Cymbal {
+            hz,
+            decay: d,
+            bell,
+            trash,
+        } => return cymbal(*hz, *d, *bell, *trash, t, sr, hit),
         DrumSound::Sample(s) => {
             let data = &s.data;
             if data.sample_rate == 0 {
@@ -396,6 +437,8 @@ mod tests {
                 attack: 0.6,
                 wires: 0.8,
                 wire_decay: 0.25,
+                click_hz: 0.0,
+                drive: 0.0,
             },
             DrumSound::Drum {
                 hz: 55.0,
@@ -405,16 +448,39 @@ mod tests {
                 attack: 0.8,
                 wires: 0.0,
                 wire_decay: 0.0,
+                click_hz: 0.0,
+                drive: 0.0,
             },
             DrumSound::Cymbal {
                 hz: 400.0,
                 decay: 2.0,
                 bell: 0.0,
+                trash: 0.0,
             },
             DrumSound::Cymbal {
                 hz: 700.0,
                 decay: 0.9,
                 bell: 0.8,
+                trash: 0.0,
+            },
+            // A metal kick: a click pad and heavy drive.
+            DrumSound::Drum {
+                hz: 52.0,
+                decay: 0.3,
+                bend: 0.2,
+                overtones: 0.15,
+                attack: 1.0,
+                wires: 0.0,
+                wire_decay: 0.0,
+                click_hz: 4000.0,
+                drive: 3.0,
+            },
+            // A china.
+            DrumSound::Cymbal {
+                hz: 230.0,
+                decay: 1.4,
+                bell: 0.0,
+                trash: 0.9,
             },
         ]
     }
@@ -487,6 +553,109 @@ mod tests {
             correlation > 0.1 && correlation < 0.8,
             "left and right differ, but not entirely ({correlation})"
         );
+    }
+
+    /// The sound of `sound` over `secs`, left channel only.
+    fn render(sound: &DrumSound, secs: f64) -> Vec<f64> {
+        let sr = 48000.0;
+        (0..(secs * sr) as usize)
+            .map(|i| voice(sound, i as f64 / sr, sr, Hit::default()).0)
+            .collect()
+    }
+
+    fn rms(x: &[f64]) -> f64 {
+        (x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64).sqrt()
+    }
+
+    #[test]
+    fn drive_lifts_the_ring_under_the_peak() {
+        let with = |drive| {
+            let DrumSound::Drum {
+                hz,
+                decay,
+                bend,
+                overtones,
+                attack,
+                wires,
+                wire_decay,
+                click_hz,
+                ..
+            } = sounds()[5].clone()
+            else {
+                unreachable!()
+            };
+            DrumSound::Drum {
+                hz,
+                decay,
+                bend,
+                overtones,
+                attack,
+                wires,
+                wire_decay,
+                click_hz,
+                drive,
+            }
+        };
+        let (clean, driven) = (render(&with(1.0), 0.3), render(&with(3.0), 0.3));
+        let peak = |x: &[f64]| x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let crest = |x: &[f64]| peak(x) / rms(x);
+        assert!(crest(&driven) < crest(&clean), "driven hits are denser");
+        assert_eq!(render(&with(0.0), 0.3), clean, "drive 0 and 1 are both clean");
+    }
+
+    #[test]
+    fn click_pads_snap_where_asked() {
+        let at = |click_hz| {
+            let DrumSound::Drum {
+                hz,
+                decay,
+                bend,
+                overtones,
+                attack,
+                wires,
+                wire_decay,
+                drive,
+                ..
+            } = sounds()[9].clone()
+            else {
+                unreachable!()
+            };
+            DrumSound::Drum {
+                hz,
+                decay,
+                bend,
+                overtones,
+                attack,
+                wires,
+                wire_decay,
+                drive,
+                click_hz,
+            }
+        };
+        // Brightness of the first 5 ms: the share of energy in the sample-to-sample differences.
+        let bright = |x: &[f64]| {
+            let x = &x[..240];
+            x.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum::<f64>() / x.iter().map(|v| v * v).sum::<f64>()
+        };
+        assert!(bright(&render(&at(6000.0), 0.01)) > bright(&render(&at(1500.0), 0.01)));
+    }
+
+    #[test]
+    fn trashy_cymbals_roar_then_fade_sooner() {
+        let china = &sounds()[10];
+        let DrumSound::Cymbal { hz, decay, bell, .. } = china.clone() else {
+            unreachable!()
+        };
+        let clean = DrumSound::Cymbal {
+            hz,
+            decay,
+            bell,
+            trash: 0.0,
+        };
+        let (a, b) = (render(china, 1.0), render(&clean, 1.0));
+        assert_ne!(a, b);
+        let tail = |x: &[f64]| rms(&x[36000..]) / rms(&x[..4800]);
+        assert!(tail(&a) < tail(&b), "the china dies away sooner");
     }
 
     #[test]

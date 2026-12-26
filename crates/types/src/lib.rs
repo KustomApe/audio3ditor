@@ -184,10 +184,81 @@ pub enum EffectKind {
         ceiling_db: f32,
         release_ms: f32,
     },
+    /// A guitar amp and speaker cabinet: valve preamp stages, a tone stack, a power amp that sags
+    /// and a miked cabinet.
+    Amp {
+        model: AmpModel,
+        /// Preamp gain, 0–1, over the model's range.
+        gain: f32,
+        bass_db: f32,
+        mid_db: f32,
+        treble_db: f32,
+        presence_db: f32,
+        cabinet: Cabinet,
+        /// The microphone, from the cone's centre (0, bright) to its edge (1, dark).
+        mic: f32,
+        /// Noise gate threshold; -96 dB and below is off.
+        gate_db: f32,
+        level_db: f32,
+    },
+}
+
+/// The voicing of an `EffectKind::Amp`, from one valve stage to four.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AmpModel {
+    Clean,
+    Crunch,
+    Lead,
+    HighGain,
+}
+
+impl AmpModel {
+    pub const ALL: [AmpModel; 4] = [
+        AmpModel::Clean,
+        AmpModel::Crunch,
+        AmpModel::Lead,
+        AmpModel::HighGain,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AmpModel::Clean => "Clean",
+            AmpModel::Crunch => "Crunch",
+            AmpModel::Lead => "Lead",
+            AmpModel::HighGain => "High Gain",
+        }
+    }
+}
+
+/// The speaker cabinet after an `EffectKind::Amp`, or none for a direct signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Cabinet {
+    Direct,
+    Open1x12,
+    Closed2x12,
+    Closed4x12,
+}
+
+impl Cabinet {
+    pub const ALL: [Cabinet; 4] = [
+        Cabinet::Direct,
+        Cabinet::Open1x12,
+        Cabinet::Closed2x12,
+        Cabinet::Closed4x12,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Cabinet::Direct => "No cabinet",
+            Cabinet::Open1x12 => "1×12 open back",
+            Cabinet::Closed2x12 => "2×12 closed back",
+            Cabinet::Closed4x12 => "4×12 closed back",
+        }
+    }
 }
 
 impl EffectKind {
-    pub fn defaults() -> [EffectKind; 8] {
+    pub fn defaults() -> [EffectKind; 9] {
         [
             EffectKind::Eq {
                 low_db: 0.0,
@@ -229,6 +300,18 @@ impl EffectKind {
                 ceiling_db: -1.0,
                 release_ms: 80.0,
             },
+            EffectKind::Amp {
+                model: AmpModel::Crunch,
+                gain: 0.5,
+                bass_db: 0.0,
+                mid_db: 0.0,
+                treble_db: 0.0,
+                presence_db: 0.0,
+                cabinet: Cabinet::Closed2x12,
+                mic: 0.3,
+                gate_db: -96.0,
+                level_db: 0.0,
+            },
         ]
     }
 
@@ -242,6 +325,7 @@ impl EffectKind {
             EffectKind::Multiband { .. } => "Multiband",
             EffectKind::StereoWidth { .. } => "Stereo Width",
             EffectKind::Limiter { .. } => "Limiter",
+            EffectKind::Amp { .. } => "Amp",
         }
     }
 
