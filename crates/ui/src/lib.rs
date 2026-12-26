@@ -112,6 +112,9 @@ pub struct PianoView {
     pub note_length: f64,
     pub velocity: u8,
     pub selected_note: Option<usize>,
+    /// The primary clip when the note selection was last checked: `selected_note` is a note of
+    /// it, and is forgotten once another clip becomes primary.
+    pub note_clip: Option<Id>,
     pub centered_on: Option<Id>,
 }
 
@@ -124,6 +127,8 @@ pub struct App {
     pub(crate) selection: selection::Selection,
     /// While a marquee is dragged: the clips selected before it began, and its rectangle.
     pub(crate) marquee: Option<(Vec<Id>, egui::Rect)>,
+    /// While clips are dragged: where each of them was when the drag began.
+    pub(crate) move_origins: Vec<edit::ClipOrigin>,
     pub(crate) view: TimelineView,
     pub(crate) piano: PianoView,
     pub(crate) snap: Snap,
@@ -167,6 +172,7 @@ impl App {
             selected_track: None,
             selection: Default::default(),
             marquee: None,
+            move_origins: Vec::new(),
             view: TimelineView {
                 px_per_beat: 28.0,
                 scroll_beats: 0.0,
@@ -181,6 +187,7 @@ impl App {
                 note_length: 1.0,
                 velocity: 100,
                 selected_note: None,
+                note_clip: None,
                 centered_on: None,
             },
             snap: Snap::Sixteenth,
@@ -389,6 +396,16 @@ impl App {
         }
         if !split {
             self.status = "Put the playhead over a clip to split it".into();
+        }
+    }
+
+    /// Forgets the selected note once another clip is primary, however the selection changed: the
+    /// note's index means nothing in another clip.
+    pub(crate) fn forget_stale_note(&mut self) {
+        let primary = self.selection.primary();
+        if self.piano.note_clip != primary {
+            self.piano.selected_note = None;
+            self.piano.note_clip = primary;
         }
     }
 
@@ -707,6 +724,7 @@ impl App {
     // Frame -------------------------------------------------------------------------------------
 
     fn shortcuts(&mut self, ctx: &Context) {
+        self.forget_stale_note();
         use egui::Event;
         let cmd = Modifiers::COMMAND;
         let shift_cmd = Modifiers::COMMAND | Modifiers::SHIFT;
@@ -792,6 +810,7 @@ impl App {
             self.split_at_playhead();
         }
         if consume(none, Key::Delete) || consume(none, Key::Backspace) {
+            self.forget_stale_note();
             if let (Some(i), BottomTab::Editor, Some(clip)) =
                 (self.piano.selected_note, self.bottom, self.selection.primary())
             {

@@ -210,6 +210,7 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                     app.selected_track = Some(app.session.project.tracks[t].id);
                 }
                 let start = app.session.project.clip(id).map_or(0.0, |c| c.start);
+                app.move_origins = edit::clip_origins(&app.session.project, app.selection.ids());
                 let mode = match zone {
                     Zone::Body => ClipDrag::Move {
                         grab: geo.beat(origin.x) - start,
@@ -239,16 +240,20 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                     mode: ClipDrag::Move { grab },
                 } => {
                     let start = app.snap_round(beat - grab, modifiers).max(0.0);
-                    let p = &app.session.project;
-                    if let (Some((from, _)), Some(clip)) = (p.find_clip(id), p.clip(id)) {
-                        let to = geo.track_at(pos.y, p.tracks.len()).unwrap_or(from);
-                        let by = start - clip.start;
-                        let clips = if app.selection.contains(id) {
-                            app.selection.ids().to_vec()
-                        } else {
-                            vec![id]
-                        };
-                        edit::move_clips(&mut app.session.project, &clips, by, to as isize - from as isize);
+                    // Every frame places the clips from where the drag began, so a clip held
+                    // back by a track of the wrong kind doesn't drift from the rest.
+                    if let Some(grabbed) = app.move_origins.iter().find(|o| o.id == id).copied() {
+                        let p = &app.session.project;
+                        let to = geo.track_at(pos.y, p.tracks.len()).unwrap_or(grabbed.track);
+                        let by = start - grabbed.start;
+                        let origins = std::mem::take(&mut app.move_origins);
+                        edit::place_clips(
+                            &mut app.session.project,
+                            &origins,
+                            by,
+                            to as isize - grabbed.track as isize,
+                        );
+                        app.move_origins = origins;
                         let p = &app.session.project;
                         app.selected_track = p.find_clip(id).map(|(t, _)| p.tracks[t].id);
                     }
@@ -285,6 +290,7 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     if response.drag_stopped() {
         app.drag = None;
         app.marquee = None;
+        app.move_origins.clear();
     }
 
     if response.clicked() || response.secondary_clicked() {
@@ -353,8 +359,13 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     response.context_menu(|ui| clip_menu(app, ui));
 }
 
-/// The clips whose rectangles touch `rect` on screen.
+/// The clips whose visible rectangles touch `rect` on screen. Clips scrolled out of the lanes are
+/// never picked, even when the marquee reaches past them over the headers or the ruler.
 fn clips_in(app: &App, geo: &Geometry, rect: Rect) -> Vec<Id> {
+    let rect = rect.intersect(geo.lanes);
+    if rect.is_negative() {
+        return Vec::new();
+    }
     let p = &app.session.project;
     let mut ids = Vec::new();
     for (i, track) in p.tracks.iter().enumerate() {

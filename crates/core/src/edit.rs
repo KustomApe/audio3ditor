@@ -175,30 +175,60 @@ fn track_kind_for(kind: &ClipKind) -> TrackKind {
 /// is held back so no clip goes before the start; a clip whose destination track is missing or
 /// of the other kind stays on its track.
 pub fn move_clips(project: &mut Project, clips: &[Id], beats: f64, tracks: isize) {
-    let earliest = clips
+    let origins = clip_origins(project, clips);
+    place_clips(project, &origins, beats, tracks);
+}
+
+/// Where a clip was when a move began.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipOrigin {
+    pub id: Id,
+    /// Beats.
+    pub start: f64,
+    /// The index of its track.
+    pub track: usize,
+}
+
+/// Where `clips` are now, to move them from with [`place_clips`].
+pub fn clip_origins(project: &Project, clips: &[Id]) -> Vec<ClipOrigin> {
+    clips
         .iter()
-        .filter_map(|&id| project.clip(id))
-        .map(|c| c.start)
-        .fold(f64::INFINITY, f64::min);
+        .filter_map(|&id| {
+            let (t, c) = project.find_clip(id)?;
+            Some(ClipOrigin {
+                id,
+                start: project.tracks[t].clips[c].start,
+                track: t,
+            })
+        })
+        .collect()
+}
+
+/// Puts each clip `beats` and `tracks` places away from its origin, as [`move_clips`] does. A drag
+/// calls this with the whole offset since it began, so a clip held back on one frame still lines
+/// up with the rest once the offset allows it again.
+pub fn place_clips(project: &mut Project, origins: &[ClipOrigin], beats: f64, tracks: isize) {
+    let earliest = origins.iter().map(|o| o.start).fold(f64::INFINITY, f64::min);
     if !earliest.is_finite() {
         return;
     }
     let beats = beats.max(-earliest);
-    for &id in clips {
-        let Some((t, c)) = project.find_clip(id) else {
+    for o in origins {
+        let Some(clip) = project.clip(o.id) else {
             continue;
         };
-        let clip = &project.tracks[t].clips[c];
-        let start = clip.start + beats;
         let wanted = track_kind_for(&clip.kind);
-        let dest = t as isize + tracks;
-        let track = usize::try_from(dest)
-            .ok()
-            .and_then(|d| project.tracks.get(d))
-            .filter(|tr| tr.kind == wanted)
-            .unwrap_or(&project.tracks[t])
-            .id;
-        move_clip(project, id, start, track);
+        let fits = |i: isize| {
+            usize::try_from(i)
+                .ok()
+                .and_then(|i| project.tracks.get(i))
+                .filter(|tr| tr.kind == wanted)
+                .map(|tr| tr.id)
+        };
+        let Some(track) = fits(o.track as isize + tracks).or_else(|| fits(o.track as isize)) else {
+            continue;
+        };
+        move_clip(project, o.id, o.start + beats, track);
     }
 }
 
@@ -603,6 +633,20 @@ mod tests {
         move_clips(&mut p, &[x, y], -100.0, -1);
         assert_eq!((p.clip(x).unwrap().start, track_of(&p, x)), (0.0, Some(a)));
         assert_eq!((p.clip(y).unwrap().start, track_of(&p, y)), (2.0, Some(a)));
+
+        // A drag places clips from where they began, so going past the last track and back
+        // keeps them on their own tracks.
+        move_clip(&mut p, y, 2.0, b);
+        let origins = clip_origins(&p, &[x, y]);
+        place_clips(&mut p, &origins, 0.0, 1);
+        assert_eq!((track_of(&p, x), track_of(&p, y)), (Some(b), Some(b)));
+        place_clips(&mut p, &origins, 0.0, 0);
+        assert_eq!((track_of(&p, x), track_of(&p, y)), (Some(a), Some(b)));
+        // Repeating a frame changes nothing.
+        place_clips(&mut p, &origins, 0.0, 1);
+        place_clips(&mut p, &origins, 0.0, 1);
+        assert_eq!((track_of(&p, x), track_of(&p, y)), (Some(b), Some(b)));
+        place_clips(&mut p, &origins, 0.0, 0);
 
         // The copies go after the whole group: it spans beats 0 to 4.
         let copies = duplicate_clips(&mut p, &[x, y]);

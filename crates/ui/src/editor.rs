@@ -34,6 +34,7 @@ pub fn delete_note(app: &mut App, clip: Id, index: usize) {
 }
 
 pub fn show(app: &mut App, ui: &mut Ui) {
+    app.forget_stale_note();
     let clip = app
         .selection
         .primary()
