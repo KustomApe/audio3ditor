@@ -3,7 +3,8 @@
 use audio3ditor_core::edit;
 use audio3ditor_types::{ClipKind, Id, TrackKind, db_to_gain};
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
+    pos2, vec2,
 };
 
 use crate::{App, BottomTab, theme, waveform, widgets};
@@ -22,9 +23,16 @@ pub enum ClipDrag {
 
 #[derive(Debug, Clone, Copy)]
 pub enum Drag {
-    Clip { id: Id, mode: ClipDrag },
+    Clip {
+        id: Id,
+        mode: ClipDrag,
+    },
     Seek,
-    Loop { anchor: f64 },
+    Loop {
+        anchor: f64,
+    },
+    /// A selection rectangle dragged over empty space.
+    Marquee,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +140,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         ui,
         Rect::from_min_max(full.min, pos2(full.left() + HEADER_W, full.top() + RULER_H)),
     );
+    draw_marquee(app, ui, &geo);
     draw_playhead(app, ui, &geo);
     follow(app, &geo);
 }
@@ -183,13 +192,20 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
         ui.ctx().set_cursor_icon(cursor);
     }
 
+    // Shift or ⌘ adds to the selection instead of replacing it.
+    let adding = modifiers.shift || modifiers.command;
     if response.drag_started() {
         let origin = ui
             .input(|i| i.pointer.press_origin())
             .unwrap_or(geo.lanes.center());
         app.drag = Some(match hit(app, geo, origin) {
             Some((id, zone)) => {
-                app.selected_clip = Some(id);
+                // Dragging a selected clip moves the whole selection with it.
+                if adding || app.selection.contains(id) {
+                    app.selection.add(id);
+                } else {
+                    app.selection.set(Some(id));
+                }
                 if let Some((t, _)) = app.session.project.find_clip(id) {
                     app.selected_track = Some(app.session.project.tracks[t].id);
                 }
@@ -203,7 +219,15 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                 };
                 Drag::Clip { id, mode }
             }
-            None => Drag::Seek,
+            None => {
+                let before = if adding {
+                    app.selection.ids().to_vec()
+                } else {
+                    Vec::new()
+                };
+                app.marquee = Some((before, Rect::from_two_pos(origin, origin)));
+                Drag::Marquee
+            }
         });
     }
     if response.dragged() {
@@ -216,10 +240,15 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                 } => {
                     let start = app.snap_round(beat - grab, modifiers).max(0.0);
                     let p = &app.session.project;
-                    let track = geo.track_at(pos.y, p.tracks.len()).map(|i| p.tracks[i].id);
-                    let current = p.find_clip(id).map(|(t, _)| p.tracks[t].id);
-                    if let Some(track) = track.or(current) {
-                        edit::move_clip(&mut app.session.project, id, start, track);
+                    if let (Some((from, _)), Some(clip)) = (p.find_clip(id), p.clip(id)) {
+                        let to = geo.track_at(pos.y, p.tracks.len()).unwrap_or(from);
+                        let by = start - clip.start;
+                        let clips = if app.selection.contains(id) {
+                            app.selection.ids().to_vec()
+                        } else {
+                            vec![id]
+                        };
+                        edit::move_clips(&mut app.session.project, &clips, by, to as isize - from as isize);
                         let p = &app.session.project;
                         app.selected_track = p.find_clip(id).map(|(t, _)| p.tracks[t].id);
                     }
@@ -239,25 +268,49 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                     edit::trim_end(&mut app.session.project, id, at);
                 }
                 Drag::Seek => app.seek_beats(beat.max(0.0)),
+                Drag::Marquee => {
+                    let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
+                    let rect = Rect::from_two_pos(origin, pos);
+                    let hits = clips_in(app, geo, rect);
+                    if let Some((before, r)) = &mut app.marquee {
+                        *r = rect;
+                        let before = before.clone();
+                        app.selection.set_all(before.into_iter().chain(hits));
+                    }
+                }
                 Drag::Loop { .. } => {}
             }
         }
     }
     if response.drag_stopped() {
         app.drag = None;
+        app.marquee = None;
     }
 
     if response.clicked() || response.secondary_clicked() {
         if let Some(pos) = response.interact_pointer_pos() {
             match hit(app, geo, pos) {
                 Some((id, _)) => {
-                    app.selected_clip = Some(id);
+                    if response.secondary_clicked() {
+                        // Keep the selection, so the menu acts on all of it.
+                        if app.selection.contains(id) {
+                            app.selection.add(id);
+                        } else {
+                            app.selection.set(Some(id));
+                        }
+                    } else if adding {
+                        app.selection.toggle(id);
+                    } else {
+                        app.selection.set(Some(id));
+                    }
                     let p = &app.session.project;
                     app.selected_track = p.find_clip(id).map(|(t, _)| p.tracks[t].id);
                     app.piano.selected_note = None;
                 }
                 None => {
-                    app.selected_clip = None;
+                    if !adding {
+                        app.selection.clear();
+                    }
                     let p = &app.session.project;
                     if let Some(i) = geo.track_at(pos.y, p.tracks.len()) {
                         app.selected_track = Some(p.tracks[i].id);
@@ -285,8 +338,9 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                             let bar = p.beats_per_bar.max(1) as f64;
                             let start = (geo.beat(pos.x) / bar).floor().max(0.0) * bar;
                             let track = p.tracks[i].id;
-                            app.selected_clip =
+                            let clip =
                                 edit::add_midi_clip(&mut app.session.project, track, start, bar, Vec::new());
+                            app.selection.set(clip);
                             app.show_bottom = true;
                             app.bottom = BottomTab::Editor;
                         }
@@ -299,8 +353,23 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     response.context_menu(|ui| clip_menu(app, ui));
 }
 
+/// The clips whose rectangles touch `rect` on screen.
+fn clips_in(app: &App, geo: &Geometry, rect: Rect) -> Vec<Id> {
+    let p = &app.session.project;
+    let mut ids = Vec::new();
+    for (i, track) in p.tracks.iter().enumerate() {
+        let lane = geo.lane(i);
+        for clip in &track.clips {
+            if clip_rect(geo, lane, clip.start, clip.end(p.bpm)).intersects(rect) {
+                ids.push(clip.id);
+            }
+        }
+    }
+    ids
+}
+
 fn clip_menu(app: &mut App, ui: &mut Ui) {
-    let Some(id) = app.selected_clip else {
+    let Some(id) = app.selection.primary() else {
         if ui.button("New Audio Track").clicked() {
             app.add_track(TrackKind::Audio);
             ui.close_menu();
@@ -311,10 +380,26 @@ fn clip_menu(app: &mut App, ui: &mut Ui) {
         }
         return;
     };
-    let is_audio = matches!(
-        app.session.project.clip(id).map(|c| &c.kind),
-        Some(ClipKind::Audio(_))
-    );
+    let audio: Vec<Id> = app
+        .selection
+        .ids()
+        .iter()
+        .copied()
+        .filter(|&c| {
+            matches!(
+                app.session.project.clip(c).map(|c| &c.kind),
+                Some(ClipKind::Audio(_))
+            )
+        })
+        .collect();
+    let count = app.selection.len();
+    if count > 1 {
+        ui.label(
+            RichText::new(format!("{count} clips selected"))
+                .small()
+                .color(theme::TEXT_DIM),
+        );
+    }
     if ui.button("Edit").clicked() {
         app.show_bottom = true;
         app.bottom = BottomTab::Editor;
@@ -332,14 +417,18 @@ fn clip_menu(app: &mut App, ui: &mut Ui) {
         crate::export::open(app, crate::export::What::Clip(id));
         ui.close_menu();
     }
-    if is_audio {
+    if !audio.is_empty() {
         ui.separator();
         if ui.button("Normalize").clicked() {
-            edit::normalize_clip(&mut app.session.project, id);
+            for &c in &audio {
+                edit::normalize_clip(&mut app.session.project, c);
+            }
             ui.close_menu();
         }
         if ui.button("Reverse").clicked() {
-            edit::reverse_clip(&mut app.session.project, id);
+            for &c in &audio {
+                edit::reverse_clip(&mut app.session.project, c);
+            }
             ui.close_menu();
         }
     }
@@ -484,7 +573,7 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
             if !r.intersects(geo.lanes) {
                 continue;
             }
-            let selected = app.selected_clip == Some(clip.id);
+            let selected = app.selection.contains(clip.id);
             let mut body = theme::clip_fill(track.color, selected);
             if dim {
                 body = body.gamma_multiply(0.5);
@@ -647,6 +736,19 @@ fn draw_ruler(app: &App, ui: &Ui, geo: &Geometry) {
         [geo.ruler.left_bottom(), geo.ruler.right_bottom()],
         Stroke::new(1.0_f32, theme::BG),
     );
+}
+
+fn draw_marquee(app: &App, ui: &Ui, geo: &Geometry) {
+    if let Some((_, rect)) = &app.marquee {
+        let painter = ui.painter_at(geo.lanes);
+        painter.rect_filled(*rect, CornerRadius::ZERO, theme::ACCENT.gamma_multiply(0.12));
+        painter.rect_stroke(
+            *rect,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, theme::ACCENT.gamma_multiply(0.8)),
+            StrokeKind::Inside,
+        );
+    }
 }
 
 fn draw_playhead(app: &App, ui: &Ui, geo: &Geometry) {

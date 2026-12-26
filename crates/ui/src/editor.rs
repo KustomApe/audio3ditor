@@ -35,7 +35,8 @@ pub fn delete_note(app: &mut App, clip: Id, index: usize) {
 
 pub fn show(app: &mut App, ui: &mut Ui) {
     let clip = app
-        .selected_clip
+        .selection
+        .primary()
         .and_then(|id| app.session.project.clip(id).map(|c| (id, c.kind.clone())));
     match clip {
         Some((id, ClipKind::Midi(_))) => {

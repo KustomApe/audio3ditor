@@ -162,6 +162,105 @@ pub fn move_clip(project: &mut Project, clip: Id, start: f64, track: Id) -> bool
     true
 }
 
+/// The track a clip of `kind` may go on: audio clips on audio tracks, MIDI clips on instrument
+/// tracks.
+fn track_kind_for(kind: &ClipKind) -> TrackKind {
+    match kind {
+        ClipKind::Audio(_) => TrackKind::Audio,
+        ClipKind::Midi(_) => TrackKind::Instrument,
+    }
+}
+
+/// Moves `clips` together by `beats` and `tracks` places down (up when negative). The move in time
+/// is held back so no clip goes before the start; a clip whose destination track is missing or
+/// of the other kind stays on its track.
+pub fn move_clips(project: &mut Project, clips: &[Id], beats: f64, tracks: isize) {
+    let earliest = clips
+        .iter()
+        .filter_map(|&id| project.clip(id))
+        .map(|c| c.start)
+        .fold(f64::INFINITY, f64::min);
+    if !earliest.is_finite() {
+        return;
+    }
+    let beats = beats.max(-earliest);
+    for &id in clips {
+        let Some((t, c)) = project.find_clip(id) else {
+            continue;
+        };
+        let clip = &project.tracks[t].clips[c];
+        let start = clip.start + beats;
+        let wanted = track_kind_for(&clip.kind);
+        let dest = t as isize + tracks;
+        let track = usize::try_from(dest)
+            .ok()
+            .and_then(|d| project.tracks.get(d))
+            .filter(|tr| tr.kind == wanted)
+            .unwrap_or(&project.tracks[t])
+            .id;
+        move_clip(project, id, start, track);
+    }
+}
+
+/// Copies `clips` together to the space right after the last of them ends, each on its own track.
+/// Returns the copies.
+pub fn duplicate_clips(project: &mut Project, clips: &[Id]) -> Vec<Id> {
+    let bpm = project.bpm;
+    let found: Vec<&Clip> = clips.iter().filter_map(|&id| project.clip(id)).collect();
+    let start = found.iter().map(|c| c.start).fold(f64::INFINITY, f64::min);
+    let end = found.iter().map(|c| c.end(bpm)).fold(f64::NEG_INFINITY, f64::max);
+    if found.is_empty() {
+        return Vec::new();
+    }
+    let by = end - start;
+    let mut copies = Vec::new();
+    for &id in clips {
+        let Some((t, c)) = project.find_clip(id) else {
+            continue;
+        };
+        let mut copy = project.tracks[t].clips[c].clone();
+        copy.start += by;
+        copy.id = project.alloc_id();
+        copies.push(copy.id);
+        project.tracks[t].clips.push(copy);
+    }
+    copies
+}
+
+/// Pastes copied clips, each with the id of the track it was copied from, so the earliest starts at
+/// `at` and the rest keep their places relative to it. Clips copied from a single track go on
+/// `onto` when that track takes them; otherwise each goes back to its own track, if it still
+/// exists. Returns the new clips.
+pub fn paste_clips(project: &mut Project, clips: &[(Clip, Id)], at: f64, onto: Option<Id>) -> Vec<Id> {
+    let Some(first) = clips.iter().map(|(c, _)| c.start).reduce(f64::min) else {
+        return Vec::new();
+    };
+    let single_track = clips.windows(2).all(|w| w[0].1 == w[1].1);
+    let onto = onto.filter(|&id| {
+        single_track
+            && project
+                .track(id)
+                .is_some_and(|t| clips.iter().all(|(c, _)| track_kind_for(&c.kind) == t.kind))
+    });
+    let mut pasted = Vec::new();
+    for (clip, from) in clips {
+        let Some(track) = onto.or_else(|| project.track(*from).map(|t| t.id)) else {
+            continue;
+        };
+        let id = project.alloc_id();
+        let Some(t) = project.track_mut(track) else {
+            continue;
+        };
+        t.clips.push(Clip {
+            id,
+            start: (at + clip.start - first).max(0.0),
+            ..clip.clone()
+        });
+        pasted.push(id);
+    }
+    pasted
+}
+
 /// Moves the clip's left edge to `start` beats, keeping its content in place on the timeline.
 pub fn trim_start(project: &mut Project, clip: Id, start: f64) {
     let bpm = project.bpm;
@@ -484,5 +583,41 @@ mod tests {
         move_clip(&mut p, clip, 8.0, other);
         assert_eq!(p.tracks[2].clips.len(), 1);
         assert!(p.track(track).unwrap().clips.is_empty());
+    }
+
+    #[test]
+    fn moves_duplicates_and_pastes_clips_together() {
+        let mut p = Project::default();
+        let a = p.add_track(TrackKind::Instrument);
+        let b = p.add_track(TrackKind::Instrument);
+        let audio = p.add_track(TrackKind::Audio);
+        let x = add_midi_clip(&mut p, a, 4.0, 4.0, Vec::new()).unwrap();
+        let y = add_midi_clip(&mut p, b, 6.0, 2.0, Vec::new()).unwrap();
+        let track_of = |p: &Project, id| p.find_clip(id).map(|(t, _)| p.tracks[t].id);
+
+        // Down one track: x goes to b, y can't go to the audio track and stays.
+        move_clips(&mut p, &[x, y], 2.0, 1);
+        assert_eq!((p.clip(x).unwrap().start, track_of(&p, x)), (6.0, Some(b)));
+        assert_eq!((p.clip(y).unwrap().start, track_of(&p, y)), (8.0, Some(b)));
+        // Held back at the start of the song, keeping the gap between them.
+        move_clips(&mut p, &[x, y], -100.0, -1);
+        assert_eq!((p.clip(x).unwrap().start, track_of(&p, x)), (0.0, Some(a)));
+        assert_eq!((p.clip(y).unwrap().start, track_of(&p, y)), (2.0, Some(a)));
+
+        // The copies go after the whole group: it spans beats 0 to 4.
+        let copies = duplicate_clips(&mut p, &[x, y]);
+        let starts: Vec<f64> = copies.iter().map(|&c| p.clip(c).unwrap().start).collect();
+        assert_eq!(starts, vec![4.0, 6.0]);
+
+        // Pasting keeps the spacing; clips from one track go on the chosen track.
+        let copied: Vec<(Clip, Id)> = [x, y].iter().map(|&c| (p.clip(c).unwrap().clone(), a)).collect();
+        let pasted = paste_clips(&mut p, &copied, 10.0, Some(b));
+        assert_eq!(pasted.len(), 2);
+        assert_eq!(p.clip(pasted[0]).unwrap().start, 10.0);
+        assert_eq!(p.clip(pasted[1]).unwrap().start, 12.0);
+        assert!(pasted.iter().all(|&c| track_of(&p, c) == Some(b)));
+        // A track of the wrong kind is ignored: they go back to their own track.
+        let pasted = paste_clips(&mut p, &copied, 20.0, Some(audio));
+        assert!(pasted.iter().all(|&c| track_of(&p, c) == Some(a)));
     }
 }
