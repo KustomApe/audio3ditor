@@ -19,7 +19,7 @@
 - **Plugins**: add drum kits (beats) and guitar tones as modules. Browse, install and update them from the download site inside the app (each download checked against its SHA-256), and play an instrument track with them. See [Plugins](./docs/plugins.md).
 - **Mixing**: volume, pan, mute, solo and peak meters. Insert effects on tracks, buses and the master: EQ, compressor, delay, reverb, distortion, multiband compressor, stereo width and limiter. Send/return buses with pre- or post-fader sends.
 - **Mastering**: mastering presets (Streaming, Loud, Gentle), an EBU R128 loudness meter (momentary, short-term, integrated, peak), and normalisation to a target LUFS on export.
-- **Recording**: from a microphone or audio interface into an armed (R) audio track.
+- **Recording**: from a microphone or audio interface into an armed (R) audio track, with a choice of input and output devices, sample rate and buffer size.
 - **Transport**: play and stop, loop region, markers, metronome (volume, sound, accent, recording only), tempo with tap tempo and time signature, playhead follow.
 - **Export**: WAV, AIFF or FLAC at 16 or 24-bit or 32-bit float, 44.1, 48 or 96 kHz. Export the mixdown, one stem per track, or just the selected track or clip, over the whole song or the loop region, with the reverb tail. Peak or loudness (LUFS) normalisation and dither are optional.
 - **Projects**: saved as a `.a3d` folder (`project.json` plus `audio/`). Undo and redo work per gesture.

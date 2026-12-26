@@ -1,6 +1,7 @@
 //! The Audio3ditor window: transport, arrangement timeline, piano roll, clip editor and mixer.
 
 mod catalog;
+mod devices;
 mod editor;
 mod export;
 mod mixer;
@@ -158,13 +159,16 @@ pub struct App {
     title: String,
     pub(crate) plugins: plugins::Library,
     pub(crate) updater: update::Updater,
+    pub(crate) devices: audio3ditor_audio::DeviceSettings,
+    pub(crate) device_window: devices::Window,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, open: Option<PathBuf>) -> Self {
         theme::setup(&cc.egui_ctx);
         let session = Session::new(demo::demo_project(), None);
-        let (output, status) = match Output::start(session.project.clone()) {
+        let device_settings = devices::load(cc.storage);
+        let (output, status) = match Output::start(session.project.clone(), &device_settings) {
             Ok(o) => {
                 let status = format!("Output: {} · {} Hz", o.device_name, o.sample_rate);
                 (Some(o), status)
@@ -221,6 +225,8 @@ impl App {
             title: String::new(),
             plugins: plugins::Library::new(cc.storage.and_then(|s| s.get_string(catalog::URL_KEY))),
             updater: update::Updater::new(cc.storage),
+            devices: device_settings,
+            device_window: Default::default(),
         };
         app.updater.start_if_due();
         app.selected_track = app.session.project.tracks.first().map(|t| t.id);
@@ -255,6 +261,32 @@ impl App {
         self.idle_position = secs;
         if let Some(o) = &self.output {
             o.transport.seek(secs);
+        }
+    }
+
+    /// Opens the output again with the current device settings, keeping the playhead and whether it
+    /// was playing. Falls back to the default device when the chosen one is missing.
+    pub(crate) fn restart_output(&mut self) {
+        let position = self.position_secs();
+        let playing = self.is_playing();
+        if self.recording.is_some() {
+            self.toggle_record();
+        }
+        // Close the old stream first, so the device is free to open again.
+        self.output = None;
+        match Output::start(self.session.project.clone(), &self.devices) {
+            Ok(o) => {
+                o.transport.seek(position);
+                if playing {
+                    o.transport.play();
+                }
+                self.status = format!("Output: {} · {} Hz", o.device_name, o.sample_rate);
+                self.output = Some(o);
+            }
+            Err(e) => {
+                self.idle_position = position;
+                self.status = format!("Audio output unavailable: {e:#}");
+            }
         }
     }
 
@@ -304,7 +336,8 @@ impl App {
                 t
             }
         };
-        match Recorder::start() {
+        let rate = self.output.as_ref().map(|o| o.sample_rate);
+        match Recorder::start(&self.devices, rate) {
             Ok(recorder) => {
                 self.status = format!(
                     "Recording from {} · {} Hz",
@@ -858,6 +891,9 @@ impl App {
         if consume(cmd, Key::N) {
             self.guard(Pending::New, ctx);
         }
+        if consume(cmd, Key::Comma) {
+            self.device_window.show(&self.devices);
+        }
         if consume(cmd, Key::I) {
             self.import_audio_dialog();
         }
@@ -985,6 +1021,10 @@ impl App {
                     ui.close_menu();
                 }
                 ui.separator();
+                if ui.button("Audio Settings…      ⌘,").clicked() {
+                    ui.close_menu();
+                    self.device_window.show(&self.devices);
+                }
                 if ui.button("Import Audio…        ⌘I").clicked() {
                     ui.close_menu();
                     self.import_audio_dialog();
@@ -1250,6 +1290,7 @@ impl App {
         }
 
         export::window(self, ctx);
+        devices::window(self, ctx);
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
@@ -1297,6 +1338,7 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(catalog::URL_KEY, self.plugins.browser.url.trim().to_string());
         self.updater.save(storage);
+        devices::save(&self.devices, storage);
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
@@ -1309,6 +1351,7 @@ impl eframe::App for App {
         }
         self.receive_loads();
         update::poll(self, ctx);
+        devices::recover(self, ctx);
         self.update_meters();
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
