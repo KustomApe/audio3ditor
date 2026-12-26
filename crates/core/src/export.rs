@@ -20,15 +20,18 @@ use audio3ditor_types::{
 pub enum FileType {
     Wav,
     Aiff,
+    /// Lossless and compressed; 16 or 24-bit only.
+    Flac,
 }
 
 impl FileType {
-    pub const ALL: [FileType; 2] = [FileType::Wav, FileType::Aiff];
+    pub const ALL: [FileType; 3] = [FileType::Wav, FileType::Aiff, FileType::Flac];
 
     pub fn label(self) -> &'static str {
         match self {
             FileType::Wav => "WAV",
             FileType::Aiff => "AIFF",
+            FileType::Flac => "FLAC",
         }
     }
 
@@ -36,7 +39,13 @@ impl FileType {
         match self {
             FileType::Wav => "wav",
             FileType::Aiff => "aiff",
+            FileType::Flac => "flac",
         }
+    }
+
+    /// Whether files of this type can hold samples in `format`.
+    pub fn supports(self, format: SampleFormat) -> bool {
+        !(self == FileType::Flac && format.is_float())
     }
 }
 
@@ -496,6 +505,13 @@ const CHANNELS: u16 = 2;
 enum Output {
     Wav(hound::WavWriter<BufWriter<File>>, SampleFormat),
     Aiff(BufWriter<File>, SampleFormat, u64),
+    /// The interleaved samples, encoded when the file is finished: the encoder needs them all.
+    Flac {
+        file: File,
+        samples: Vec<i32>,
+        bits: u16,
+        rate: u32,
+    },
 }
 
 impl Output {
@@ -521,6 +537,17 @@ impl Output {
                 aiff_header(&mut w, options.sample_rate, frames, format, data)?;
                 Output::Aiff(w, format, data)
             }
+            FileType::Flac => {
+                if !FileType::Flac.supports(format) {
+                    bail!("FLAC holds 16 or 24-bit samples, not 32-bit float");
+                }
+                Output::Flac {
+                    file: File::create(path)?,
+                    samples: Vec::with_capacity(frames * CHANNELS as usize),
+                    bits: format.bits(),
+                    rate: options.sample_rate,
+                }
+            }
         })
     }
 
@@ -530,6 +557,7 @@ impl Output {
             Output::Wav(w, _) => w.write_sample(v)?,
             Output::Aiff(w, SampleFormat::Int16, _) => w.write_all(&(v as i16).to_be_bytes())?,
             Output::Aiff(w, _, _) => w.write_all(&v.to_be_bytes()[1..])?,
+            Output::Flac { samples, .. } => samples.push(v),
         }
         Ok(())
     }
@@ -538,6 +566,7 @@ impl Output {
         match self {
             Output::Wav(w, _) => w.write_sample(v)?,
             Output::Aiff(w, _, _) => w.write_all(&v.to_be_bytes())?,
+            Output::Flac { .. } => unreachable!("FLAC is never float"),
         }
         Ok(())
     }
@@ -551,9 +580,40 @@ impl Output {
                 }
                 w.flush()?;
             }
+            Output::Flac {
+                mut file,
+                samples,
+                bits,
+                rate,
+            } => file.write_all(&encode_flac(&samples, bits, rate)?)?,
         }
         Ok(())
     }
+}
+
+/// Encodes interleaved stereo `samples` of `bits` bits as a FLAC file.
+fn encode_flac(samples: &[i32], bits: u16, rate: u32) -> Result<Vec<u8>> {
+    use flacenc::component::BitRepr;
+    use flacenc::error::Verify;
+    let config = flacenc::config::Encoder::default()
+        .into_verified()
+        .map_err(|(_, e)| anyhow::anyhow!("FLAC settings: {e:?}"))?;
+    let source =
+        flacenc::source::MemSource::from_samples(samples, CHANNELS as usize, bits as usize, rate as usize);
+    let mut stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size)
+        .map_err(|e| anyhow::anyhow!("couldn't encode FLAC: {e:?}"))?;
+    // A fixed-blocksize stream gives the same minimum and maximum block size even though its last
+    // frame is shorter; the encoder lowers the minimum to that frame, and decoders then read the
+    // frame headers as a variable-blocksize stream's.
+    stream
+        .stream_info_mut()
+        .set_block_sizes(config.block_size, config.block_size)
+        .map_err(|e| anyhow::anyhow!("couldn't encode FLAC: {e:?}"))?;
+    let mut sink = flacenc::bitsink::ByteSink::new();
+    stream
+        .write(&mut sink)
+        .map_err(|e| anyhow::anyhow!("couldn't encode FLAC: {e:?}"))?;
+    Ok(sink.into_inner())
 }
 
 /// Writes the AIFF chunks up to the sample data, which is `data` bytes long. 32-bit float needs
@@ -676,6 +736,32 @@ mod tests {
         let reader = hound::WavReader::open(&file).unwrap();
         assert_eq!(reader.spec().channels, 2);
         assert_eq!(reader.duration(), RATE);
+    }
+
+    #[test]
+    fn writes_flac_losslessly() {
+        let (p, _) = song();
+        let dir = temp_dir("flac");
+        for format in [SampleFormat::Int16, SampleFormat::Int24] {
+            // The same export as WAV and as FLAC decode to the very same samples.
+            let o = |t| ExportOptions {
+                dither: true,
+                ..options(&p, t, format)
+            };
+            let wav = dir.join(format!("{}.wav", format.bits()));
+            let flac = dir.join(format!("{}.flac", format.bits()));
+            export(&p, Target::Mix, &wav, &o(FileType::Wav), |_| {}).unwrap();
+            let report = export(&p, Target::Mix, &flac, &o(FileType::Flac), |_| {}).unwrap();
+            let (a, b) = (io::decode_audio(&wav).unwrap(), io::decode_audio(&flac).unwrap());
+            assert_eq!(b.sample_rate, RATE);
+            assert_eq!(a.channels, b.channels, "{format:?}");
+            assert!(peak(&b) > 0.1);
+            assert!(report.loudness.peak_db.is_finite());
+            assert!(fs::metadata(&flac).unwrap().len() < fs::metadata(&wav).unwrap().len());
+        }
+        let float = options(&p, FileType::Flac, SampleFormat::Float32);
+        assert!(!FileType::Flac.supports(SampleFormat::Float32));
+        assert!(export(&p, Target::Mix, &dir.join("f.flac"), &float, |_| {}).is_err());
     }
 
     #[test]

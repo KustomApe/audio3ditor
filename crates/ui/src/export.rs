@@ -252,6 +252,10 @@ pub fn window(app: &mut App, ctx: &Context) {
                                 ui.radio_value(&mut e.file_type, t, t.label());
                             }
                         });
+                        // FLAC has no float samples: 24-bit keeps the most.
+                        if !e.file_type.supports(e.format) {
+                            e.format = SampleFormat::Int24;
+                        }
                         ui.end_row();
                         ui.label("Sample rate");
                         egui::ComboBox::from_id_salt("rate")
@@ -268,7 +272,9 @@ pub fn window(app: &mut App, ctx: &Context) {
                                 .selected_text(e.format.label())
                                 .show_ui(ui, |ui| {
                                     for f in SampleFormat::ALL {
-                                        ui.selectable_value(&mut e.format, f, f.label());
+                                        ui.add_enabled_ui(e.file_type.supports(f), |ui| {
+                                            ui.selectable_value(&mut e.format, f, f.label())
+                                        });
                                     }
                                 });
                             ui.add_enabled(!e.format.is_float(), egui::Checkbox::new(&mut e.dither, "Dither"))
