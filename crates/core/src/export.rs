@@ -911,9 +911,21 @@ mod tests {
             let data = io::decode_audio(&file).unwrap();
             assert_eq!(data.sample_rate, rate);
             assert_eq!(data.channels.len(), 2);
-            // The decoder keeps the encoder's delay and padding: at most a few frames more.
-            let extra = data.frames() - reference.frames();
-            assert!(extra < 1152 * 4, "{extra} extra frames");
+            // The decoder drops the encoder's delay and padding that the Info tag names.
+            assert_eq!(data.frames(), reference.frames());
+            // …and lines up with the mix, sample for sample.
+            let (mut signal, mut noise) = (0.0f64, 0.0f64);
+            for (x, y) in reference
+                .channels
+                .iter()
+                .flatten()
+                .zip(data.channels.iter().flatten())
+            {
+                signal += (*x as f64).powi(2);
+                noise += (*x as f64 - *y as f64).powi(2);
+            }
+            let snr = 10.0 * (signal / noise).log10();
+            assert!(snr > 15.0, "{snr:.1} dB at {kbps} kbit/s");
             // The sound survives: the loudest sample is about where it was.
             let (a, b) = (peak(&reference), peak(&data));
             assert!((a - b).abs() < 0.1 * a, "peak {b} for {a}");

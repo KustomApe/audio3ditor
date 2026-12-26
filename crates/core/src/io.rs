@@ -42,7 +42,12 @@ pub fn decode_audio(path: &Path) -> Result<AudioData> {
         .format(
             &hint,
             stream,
-            &FormatOptions::default(),
+            // Drop the encoder's delay and padding that MP3 and Ogg files name, so the audio
+            // starts and ends where it was recorded.
+            &FormatOptions {
+                enable_gapless: true,
+                ..Default::default()
+            },
             &MetadataOptions::default(),
         )
         .context("unsupported audio format")?;
