@@ -3,7 +3,9 @@
 
 use audio3ditor_core::mixing::{self, BusPreset, DEFAULT_SEND_DB, MasteringPreset};
 use audio3ditor_dsp::LoudnessReading;
-use audio3ditor_types::{AmpModel, Cabinet, Effect, EffectKind, Id, TrackKind, TrackSend};
+use audio3ditor_types::{
+    AmpModel, Cabinet, Effect, EffectKind, FilterMode, Id, LfoShape, ModulationMode, TrackKind, TrackSend,
+};
 use egui::{Color32, CornerRadius, RichText, Ui, vec2};
 
 use crate::{App, theme, widgets};
@@ -404,6 +406,30 @@ fn log_knob(ui: &mut Ui, hz: &mut f32, range: std::ops::RangeInclusive<f32>, def
     }
 }
 
+/// Note lengths a tempo-synced LFO can take a cycle over, in beats.
+const SYNC_BEATS: [(f32, &str); 8] = [
+    (0.25, "1/16"),
+    (1.0 / 3.0, "1/8T"),
+    (0.5, "1/8"),
+    (2.0 / 3.0, "1/4T"),
+    (1.0, "1/4"),
+    (2.0, "1/2"),
+    (4.0, "1 bar"),
+    (8.0, "2 bars"),
+];
+
+/// A drop-down of `options`, each with its label.
+fn choice<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) {
+    let selected = options.iter().find(|(v, _)| v == value).map_or("", |(_, l)| *l);
+    egui::ComboBox::from_id_salt(ui.next_auto_id())
+        .selected_text(selected)
+        .show_ui(ui, |ui| {
+            for &(v, label) in options {
+                ui.selectable_value(value, v, label);
+            }
+        });
+}
+
 fn params(ui: &mut Ui, kind: &mut EffectKind) {
     let db = |v: f32| format!("{v:+.1} dB");
     let pct = |v: f32| format!("{:.0}%", v * 100.0);
@@ -537,6 +563,67 @@ fn params(ui: &mut Ui, kind: &mut EffectKind) {
                 if v <= -95.0 { "Off".into() } else { db(v) }
             });
             widgets::knob(ui, level_db, -24.0..=12.0, 0.0, "Level", db);
+        }
+        EffectKind::Gate {
+            threshold_db,
+            attack_ms,
+            hold_ms,
+            release_ms,
+            range_db,
+        } => {
+            widgets::knob(ui, threshold_db, -80.0..=0.0, -40.0, "Thresh", db);
+            widgets::knob(ui, attack_ms, 0.1..=50.0, 1.0, "Attack", |v| format!("{v:.1} ms"));
+            widgets::knob(ui, hold_ms, 0.0..=500.0, 50.0, "Hold", ms);
+            widgets::knob(ui, release_ms, 5.0..=1000.0, 150.0, "Release", ms);
+            widgets::knob(ui, range_db, 0.0..=90.0, 60.0, "Range", |v| format!("{v:.0} dB"));
+        }
+        EffectKind::Modulation {
+            mode,
+            rate_hz,
+            depth,
+            feedback,
+            mix,
+        } => {
+            let modes = ModulationMode::ALL.map(|m| (m, m.label()));
+            choice(ui, mode, &modes);
+            widgets::knob(ui, rate_hz, 0.05..=10.0, 0.8, "Rate", |v| format!("{v:.2} Hz"));
+            widgets::knob(ui, depth, 0.0..=1.0, 0.5, "Depth", pct);
+            widgets::knob(ui, feedback, -0.95..=0.95, 0.0, "Feedback", pct);
+            widgets::knob(ui, mix, 0.0..=1.0, 0.5, "Mix", pct);
+        }
+        EffectKind::Filter {
+            mode,
+            cutoff_hz,
+            resonance,
+        } => {
+            let modes = FilterMode::ALL.map(|m| (m, m.label()));
+            choice(ui, mode, &modes);
+            log_knob(ui, cutoff_hz, 20.0..=20000.0, 2000.0, "Cutoff");
+            widgets::knob(ui, resonance, 0.5..=12.0, 0.707, "Reso", |v| format!("Q {v:.2}"));
+        }
+        EffectKind::Tremolo {
+            shape,
+            sync,
+            rate_hz,
+            beats,
+            depth,
+            pan,
+        } => {
+            ui.vertical(|ui| {
+                let shapes = LfoShape::ALL.map(|s| (s, s.label()));
+                choice(ui, shape, &shapes);
+                choice(ui, pan, &[(false, "Tremolo"), (true, "Auto-pan")]);
+                ui.checkbox(sync, "Sync to tempo");
+            });
+            if *sync {
+                ui.vertical(|ui| {
+                    ui.label("Cycle");
+                    choice(ui, beats, &SYNC_BEATS);
+                });
+            } else {
+                widgets::knob(ui, rate_hz, 0.1..=20.0, 4.0, "Rate", |v| format!("{v:.2} Hz"));
+            }
+            widgets::knob(ui, depth, 0.0..=1.0, 0.5, "Depth", pct);
         }
     });
 }

@@ -17,7 +17,7 @@ use audio3ditor_types::{
     ClickSound, ClipKind, Id, MidiClip, PluginEngine, Project, Track, TrackKind, db_to_gain,
 };
 
-use effects::{Biquad, Chain, FilterType, Reverb};
+use effects::{Biquad, Chain, Clock, FilterType, Reverb};
 pub use loudness::{Loudness, LoudnessReading};
 
 pub const MAX_BLOCK: usize = 512;
@@ -213,6 +213,10 @@ impl Engine {
             state.r[..n].fill(0.0);
         }
         let any_solo = project.any_solo();
+        let clock = Clock {
+            seconds: t0,
+            beats_per_second: project.bpm / 60.0,
+        };
 
         for track in &project.tracks {
             let state = self.tracks.entry(track.id).or_default();
@@ -228,7 +232,7 @@ impl Engine {
             if track.kind == TrackKind::Instrument {
                 instrument_post(track, state, srf, l, r);
             }
-            state.chain.process(&track.effects, l, r, srf);
+            state.chain.process(&track.effects, l, r, srf, clock);
             let (gl, gr) = pan_gains(db_to_gain(track.volume_db), track.pan);
             for send in &track.sends {
                 let Some(bus) = self.buses.get_mut(&send.bus) else {
@@ -266,7 +270,7 @@ impl Engine {
                 continue;
             }
             let (l, r) = (&mut state.l[..n], &mut state.r[..n]);
-            state.chain.process(&bus.effects, l, r, srf);
+            state.chain.process(&bus.effects, l, r, srf, clock);
             let (gl, gr) = pan_gains(db_to_gain(bus.volume_db), bus.pan);
             let mut peak = [0.0f32; 2];
             for i in 0..n {
@@ -284,6 +288,7 @@ impl Engine {
             &mut self.mix_l[..n],
             &mut self.mix_r[..n],
             srf,
+            clock,
         );
         let gain = db_to_gain(project.master.volume_db);
         for x in self.mix_l[..n].iter_mut().chain(&mut self.mix_r[..n]) {

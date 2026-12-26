@@ -238,6 +238,117 @@ pub enum EffectKind {
         gate_db: f32,
         level_db: f32,
     },
+    /// A noise gate: below `threshold_db` the signal is turned down by `range_db`.
+    Gate {
+        threshold_db: f32,
+        attack_ms: f32,
+        /// How long the gate stays open after the signal drops below the threshold.
+        hold_ms: f32,
+        release_ms: f32,
+        /// How far the closed gate turns the signal down, as a positive number of dB.
+        range_db: f32,
+    },
+    /// A delay swept by an LFO: a chorus thickens, a flanger sweeps a comb filter.
+    Modulation {
+        mode: ModulationMode,
+        rate_hz: f32,
+        /// How far the delay sweeps, 0–1 of the mode's range.
+        depth: f32,
+        feedback: f32,
+        mix: f32,
+    },
+    /// A resonant low-pass, high-pass or band-pass filter.
+    Filter {
+        mode: FilterMode,
+        cutoff_hz: f32,
+        /// The filter's Q, from 0.5 (gentle) to 12 (sharp peak).
+        resonance: f32,
+    },
+    /// Turns the level (tremolo) or the position (auto-pan) up and down with an LFO.
+    Tremolo {
+        shape: LfoShape,
+        /// Whether the LFO follows the tempo: one cycle every `beats`, rather than `rate_hz`.
+        sync: bool,
+        rate_hz: f32,
+        beats: f32,
+        depth: f32,
+        /// Pans from side to side rather than turning the level up and down.
+        pan: bool,
+    },
+}
+
+/// The sound of an `EffectKind::Modulation`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModulationMode {
+    Chorus,
+    Flanger,
+}
+
+impl ModulationMode {
+    pub const ALL: [ModulationMode; 2] = [ModulationMode::Chorus, ModulationMode::Flanger];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ModulationMode::Chorus => "Chorus",
+            ModulationMode::Flanger => "Flanger",
+        }
+    }
+}
+
+/// The response of an `EffectKind::Filter`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FilterMode {
+    LowPass,
+    HighPass,
+    BandPass,
+}
+
+impl FilterMode {
+    pub const ALL: [FilterMode; 3] = [FilterMode::LowPass, FilterMode::HighPass, FilterMode::BandPass];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FilterMode::LowPass => "Low-pass",
+            FilterMode::HighPass => "High-pass",
+            FilterMode::BandPass => "Band-pass",
+        }
+    }
+}
+
+/// The waveform of an LFO.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LfoShape {
+    Sine,
+    Triangle,
+    Square,
+}
+
+impl LfoShape {
+    pub const ALL: [LfoShape; 3] = [LfoShape::Sine, LfoShape::Triangle, LfoShape::Square];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LfoShape::Sine => "Sine",
+            LfoShape::Triangle => "Triangle",
+            LfoShape::Square => "Square",
+        }
+    }
+
+    /// The LFO's value, from -1 to 1, at `phase` cycles: 0 starts at the top.
+    pub fn at(self, phase: f64) -> f32 {
+        let p = phase.rem_euclid(1.0) as f32;
+        match self {
+            LfoShape::Sine => (std::f32::consts::TAU * p).cos(),
+            LfoShape::Triangle => 4.0 * (p - 0.5).abs() - 1.0,
+            LfoShape::Square => {
+                if p < 0.5 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+        }
+    }
 }
 
 /// The voicing of an `EffectKind::Amp`, from one valve stage to four.
@@ -295,7 +406,7 @@ impl Cabinet {
 }
 
 impl EffectKind {
-    pub fn defaults() -> [EffectKind; 9] {
+    pub fn defaults() -> [EffectKind; 13] {
         [
             EffectKind::Eq {
                 low_db: 0.0,
@@ -349,6 +460,33 @@ impl EffectKind {
                 gate_db: -96.0,
                 level_db: 0.0,
             },
+            EffectKind::Gate {
+                threshold_db: -40.0,
+                attack_ms: 1.0,
+                hold_ms: 50.0,
+                release_ms: 150.0,
+                range_db: 60.0,
+            },
+            EffectKind::Modulation {
+                mode: ModulationMode::Chorus,
+                rate_hz: 0.8,
+                depth: 0.5,
+                feedback: 0.0,
+                mix: 0.5,
+            },
+            EffectKind::Filter {
+                mode: FilterMode::LowPass,
+                cutoff_hz: 2000.0,
+                resonance: 0.707,
+            },
+            EffectKind::Tremolo {
+                shape: LfoShape::Sine,
+                sync: true,
+                rate_hz: 4.0,
+                beats: 0.5,
+                depth: 0.5,
+                pan: false,
+            },
         ]
     }
 
@@ -363,6 +501,10 @@ impl EffectKind {
             EffectKind::StereoWidth { .. } => "Stereo Width",
             EffectKind::Limiter { .. } => "Limiter",
             EffectKind::Amp { .. } => "Amp",
+            EffectKind::Gate { .. } => "Gate",
+            EffectKind::Modulation { .. } => "Chorus / Flanger",
+            EffectKind::Filter { .. } => "Filter",
+            EffectKind::Tremolo { .. } => "Tremolo / Auto-pan",
         }
     }
 
@@ -768,6 +910,33 @@ pub fn note_name(pitch: u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lfo_shapes_start_at_the_top() {
+        for shape in LfoShape::ALL {
+            assert!((shape.at(0.0) - 1.0).abs() < 1e-6, "{shape:?}");
+            assert!((shape.at(0.5) + 1.0).abs() < 1e-6, "{shape:?}");
+            assert!(
+                (shape.at(1.25) - shape.at(0.25)).abs() < 1e-6,
+                "{shape:?} repeats"
+            );
+        }
+        assert!(LfoShape::Triangle.at(0.25).abs() < 1e-6);
+        assert!(LfoShape::Sine.at(0.25).abs() < 1e-6);
+        assert_eq!(LfoShape::Square.at(0.49), 1.0);
+    }
+
+    #[test]
+    fn every_effect_has_a_default() {
+        let defaults = EffectKind::defaults();
+        for (i, a) in defaults.iter().enumerate() {
+            assert!(
+                defaults[i + 1..].iter().all(|b| !a.same_kind(b)),
+                "{} twice",
+                a.name()
+            );
+        }
+    }
 
     #[test]
     fn interpolates_between_samples() {

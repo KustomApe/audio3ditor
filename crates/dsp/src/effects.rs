@@ -1,7 +1,7 @@
 //! Insert effects. Each `EffectState` keeps the memory (filters, delay lines) of one slot in a
 //! chain; its settings come from the project on every block, so knobs take effect immediately.
 
-use audio3ditor_types::{Effect, EffectKind, db_to_gain, gain_to_db};
+use audio3ditor_types::{Effect, EffectKind, FilterMode, LfoShape, ModulationMode, db_to_gain, gain_to_db};
 
 use crate::amp::{Amp, AmpSettings};
 
@@ -9,6 +9,8 @@ use crate::amp::{Amp, AmpSettings};
 pub enum FilterType {
     LowPass,
     HighPass,
+    /// Unity gain at `hz`.
+    BandPass,
     Peak,
     LowShelf,
     HighShelf,
@@ -64,6 +66,7 @@ impl Biquad {
                 -2.0 * cos,
                 1.0 - alpha,
             ),
+            FilterType::BandPass => (alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * cos, 1.0 - alpha),
             FilterType::Peak => (
                 1.0 + alpha * a,
                 -2.0 * cos,
@@ -204,6 +207,79 @@ impl Reverb {
             *out = acc * 3.0;
         }
         (out[0], out[1])
+    }
+}
+
+/// Where a block of audio sits on the timeline, so LFOs take their phase from the playhead and an
+/// export sounds the same as playback.
+#[derive(Debug, Clone, Copy)]
+pub struct Clock {
+    /// The time of the block's first frame, in seconds.
+    pub seconds: f64,
+    pub beats_per_second: f64,
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self {
+            seconds: 0.0,
+            beats_per_second: 2.0,
+        }
+    }
+}
+
+impl Clock {
+    /// The time of frame `i` of the block, in seconds.
+    fn at(&self, i: usize, sample_rate: f32) -> f64 {
+        self.seconds + i as f64 / sample_rate as f64
+    }
+}
+
+/// A noise gate's memory.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Gate {
+    /// The gain now, from the range up to 1.
+    gain: f32,
+    /// Frames left before a gate whose signal dropped away starts to close.
+    hold: usize,
+}
+
+/// A delay line swept by an LFO, one per channel.
+#[derive(Debug, Clone)]
+pub struct Modulator {
+    buf: [Vec<f32>; 2],
+    pos: usize,
+}
+
+impl Modulator {
+    /// The longest delay, in seconds: a chorus's base delay plus its widest sweep.
+    const MAX_SECONDS: f32 = 0.05;
+
+    fn new(sample_rate: f32) -> Self {
+        let len = (sample_rate * Self::MAX_SECONDS) as usize + 4;
+        Self {
+            buf: [vec![0.0; len], vec![0.0; len]],
+            pos: 0,
+        }
+    }
+
+    /// The sample `delay` frames back (with a fraction) on `ch`, linearly interpolated.
+    fn read(&self, ch: usize, delay: f32) -> f32 {
+        let len = self.buf[ch].len();
+        let delay = delay.clamp(1.0, (len - 2) as f32);
+        let whole = delay.floor();
+        let frac = delay - whole;
+        let a = (self.pos + len - whole as usize) % len;
+        let b = (a + len - 1) % len;
+        self.buf[ch][a] * (1.0 - frac) + self.buf[ch][b] * frac
+    }
+}
+
+/// The base delay and the widest sweep either side of it, in seconds.
+fn modulation_range(mode: ModulationMode) -> (f32, f32) {
+    match mode {
+        ModulationMode::Chorus => (0.02, 0.012),
+        ModulationMode::Flanger => (0.003, 0.0028),
     }
 }
 
@@ -374,6 +450,10 @@ pub enum EffectState {
     StereoWidth,
     Limiter(Box<Limiter>),
     Amp(Box<Amp>),
+    Gate(Gate),
+    Modulation(Box<Modulator>),
+    Filter([Biquad; 2]),
+    Tremolo,
 }
 
 impl EffectState {
@@ -397,6 +477,10 @@ impl EffectState {
             EffectKind::StereoWidth { .. } => EffectState::StereoWidth,
             EffectKind::Limiter { .. } => EffectState::Limiter(Box::new(Limiter::new(sample_rate))),
             EffectKind::Amp { .. } => EffectState::Amp(Box::default()),
+            EffectKind::Gate { .. } => EffectState::Gate(Gate::default()),
+            EffectKind::Modulation { .. } => EffectState::Modulation(Box::new(Modulator::new(sample_rate))),
+            EffectKind::Filter { .. } => EffectState::Filter([Biquad::default(); 2]),
+            EffectKind::Tremolo { .. } => EffectState::Tremolo,
         }
     }
 
@@ -412,10 +496,21 @@ impl EffectState {
                 | (EffectState::StereoWidth, EffectKind::StereoWidth { .. })
                 | (EffectState::Limiter(_), EffectKind::Limiter { .. })
                 | (EffectState::Amp(_), EffectKind::Amp { .. })
+                | (EffectState::Gate(_), EffectKind::Gate { .. })
+                | (EffectState::Modulation(_), EffectKind::Modulation { .. })
+                | (EffectState::Filter(_), EffectKind::Filter { .. })
+                | (EffectState::Tremolo, EffectKind::Tremolo { .. })
         )
     }
 
-    pub fn process(&mut self, kind: &EffectKind, l: &mut [f32], r: &mut [f32], sample_rate: f32) {
+    pub fn process(
+        &mut self,
+        kind: &EffectKind,
+        l: &mut [f32],
+        r: &mut [f32],
+        sample_rate: f32,
+        clock: Clock,
+    ) {
         match (self, kind) {
             (
                 EffectState::Eq(filters),
@@ -592,6 +687,116 @@ impl EffectState {
                 };
                 amp.process(&settings, l, r, sample_rate);
             }
+            (
+                EffectState::Gate(gate),
+                &EffectKind::Gate {
+                    threshold_db,
+                    attack_ms,
+                    hold_ms,
+                    release_ms,
+                    range_db,
+                },
+            ) => {
+                let floor = db_to_gain(-range_db.max(0.0));
+                let threshold = db_to_gain(threshold_db);
+                let (att, rel) = (
+                    one_pole(attack_ms, sample_rate),
+                    one_pole(release_ms, sample_rate),
+                );
+                let hold = (hold_ms.max(0.0) * 0.001 * sample_rate) as usize;
+                for (a, b) in l.iter_mut().zip(r.iter_mut()) {
+                    if a.abs().max(b.abs()) >= threshold {
+                        gate.hold = hold + 1;
+                    }
+                    let open = gate.hold > 0;
+                    gate.hold = gate.hold.saturating_sub(1);
+                    let (target, c) = if open { (1.0, att) } else { (floor, rel) };
+                    gate.gain = (c * gate.gain + (1.0 - c) * target).max(floor);
+                    *a *= gate.gain;
+                    *b *= gate.gain;
+                }
+            }
+            (
+                EffectState::Modulation(m),
+                &EffectKind::Modulation {
+                    mode,
+                    rate_hz,
+                    depth,
+                    feedback,
+                    mix,
+                },
+            ) => {
+                let (base, sweep) = modulation_range(mode);
+                let sweep = sweep * depth.clamp(0.0, 1.0);
+                let fb = feedback.clamp(-0.95, 0.95);
+                let mix = mix.clamp(0.0, 1.0);
+                let len = m.buf[0].len();
+                for (i, (a, b)) in l.iter_mut().zip(r.iter_mut()).enumerate() {
+                    let phase = clock.at(i, sample_rate) * rate_hz.max(0.0) as f64;
+                    // The right channel's LFO runs a quarter cycle behind, to spread the sound.
+                    for (ch, (x, offset)) in [(a, 0.0), (b, 0.25)].into_iter().enumerate() {
+                        let lfo = LfoShape::Sine.at(phase - offset);
+                        let delay = (base + sweep * lfo) * sample_rate;
+                        let wet = m.read(ch, delay);
+                        m.buf[ch][m.pos] = *x + wet * fb;
+                        *x = *x * (1.0 - mix) + wet * mix;
+                    }
+                    m.pos = (m.pos + 1) % len;
+                }
+            }
+            (
+                EffectState::Filter(filters),
+                &EffectKind::Filter {
+                    mode,
+                    cutoff_hz,
+                    resonance,
+                },
+            ) => {
+                let kind = match mode {
+                    FilterMode::LowPass => FilterType::LowPass,
+                    FilterMode::HighPass => FilterType::HighPass,
+                    FilterMode::BandPass => FilterType::BandPass,
+                };
+                let q = resonance.clamp(0.5, 12.0);
+                for (f, buf) in filters.iter_mut().zip([l, r]) {
+                    f.set(kind, cutoff_hz, q, 0.0, sample_rate);
+                    for x in buf.iter_mut() {
+                        *x = f.process(*x);
+                    }
+                }
+            }
+            (
+                EffectState::Tremolo,
+                &EffectKind::Tremolo {
+                    shape,
+                    sync,
+                    rate_hz,
+                    beats,
+                    depth,
+                    pan,
+                },
+            ) => {
+                let depth = depth.clamp(0.0, 1.0);
+                let cycles_per_second = if sync {
+                    clock.beats_per_second / beats.max(1.0 / 64.0) as f64
+                } else {
+                    rate_hz.max(0.0) as f64
+                };
+                for (i, (a, b)) in l.iter_mut().zip(r.iter_mut()).enumerate() {
+                    let lfo = shape.at(clock.at(i, sample_rate) * cycles_per_second);
+                    if pan {
+                        // Right at the top of the LFO, left at the bottom.
+                        let p = depth * lfo;
+                        *a *= (1.0 - p).min(1.0);
+                        *b *= (1.0 + p).min(1.0);
+                    } else {
+                        // Full level at the top, `1 - depth` at the bottom.
+                        let g = 1.0 - depth * (1.0 - lfo) * 0.5;
+                        *a *= g;
+                        *b *= g;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -604,7 +809,14 @@ pub struct Chain {
 }
 
 impl Chain {
-    pub fn process(&mut self, effects: &[Effect], l: &mut [f32], r: &mut [f32], sample_rate: f32) {
+    pub fn process(
+        &mut self,
+        effects: &[Effect],
+        l: &mut [f32],
+        r: &mut [f32],
+        sample_rate: f32,
+        clock: Clock,
+    ) {
         self.slots.truncate(effects.len());
         for (i, effect) in effects.iter().enumerate() {
             match self.slots.get(i) {
@@ -613,7 +825,7 @@ impl Chain {
                 None => self.slots.push(EffectState::new(&effect.kind, sample_rate)),
             }
             if effect.enabled {
-                self.slots[i].process(&effect.kind, l, r, sample_rate);
+                self.slots[i].process(&effect.kind, l, r, sample_rate, clock);
             }
         }
     }
@@ -621,6 +833,8 @@ impl Chain {
 
 #[cfg(test)]
 mod tests {
+    use audio3ditor_types::{FilterMode, LfoShape, ModulationMode};
+
     use super::*;
 
     #[test]
@@ -633,7 +847,7 @@ mod tests {
         let mut l: Vec<f32> = (0..256).map(|i| (i as f32 * 0.1).sin()).collect();
         let mut r = l.clone();
         let expected = l.clone();
-        chain.process(&fx, &mut l, &mut r, 48000.0);
+        chain.process(&fx, &mut l, &mut r, 48000.0, Clock::default());
         for (a, b) in l.iter().zip(&expected) {
             assert!((a - b).abs() < 1e-4);
         }
@@ -654,13 +868,13 @@ mod tests {
         }];
         let mut l = vec![1.0f32; 4800];
         let mut r = l.clone();
-        chain.process(&fx, &mut l, &mut r, 48000.0);
+        chain.process(&fx, &mut l, &mut r, 48000.0, Clock::default());
         assert!(l[4799] < 0.2, "{}", l[4799]);
     }
 
     fn run(kind: EffectKind, l: &mut [f32], r: &mut [f32], sample_rate: f32) {
         let fx = [Effect { enabled: true, kind }];
-        Chain::default().process(&fx, l, r, sample_rate);
+        Chain::default().process(&fx, l, r, sample_rate, Clock::default());
     }
 
     fn sine(hz: f32, amp: f32, frames: usize) -> Vec<f32> {
@@ -770,8 +984,191 @@ mod tests {
         let mut l = vec![0.0f32; 100];
         l[0] = 1.0;
         let mut r = l.clone();
-        chain.process(&fx, &mut l, &mut r, 48000.0);
+        chain.process(&fx, &mut l, &mut r, 48000.0, Clock::default());
         assert_eq!(l[0], 0.0);
         assert_eq!(l[48], 1.0);
+    }
+
+    fn peak(x: &[f32]) -> f32 {
+        x.iter().fold(0.0f32, |m, v| m.max(v.abs()))
+    }
+
+    #[test]
+    fn gate_closes_below_the_threshold_and_holds_open() {
+        let gate = EffectKind::Gate {
+            threshold_db: -30.0,
+            attack_ms: 0.5,
+            hold_ms: 20.0,
+            release_ms: 5.0,
+            range_db: 40.0,
+        };
+        // Loud for 0.1 s, then quiet (-46 dB) for 0.2 s.
+        let mut l: Vec<f32> = sine(440.0, 0.5, 4800)
+            .into_iter()
+            .chain(sine(440.0, 0.005, 9600))
+            .collect();
+        let mut r = l.clone();
+        run(gate, &mut l, &mut r, 48000.0);
+        assert!(peak(&l[2400..4800]) > 0.49, "the loud part passes");
+        // Held open for 20 ms after the signal drops away.
+        assert!(peak(&l[4800..5500]) > 0.0049);
+        // Then turned down by the range, 40 dB.
+        let closed = peak(&l[12000..]);
+        assert!(
+            (closed / 0.005 - 0.01).abs() < 0.002,
+            "closed gain {}",
+            closed / 0.005
+        );
+    }
+
+    #[test]
+    fn modulation_with_no_depth_is_a_plain_delay() {
+        for (mode, base) in [(ModulationMode::Chorus, 0.02), (ModulationMode::Flanger, 0.003)] {
+            let kind = EffectKind::Modulation {
+                mode,
+                rate_hz: 1.0,
+                depth: 0.0,
+                feedback: 0.0,
+                mix: 1.0,
+            };
+            let mut l = vec![0.0; 4800];
+            l[0] = 1.0;
+            let mut r = l.clone();
+            run(kind, &mut l, &mut r, 48000.0);
+            let at = (base * 48000.0f32).round() as usize;
+            assert!(
+                (l[at] - 1.0).abs() < 1e-4,
+                "{mode:?}: the impulse comes back at {at}"
+            );
+            assert!((r[at] - 1.0).abs() < 1e-4);
+            assert!(peak(&l[..at]) < 1e-6 && peak(&l[at + 1..]) < 1e-4);
+        }
+    }
+
+    #[test]
+    fn flanger_sweeps_and_its_channels_differ() {
+        let kind = EffectKind::Modulation {
+            mode: ModulationMode::Flanger,
+            rate_hz: 2.0,
+            depth: 1.0,
+            feedback: 0.5,
+            mix: 0.5,
+        };
+        let mut l = sine(1000.0, 0.5, 48000);
+        let mut r = l.clone();
+        run(kind, &mut l, &mut r, 48000.0);
+        // The comb filter's notches sweep across 1 kHz, so its level rises and falls.
+        let levels: Vec<f32> = l[4800..].chunks(480).map(peak).collect();
+        let (lo, hi) = levels
+            .iter()
+            .fold((f32::MAX, 0.0f32), |(a, b), &v| (a.min(v), b.max(v)));
+        assert!(hi > 2.0 * lo, "levels from {lo} to {hi}");
+        assert!(l.iter().zip(&r).any(|(a, b)| (a - b).abs() > 0.05));
+        assert!(l.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn filter_modes_pass_their_band() {
+        let level = |mode, hz: f32| {
+            let kind = EffectKind::Filter {
+                mode,
+                cutoff_hz: 1000.0,
+                resonance: 0.707,
+            };
+            let mut l = sine(hz, 1.0, 24000);
+            let mut r = l.clone();
+            run(kind, &mut l, &mut r, 48000.0);
+            peak(&l[12000..])
+        };
+        assert!(level(FilterMode::LowPass, 100.0) > 0.98);
+        assert!(level(FilterMode::LowPass, 10000.0) < 0.02);
+        assert!(level(FilterMode::HighPass, 100.0) < 0.02);
+        assert!(level(FilterMode::HighPass, 10000.0) > 0.98);
+        assert!((level(FilterMode::BandPass, 1000.0) - 1.0).abs() < 0.02);
+        assert!(level(FilterMode::BandPass, 100.0) < 0.2);
+        assert!(level(FilterMode::BandPass, 10000.0) < 0.2);
+    }
+
+    #[test]
+    fn resonance_lifts_the_cutoff() {
+        let level = |resonance| {
+            let kind = EffectKind::Filter {
+                mode: FilterMode::LowPass,
+                cutoff_hz: 1000.0,
+                resonance,
+            };
+            let mut l = sine(1000.0, 1.0, 24000);
+            let mut r = l.clone();
+            run(kind, &mut l, &mut r, 48000.0);
+            peak(&l[12000..])
+        };
+        assert!(level(8.0) > 6.0 * level(0.707));
+    }
+
+    fn tremolo(sync: bool, pan: bool) -> EffectKind {
+        EffectKind::Tremolo {
+            shape: LfoShape::Square,
+            sync,
+            rate_hz: 5.0,
+            beats: 1.0,
+            depth: 1.0,
+            pan,
+        }
+    }
+
+    #[test]
+    fn tremolo_follows_the_tempo() {
+        // At 120 BPM a beat is 0.5 s: full level for the first quarter second, silence for the next.
+        let mut l = vec![1.0; 48000];
+        let mut r = l.clone();
+        run(tremolo(true, false), &mut l, &mut r, 48000.0);
+        assert!(l[..12000].iter().all(|&x| x == 1.0));
+        assert!(l[12000..24000].iter().all(|&x| x == 0.0));
+        assert!(l[24000..36000].iter().all(|&x| x == 1.0));
+        // Free-running at 5 Hz instead: a cycle every 0.2 s.
+        let mut l = vec![1.0; 48000];
+        let mut r = l.clone();
+        run(tremolo(false, false), &mut l, &mut r, 48000.0);
+        assert_eq!((l[4799], l[4800], l[9600]), (1.0, 0.0, 1.0));
+    }
+
+    #[test]
+    fn tremolo_takes_its_phase_from_the_playhead() {
+        // Two blocks rendered one after the other match one long block, and starting playback
+        // part-way in gives the same sound as reaching that point.
+        let fx = [Effect {
+            enabled: true,
+            kind: EffectKind::Tremolo {
+                shape: LfoShape::Sine,
+                sync: true,
+                rate_hz: 5.0,
+                beats: 0.75,
+                depth: 0.8,
+                pan: false,
+            },
+        }];
+        let clock = |seconds| Clock {
+            seconds,
+            beats_per_second: 2.0,
+        };
+        let mut whole = vec![1.0; 9600];
+        let mut r = whole.clone();
+        Chain::default().process(&fx, &mut whole, &mut r, 48000.0, clock(1.0));
+        let mut late = vec![1.0; 4800];
+        let mut r = late.clone();
+        Chain::default().process(&fx, &mut late, &mut r, 48000.0, clock(1.1));
+        for (a, b) in whole[4800..].iter().zip(&late) {
+            assert!((a - b).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn auto_pan_moves_from_side_to_side() {
+        let mut l = vec![1.0; 24000];
+        let mut r = l.clone();
+        run(tremolo(true, true), &mut l, &mut r, 48000.0);
+        // At the top of the LFO the sound is on the right, at the bottom on the left.
+        assert_eq!((l[100], r[100]), (0.0, 1.0));
+        assert_eq!((l[12100], r[12100]), (1.0, 0.0));
     }
 }
