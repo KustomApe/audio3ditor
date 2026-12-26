@@ -125,6 +125,8 @@ pub struct App {
     pub(crate) piano: PianoView,
     pub(crate) snap: Snap,
     pub(crate) drag: Option<timeline::Drag>,
+    /// The beat and the marker, if any, under the ruler's open context menu.
+    pub(crate) ruler_menu: Option<(f64, Option<Id>)>,
     pub(crate) note_drag: Option<editor::NoteDrag>,
     pub(crate) bottom: BottomTab,
     pub(crate) show_bottom: bool,
@@ -162,6 +164,7 @@ impl App {
             recording: None,
             selected_track: None,
             selected_clip: None,
+            ruler_menu: None,
             view: TimelineView {
                 px_per_beat: 28.0,
                 scroll_beats: 0.0,
@@ -380,6 +383,26 @@ impl App {
         }
         if !split {
             self.status = "Put the playhead over a clip to split it".into();
+        }
+    }
+
+    pub(crate) fn add_marker_at_playhead(&mut self) {
+        let beat = self.position_beats();
+        edit::add_marker(&mut self.session.project, beat);
+    }
+
+    /// Moves the playhead to the next marker, or to the previous one when `forward` is false.
+    pub(crate) fn jump_to_marker(&mut self, forward: bool) {
+        let p = &self.session.project;
+        // While playing, the playhead has just left a marker it was sent to: skip back past it.
+        let here = self.position_beats() - if forward || !self.is_playing() { 0.0 } else { 0.5 };
+        let target = if forward {
+            edit::next_marker(p, here)
+        } else {
+            edit::previous_marker(p, here)
+        };
+        if let Some(beat) = target {
+            self.seek_beats(beat);
         }
     }
 
@@ -810,6 +833,15 @@ impl App {
                 BottomTab::Mixer
             };
         }
+        if consume(none, Key::M) {
+            self.add_marker_at_playhead();
+        }
+        if consume(Modifiers::ALT, Key::ArrowLeft) {
+            self.jump_to_marker(false);
+        }
+        if consume(Modifiers::ALT, Key::ArrowRight) {
+            self.jump_to_marker(true);
+        }
         let step = self.snap_beats().max(0.25);
         if consume(none, Key::ArrowLeft) {
             self.seek_beats(self.position_beats() - step);
@@ -946,6 +978,27 @@ impl App {
                     self.split_at_playhead();
                     ui.close_menu();
                 }
+                ui.separator();
+                if ui.button("Add Marker            M").clicked() {
+                    self.add_marker_at_playhead();
+                    ui.close_menu();
+                }
+                let markers = !self.session.project.markers.is_empty();
+                if ui
+                    .add_enabled(markers, egui::Button::new("Previous Marker   ⌥←"))
+                    .clicked()
+                {
+                    self.jump_to_marker(false);
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(markers, egui::Button::new("Next Marker         ⌥→"))
+                    .clicked()
+                {
+                    self.jump_to_marker(true);
+                    ui.close_menu();
+                }
+                ui.separator();
                 if ui
                     .add_enabled(has_clip, egui::Button::new("Delete               ⌫"))
                     .clicked()

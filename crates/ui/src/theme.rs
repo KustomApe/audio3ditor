@@ -13,6 +13,7 @@ pub const GRID_SUB: Color32 = Color32::from_rgb(0x24, 0x27, 0x2d);
 pub const TEXT: Color32 = Color32::from_rgb(0xdc, 0xdf, 0xe4);
 pub const TEXT_DIM: Color32 = Color32::from_rgb(0x8b, 0x91, 0x9b);
 pub const PLAYHEAD: Color32 = Color32::from_rgb(0xff, 0x5a, 0x4f);
+pub const MARKER: Color32 = Color32::from_rgb(0x4c, 0xd4, 0xd0);
 pub const LOOP: Color32 = Color32::from_rgb(0xf2, 0xc9, 0x4c);
 pub const RECORD: Color32 = Color32::from_rgb(0xe5, 0x3e, 0x3e);
 pub const ACCENT: Color32 = Color32::from_rgb(0x4f, 0x9d, 0xf7);

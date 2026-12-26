@@ -2,7 +2,7 @@
 
 use audio3ditor_core::edit;
 use audio3ditor_core::io::MidiScope;
-use audio3ditor_types::{ClipKind, Id, TrackKind, db_to_gain};
+use audio3ditor_types::{ClipKind, Id, Project, TrackKind, db_to_gain};
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
@@ -10,7 +10,10 @@ use egui::{
 use crate::{App, BottomTab, theme, waveform, widgets};
 
 const HEADER_W: f32 = 226.0;
-const RULER_H: f32 = 28.0;
+const RULER_H: f32 = 40.0;
+/// The band of the ruler that holds the markers, below the loop range.
+const MARKER_TOP: f32 = 12.0;
+const MARKER_H: f32 = 14.0;
 const EDGE: f32 = 7.0;
 const CLIP_HEADER: f32 = 15.0;
 
@@ -23,9 +26,19 @@ pub enum ClipDrag {
 
 #[derive(Debug, Clone, Copy)]
 pub enum Drag {
-    Clip { id: Id, mode: ClipDrag },
+    Clip {
+        id: Id,
+        mode: ClipDrag,
+    },
     Seek,
-    Loop { anchor: f64 },
+    Loop {
+        anchor: f64,
+    },
+    /// `grab` is how far right of the marker, in beats, the pointer took hold of it.
+    Marker {
+        id: Id,
+        grab: f64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +139,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         ..geo
     };
     draw_lanes(app, ui, &geo);
+    draw_marker_lines(app, ui, &geo);
     draw_ruler(app, ui, &geo);
     headers(app, ui, &geo);
     corner(
@@ -240,7 +254,7 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                     edit::trim_end(&mut app.session.project, id, at);
                 }
                 Drag::Seek => app.seek_beats(beat.max(0.0)),
-                Drag::Loop { .. } => {}
+                Drag::Loop { .. } | Drag::Marker { .. } => {}
             }
         }
     }
@@ -358,30 +372,57 @@ fn clip_menu(app: &mut App, ui: &mut Ui) {
 fn ruler_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     let response = ui.interact(geo.ruler, egui::Id::new("ruler"), Sense::click_and_drag());
     let modifiers = ui.input(|i| i.modifiers);
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(if modifiers.shift {
-            CursorIcon::ResizeHorizontal
-        } else {
-            CursorIcon::PointingHand
-        });
+    let markers = marker_rects(ui, geo, &app.session.project);
+    let marker_at = |p: Pos2| markers.iter().find(|(_, r)| r.contains(p)).map(|(id, _)| *id);
+    if let Some(pos) = response.hover_pos() {
+        ui.ctx()
+            .set_cursor_icon(if matches!(app.drag, Some(Drag::Marker { .. })) {
+                CursorIcon::Grabbing
+            } else if modifiers.shift {
+                CursorIcon::ResizeHorizontal
+            } else if marker_at(pos).is_some() {
+                CursorIcon::Grab
+            } else {
+                CursorIcon::PointingHand
+            });
     }
+    if response.secondary_clicked() {
+        let pos = response.interact_pointer_pos().unwrap_or_default();
+        let beat = app.snap_round(geo.beat(pos.x).max(0.0), modifiers);
+        app.ruler_menu = Some((beat, marker_at(pos)));
+    }
+    response.context_menu(|ui| ruler_menu(app, ui));
     let Some(pos) = response.interact_pointer_pos() else {
         return;
     };
     let beat = geo.beat(pos.x).max(0.0);
     if response.drag_started() || response.clicked() {
-        let origin = ui
-            .input(|i| i.pointer.press_origin())
-            .map_or(beat, |o| geo.beat(o.x).max(0.0));
-        app.drag = Some(if modifiers.shift {
+        let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
+        let marker = marker_at(origin).filter(|_| !modifiers.shift);
+        app.drag = Some(if let Some(id) = marker {
+            let at = app.session.project.markers.iter().find(|m| m.id == id);
+            Drag::Marker {
+                id,
+                grab: geo.beat(origin.x) - at.map_or(0.0, |m| m.beat),
+            }
+        } else if modifiers.shift {
             Drag::Loop {
-                anchor: app.snap_round(origin, modifiers),
+                anchor: app.snap_round(geo.beat(origin.x).max(0.0), modifiers),
             }
         } else {
             Drag::Seek
         });
     }
     match app.drag {
+        Some(Drag::Marker { id, .. }) if response.clicked() => {
+            if let Some(m) = app.session.project.markers.iter().find(|m| m.id == id) {
+                app.seek_beats(m.beat);
+            }
+        }
+        Some(Drag::Marker { id, grab }) if response.dragged() => {
+            let b = app.snap_round(beat - grab, modifiers);
+            edit::move_marker(&mut app.session.project, id, b);
+        }
         Some(Drag::Seek) if response.is_pointer_button_down_on() || response.clicked() => {
             app.seek_beats(beat)
         }
@@ -398,6 +439,59 @@ fn ruler_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     }
     if response.drag_stopped() || response.clicked() {
         app.drag = None;
+    }
+}
+
+fn ruler_menu(app: &mut App, ui: &mut Ui) {
+    let Some((beat, marker)) = app.ruler_menu else {
+        return;
+    };
+    let p = &mut app.session.project;
+    if let Some(m) = marker.and_then(|id| p.markers.iter_mut().find(|m| m.id == id)) {
+        let id = m.id;
+        ui.add(egui::TextEdit::singleline(&mut m.name).desired_width(150.0));
+        if ui.button("Loop to Next Marker").clicked() {
+            edit::loop_marker(p, id);
+            ui.close_menu();
+        }
+        if ui.button("Delete Marker").clicked() {
+            edit::delete_marker(p, id);
+            ui.close_menu();
+        }
+        ui.separator();
+    }
+    if ui.button("Add Marker Here").clicked() {
+        edit::add_marker(p, beat);
+        ui.close_menu();
+    }
+}
+
+/// Each marker's flag in the ruler: a label starting at its position.
+fn marker_rects(ui: &Ui, geo: &Geometry, project: &Project) -> Vec<(Id, Rect)> {
+    let top = geo.ruler.top() + MARKER_TOP;
+    project
+        .markers
+        .iter()
+        .map(|m| {
+            let x = geo.x(m.beat);
+            let w = ui.fonts(|f| {
+                f.layout_no_wrap(m.name.clone(), FontId::proportional(11.0), theme::BG)
+                    .size()
+                    .x
+            });
+            (m.id, Rect::from_min_size(pos2(x, top), vec2(w + 8.0, MARKER_H)))
+        })
+        .collect()
+}
+
+fn draw_marker_lines(app: &App, ui: &Ui, geo: &Geometry) {
+    let painter = ui.painter_at(geo.lanes);
+    for m in &app.session.project.markers {
+        let x = geo.x(m.beat);
+        painter.line_segment(
+            [pos2(x, geo.lanes.top()), pos2(x, geo.lanes.bottom())],
+            Stroke::new(1.0_f32, theme::MARKER.gamma_multiply(0.35)),
+        );
     }
 }
 
@@ -627,6 +721,21 @@ fn draw_ruler(app: &App, ui: &Ui, geo: &Geometry) {
             } else {
                 theme::LOOP.gamma_multiply(0.25)
             },
+        );
+    }
+    let markers = &p.markers;
+    for (m, (_, r)) in markers.iter().zip(marker_rects(ui, geo, p)) {
+        painter.rect_filled(r, CornerRadius::same(2), theme::MARKER);
+        painter.text(
+            pos2(r.left() + 4.0, r.center().y),
+            Align2::LEFT_CENTER,
+            &m.name,
+            FontId::proportional(11.0),
+            theme::BG,
+        );
+        painter.line_segment(
+            [pos2(r.left(), r.bottom()), pos2(r.left(), geo.ruler.bottom())],
+            Stroke::new(1.0_f32, theme::MARKER),
         );
     }
     let step = bar_step(geo.ppb, bpb);

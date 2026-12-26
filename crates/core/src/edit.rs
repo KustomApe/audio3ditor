@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use audio3ditor_types::{
-    AudioClip, AudioData, Clip, ClipKind, Id, MidiClip, Note, PluginInstance, Project, Source, TrackKind,
-    gain_to_db,
+    AudioClip, AudioData, Clip, ClipKind, Id, LoopRegion, Marker, MidiClip, Note, PluginInstance, Project,
+    Source, TrackKind, gain_to_db,
 };
 
 /// The shortest a clip may be trimmed to, in beats.
@@ -366,6 +366,75 @@ pub fn move_track(project: &mut Project, track: Id, by: isize) {
     }
 }
 
+/// Two positions closer than this, in beats, are the same place.
+const SAME_BEAT: f64 = 1e-6;
+
+/// Adds a marker at `beat`, named after its place in the list, or returns the one already there.
+pub fn add_marker(project: &mut Project, beat: f64) -> Id {
+    let beat = beat.max(0.0);
+    if let Some(m) = project.markers.iter().find(|m| (m.beat - beat).abs() < SAME_BEAT) {
+        return m.id;
+    }
+    let id = project.alloc_id();
+    let number = project.markers.len() + 1;
+    project.markers.push(Marker {
+        id,
+        name: format!("Marker {number}"),
+        beat,
+    });
+    sort_markers(project);
+    id
+}
+
+pub fn delete_marker(project: &mut Project, marker: Id) {
+    project.markers.retain(|m| m.id != marker);
+}
+
+pub fn move_marker(project: &mut Project, marker: Id, beat: f64) {
+    if let Some(m) = project.markers.iter_mut().find(|m| m.id == marker) {
+        m.beat = beat.max(0.0);
+    }
+    sort_markers(project);
+}
+
+fn sort_markers(project: &mut Project) {
+    project.markers.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+}
+
+/// The first marker after `beat`.
+pub fn next_marker(project: &Project, beat: f64) -> Option<f64> {
+    project
+        .markers
+        .iter()
+        .map(|m| m.beat)
+        .find(|&b| b > beat + SAME_BEAT)
+}
+
+/// The last marker before `beat`.
+pub fn previous_marker(project: &Project, beat: f64) -> Option<f64> {
+    project
+        .markers
+        .iter()
+        .rev()
+        .map(|m| m.beat)
+        .find(|&b| b < beat - SAME_BEAT)
+}
+
+/// Loops from `marker` to the next marker, or to the end of the song after the last one.
+pub fn loop_marker(project: &mut Project, marker: Id) -> bool {
+    let Some(start) = project.markers.iter().find(|m| m.id == marker).map(|m| m.beat) else {
+        return false;
+    };
+    let bar = project.beats_per_bar.max(1) as f64;
+    let end = next_marker(project, start).unwrap_or_else(|| project.end_beats().max(start + bar));
+    project.looping = LoopRegion {
+        enabled: true,
+        start,
+        end,
+    };
+    true
+}
+
 /// Drops sources no clip uses.
 pub fn prune_sources(project: &mut Project) {
     let used: std::collections::HashSet<Id> = project
@@ -484,5 +553,36 @@ mod tests {
         move_clip(&mut p, clip, 8.0, other);
         assert_eq!(p.tracks[2].clips.len(), 1);
         assert!(p.track(track).unwrap().clips.is_empty());
+    }
+
+    #[test]
+    fn markers_stay_sorted_and_jump() {
+        let mut p = Project::default();
+        let b = add_marker(&mut p, 8.0);
+        let a = add_marker(&mut p, 0.0);
+        assert_eq!(add_marker(&mut p, 8.0), b);
+        assert_eq!(p.markers.iter().map(|m| m.id).collect::<Vec<_>>(), vec![a, b]);
+        assert_eq!(p.markers[0].name, "Marker 2");
+
+        assert_eq!(next_marker(&p, 0.0), Some(8.0));
+        assert_eq!(next_marker(&p, 8.0), None);
+        assert_eq!(previous_marker(&p, 8.0), Some(0.0));
+        assert_eq!(previous_marker(&p, 4.0), Some(0.0));
+        assert_eq!(previous_marker(&p, 0.0), None);
+
+        move_marker(&mut p, a, 12.0);
+        assert_eq!(p.markers[0].id, b);
+        assert!(loop_marker(&mut p, b));
+        assert_eq!(
+            (p.looping.start, p.looping.end, p.looping.enabled),
+            (8.0, 12.0, true)
+        );
+        // After the last marker the loop runs to the end of the song, at least a bar.
+        assert!(loop_marker(&mut p, a));
+        assert_eq!((p.looping.start, p.looping.end), (12.0, 16.0));
+
+        delete_marker(&mut p, a);
+        assert_eq!(p.markers.len(), 1);
+        assert!(!loop_marker(&mut p, a));
     }
 }

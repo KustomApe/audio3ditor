@@ -21,6 +21,8 @@ English · [日本語](./guide.md)
 | Right-click | Split, duplicate, normalize, reverse, delete |
 | Click or drag the ruler | Move the playhead |
 | Shift-drag the ruler | Set the loop region |
+| Right-click the ruler | Add a marker; on a marker, rename it, loop to the next marker or delete it |
+| Click / drag a marker | Move the playhead to it / move the marker |
 | Scroll / ⌘-scroll (pinch) | Scroll / zoom |
 
 Drop files on the window to import them: audio files, `.mid` files and `.a3d` projects.
@@ -85,6 +87,8 @@ Press R on an audio track to arm it, start recording with ⏺ or the R key, and 
 | ← → | Move the playhead by one grid step |
 | S | Split at the playhead |
 | L / K | Loop / metronome |
+| M | Add a marker at the playhead |
+| ⌥← / ⌥→ | Previous / next marker |
 | ⌫ | Delete the selected clip (or notes) |
 | ⌘Z / ⇧⌘Z | Undo / redo |
 | ⌘C / ⌘V / ⌘D | Copy / paste at the playhead / duplicate |

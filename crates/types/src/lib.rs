@@ -471,6 +471,15 @@ pub struct LoopRegion {
     pub end: f64,
 }
 
+/// A named position on the timeline, such as the start of a verse.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Marker {
+    pub id: Id,
+    pub name: String,
+    /// Beats.
+    pub beat: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
     pub name: String,
@@ -484,6 +493,9 @@ pub struct Project {
     pub looping: LoopRegion,
     pub metronome: bool,
     pub next_id: Id,
+    /// Sorted by position.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<Marker>,
 }
 
 impl Default for Project {
@@ -503,6 +515,7 @@ impl Default for Project {
             },
             metronome: false,
             next_id: 1,
+            markers: Vec::new(),
         }
     }
 }
