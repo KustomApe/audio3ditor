@@ -15,6 +15,147 @@ use audio3ditor_types::{AudioData, Project};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, SizedSample};
 
+/// Which devices to use and how, as chosen in the Audio settings. `None` means the system's
+/// default.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceSettings {
+    pub output: Option<String>,
+    pub input: Option<String>,
+    pub sample_rate: Option<u32>,
+    /// Frames per buffer: smaller is quicker to respond but needs more of the CPU.
+    pub buffer_frames: Option<u32>,
+}
+
+/// Sample rates offered in the settings, when the device supports them.
+pub const SAMPLE_RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
+/// Buffer sizes offered in the settings, when the device supports them.
+pub const BUFFER_SIZES: [u32; 7] = [32, 64, 128, 256, 512, 1024, 2048];
+
+/// What a device can do, for the settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub name: String,
+    /// Of [`SAMPLE_RATES`], the ones the device supports.
+    pub sample_rates: Vec<u32>,
+    /// Of [`BUFFER_SIZES`], the ones the device supports; empty when it doesn't say.
+    pub buffer_sizes: Vec<u32>,
+}
+
+/// The names of the output devices, or of the input devices when `input`.
+pub fn device_names(input: bool) -> Vec<String> {
+    let host = cpal::default_host();
+    let devices = if input {
+        host.input_devices().map(|d| d.collect::<Vec<_>>())
+    } else {
+        host.output_devices().map(|d| d.collect::<Vec<_>>())
+    };
+    devices
+        .map(|d| d.iter().filter_map(|d| d.name().ok()).collect())
+        .unwrap_or_default()
+}
+
+/// What the named device (or the default one) can do.
+pub fn device_info(input: bool, name: Option<&str>) -> Result<DeviceInfo> {
+    let (device, name) = find_device(input, name)?;
+    let ranges = supported(&device, input)?;
+    let spans: Vec<(u32, u32)> = ranges
+        .iter()
+        .map(|r| (r.min_sample_rate().0, r.max_sample_rate().0))
+        .collect();
+    let buffers: Vec<(u32, u32)> = ranges
+        .iter()
+        .filter_map(|r| match r.buffer_size() {
+            cpal::SupportedBufferSize::Range { min, max } => Some((*min, *max)),
+            cpal::SupportedBufferSize::Unknown => None,
+        })
+        .collect();
+    Ok(DeviceInfo {
+        name,
+        sample_rates: SAMPLE_RATES
+            .into_iter()
+            .filter(|&r| spans.iter().any(|&(lo, hi)| (lo..=hi).contains(&r)))
+            .collect(),
+        buffer_sizes: BUFFER_SIZES
+            .into_iter()
+            .filter(|&b| buffers.iter().any(|&(lo, hi)| (lo..=hi).contains(&b)))
+            .collect(),
+    })
+}
+
+fn supported(device: &cpal::Device, input: bool) -> Result<Vec<cpal::SupportedStreamConfigRange>> {
+    Ok(if input {
+        device
+            .supported_input_configs()
+            .context("couldn't read the input configurations")?
+            .collect()
+    } else {
+        device
+            .supported_output_configs()
+            .context("couldn't read the output configurations")?
+            .collect()
+    })
+}
+
+/// The named device, or the default one when it is `None` or no longer connected.
+fn find_device(input: bool, name: Option<&str>) -> Result<(cpal::Device, String)> {
+    let host = cpal::default_host();
+    let named = name.and_then(|name| {
+        let mut devices = if input {
+            host.input_devices().ok()?.collect::<Vec<_>>()
+        } else {
+            host.output_devices().ok()?.collect::<Vec<_>>()
+        };
+        let i = devices.iter().position(|d| d.name().is_ok_and(|n| n == name))?;
+        Some(devices.swap_remove(i))
+    });
+    let device = match named {
+        Some(d) => d,
+        None if input => host
+            .default_input_device()
+            .ok_or_else(|| anyhow!("no audio input device"))?,
+        None => host
+            .default_output_device()
+            .ok_or_else(|| anyhow!("no audio output device"))?,
+    };
+    let name = device
+        .name()
+        .unwrap_or_else(|_| if input { "Input" } else { "Output" }.into());
+    Ok((device, name))
+}
+
+/// Of the device's configurations, the one to open: its default, at `rate` when one of its
+/// configurations supports it (preferring float samples and two channels or more).
+fn choose_config(
+    default: cpal::SupportedStreamConfig,
+    ranges: &[cpal::SupportedStreamConfigRange],
+    rate: Option<u32>,
+) -> cpal::SupportedStreamConfig {
+    let Some(rate) = rate.filter(|&r| r != default.sample_rate().0) else {
+        return default;
+    };
+    ranges
+        .iter()
+        .filter(|r| (r.min_sample_rate().0..=r.max_sample_rate().0).contains(&rate))
+        .max_by_key(|r| {
+            (
+                r.sample_format() == default.sample_format(),
+                r.channels() >= 2,
+                r.sample_format() == SampleFormat::F32,
+            )
+        })
+        .map(|r| (*r).with_sample_rate(cpal::SampleRate(rate)))
+        .unwrap_or(default)
+}
+
+/// The stream settings for `config`, with `frames` per buffer when the device allows it.
+fn stream_config(config: &cpal::SupportedStreamConfig, frames: Option<u32>) -> cpal::StreamConfig {
+    let mut out = config.config();
+    if let (Some(frames), cpal::SupportedBufferSize::Range { min, max }) = (frames, config.buffer_size()) {
+        out.buffer_size = cpal::BufferSize::Fixed(frames.clamp(*min, *max));
+    }
+    out
+}
+
 /// Playback state shared with the audio thread. Positions are seconds on the timeline.
 #[derive(Debug, Default)]
 pub struct Transport {
@@ -59,19 +200,21 @@ pub struct Output {
     keep: VecDeque<Arc<Project>>,
     pub sample_rate: u32,
     pub device_name: String,
+    /// Frames per buffer, when set rather than left to the device.
+    pub buffer_frames: Option<u32>,
+    /// Set by the audio thread when the device fails, for example when it is unplugged.
+    failed: Arc<AtomicBool>,
 }
 
 impl Output {
-    /// Opens the default output device.
-    pub fn start(project: Project) -> Result<Self> {
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| anyhow!("no audio output device"))?;
-        let device_name = device.name().unwrap_or_else(|_| "Output".into());
-        let config = device
+    /// Opens the output device chosen in `settings`, or the default one when that is missing.
+    pub fn start(project: Project, settings: &DeviceSettings) -> Result<Self> {
+        let (device, device_name) = find_device(false, settings.output.as_deref())?;
+        let default = device
             .default_output_config()
             .context("couldn't read the output configuration")?;
+        let ranges = supported(&device, false).unwrap_or_default();
+        let config = choose_config(default, &ranges, settings.sample_rate);
         let sample_rate = config.sample_rate().0;
         let channels = config.channels() as usize;
         let snapshot = Arc::new(project);
@@ -87,11 +230,16 @@ impl Output {
             l: vec![0.0; 8192],
             r: vec![0.0; 8192],
         };
-        let stream_config: cpal::StreamConfig = config.config();
+        let stream_config = stream_config(&config, settings.buffer_frames);
+        let buffer_frames = match stream_config.buffer_size {
+            cpal::BufferSize::Fixed(n) => Some(n),
+            cpal::BufferSize::Default => None,
+        };
+        let failed = Arc::new(AtomicBool::new(false));
         let stream = match config.sample_format() {
-            SampleFormat::F32 => build_output::<f32>(&device, &stream_config, ctx),
-            SampleFormat::I16 => build_output::<i16>(&device, &stream_config, ctx),
-            SampleFormat::I32 => build_output::<i32>(&device, &stream_config, ctx),
+            SampleFormat::F32 => build_output::<f32>(&device, &stream_config, ctx, failed.clone()),
+            SampleFormat::I16 => build_output::<i16>(&device, &stream_config, ctx, failed.clone()),
+            SampleFormat::I32 => build_output::<i32>(&device, &stream_config, ctx, failed.clone()),
             other => bail!("unsupported output sample format {other:?}"),
         }?;
         stream.play().context("couldn't start audio output")?;
@@ -103,7 +251,14 @@ impl Output {
             keep: VecDeque::from([snapshot]),
             sample_rate,
             device_name,
+            buffer_frames,
+            failed,
         })
+    }
+
+    /// Whether the device has failed since it was opened, so the output should be opened again.
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
     }
 
     pub fn publish(&mut self, project: Project) {
@@ -190,18 +345,24 @@ fn build_output<T: SizedSample + cpal::FromSample<f32>>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     mut ctx: Callback,
+    failed: Arc<AtomicBool>,
 ) -> Result<cpal::Stream> {
     device
         .build_output_stream(
             config,
             move |data: &mut [T], _| ctx.fill(data),
-            |e| eprintln!("audio output error: {e}"),
+            move |e| {
+                eprintln!("audio output error: {e}");
+                if matches!(e, cpal::StreamError::DeviceNotAvailable) {
+                    failed.store(true, Ordering::Relaxed);
+                }
+            },
             None,
         )
         .context("couldn't open the audio output")
 }
 
-/// Records the default input device until finished.
+/// Records the input device chosen in the settings until finished.
 pub struct Recorder {
     _stream: cpal::Stream,
     consumer: rtrb::Consumer<f32>,
@@ -214,19 +375,19 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub fn start() -> Result<Self> {
-        let host = cpal::default_host();
-        let device = host
-            .default_input_device()
-            .ok_or_else(|| anyhow!("no audio input device"))?;
-        let device_name = device.name().unwrap_or_else(|_| "Input".into());
-        let config = device
+    /// Opens the input device chosen in `settings` (or the default one), at the output's sample
+    /// rate when the input supports it, so the recording needs no conversion.
+    pub fn start(settings: &DeviceSettings, rate: Option<u32>) -> Result<Self> {
+        let (device, device_name) = find_device(true, settings.input.as_deref())?;
+        let default = device
             .default_input_config()
             .context("couldn't read the input configuration")?;
+        let ranges = supported(&device, true).unwrap_or_default();
+        let config = choose_config(default, &ranges, rate);
         let sample_rate = config.sample_rate().0;
         let channels = config.channels() as usize;
         let (producer, consumer) = rtrb::RingBuffer::new(sample_rate as usize * channels.max(1) * 4);
-        let stream_config: cpal::StreamConfig = config.config();
+        let stream_config = stream_config(&config, settings.buffer_frames);
         let stream = match config.sample_format() {
             SampleFormat::F32 => build_input::<f32>(&device, &stream_config, producer),
             SampleFormat::I16 => build_input::<i16>(&device, &stream_config, producer),
@@ -297,4 +458,66 @@ where
             None,
         )
         .context("couldn't open the audio input")
+}
+
+#[cfg(test)]
+mod tests {
+    use cpal::{SampleRate, SupportedBufferSize, SupportedStreamConfig, SupportedStreamConfigRange};
+
+    use super::*;
+
+    fn range(channels: u16, lo: u32, hi: u32, format: SampleFormat) -> SupportedStreamConfigRange {
+        let buffers = SupportedBufferSize::Range { min: 64, max: 1024 };
+        SupportedStreamConfigRange::new(channels, SampleRate(lo), SampleRate(hi), buffers, format)
+    }
+
+    #[test]
+    fn chooses_the_sample_rate_and_buffer() {
+        let buffers = SupportedBufferSize::Range { min: 64, max: 1024 };
+        let default = SupportedStreamConfig::new(2, SampleRate(48_000), buffers, SampleFormat::F32);
+        let ranges = [
+            range(1, 44_100, 96_000, SampleFormat::F32),
+            range(2, 44_100, 96_000, SampleFormat::F32),
+            range(2, 44_100, 192_000, SampleFormat::I16),
+        ];
+        let c = choose_config(default.clone(), &ranges, Some(96_000));
+        assert_eq!(
+            (c.sample_rate().0, c.channels(), c.sample_format()),
+            (96_000, 2, SampleFormat::F32)
+        );
+        let c = choose_config(default.clone(), &ranges, Some(192_000));
+        assert_eq!(
+            (c.sample_rate().0, c.sample_format()),
+            (192_000, SampleFormat::I16)
+        );
+        assert_eq!(
+            choose_config(default.clone(), &ranges, Some(22_050)),
+            default,
+            "unsupported"
+        );
+        assert_eq!(choose_config(default.clone(), &ranges, None), default);
+
+        assert_eq!(
+            stream_config(&default, Some(256)).buffer_size,
+            cpal::BufferSize::Fixed(256)
+        );
+        assert_eq!(
+            stream_config(&default, Some(4096)).buffer_size,
+            cpal::BufferSize::Fixed(1024)
+        );
+        assert_eq!(
+            stream_config(&default, None).buffer_size,
+            cpal::BufferSize::Default
+        );
+        let unknown = SupportedStreamConfig::new(
+            2,
+            SampleRate(48_000),
+            SupportedBufferSize::Unknown,
+            SampleFormat::F32,
+        );
+        assert_eq!(
+            stream_config(&unknown, Some(256)).buffer_size,
+            cpal::BufferSize::Default
+        );
+    }
 }

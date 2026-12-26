@@ -95,6 +95,10 @@ Files are WAV, AIFF or FLAC, at 16 or 24-bit or 32-bit float (FLAC at 16 or 24-b
 
 Press R on an audio track to arm it, start recording with ⏺ or the R key, and stop with Space. With no armed track, Audio3ditor records into the selected audio track, or into a new track if none is selected. The first time, macOS asks for permission to use the microphone.
 
+## Audio settings
+
+File ▸ Audio Settings… (⌘,) picks the output device for playback, the input device for recording, the sample rate and the buffer size. Smaller buffers respond sooner but need more of the CPU: raise the size if playback crackles. The settings are kept for the next launch. When the chosen device is missing, or is unplugged while playing, Audio3ditor switches to the system's default device.
+
 ## Keyboard shortcuts
 
 | Key | Action |
@@ -115,6 +119,7 @@ Press R on an audio track to arm it, start recording with ⏺ or the R key, and 
 | ⌘T / ⇧⌘T | Add an audio / instrument track |
 | ⌘N / ⌘O / ⌘S / ⇧⌘S | New / open / save / save as |
 | ⌘I / ⌘E / ⇧⌘E | Import audio / export the mixdown / export stems |
+| ⌘, | Audio settings |
 | Tab | Mixer / Editor |
 
 ## Project files
