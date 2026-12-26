@@ -2,6 +2,7 @@
 //! synth, insert effects, volume, pan, solo/mute, sends to buses, the metronome, peak meters and a
 //! loudness meter on the master. The same engine drives realtime playback and offline export.
 
+pub mod amp;
 pub mod drums;
 pub mod effects;
 pub mod guitar;

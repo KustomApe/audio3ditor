@@ -1,0 +1,38 @@
+{
+  "format": 1,
+  "id": "com.ask35.audio3ditor.metal-kit",
+  "name": "Metal Kit",
+  "version": "1.0.0",
+  "author": "Audio3ditor",
+  "description": "A tight, dry kit for metal: short kicks with a sharp click that stay clear in fast double-bass and blast beats, a cracking snare, punchy toms, tight hats and a trashy china. Covers the General MIDI drum map from Kick 2 to Crash 2.",
+  "engine": {
+    "type": "drums",
+    "gain_db": -4.0,
+    "room": 0.15,
+    "pads": [
+      { "note": 35, "name": "Kick 2", "sound": { "type": "drum", "hz": 52, "decay": 0.26, "bend": 0.2, "overtones": 0.1, "attack": 1.0, "click_hz": 3800, "drive": 3.0 } },
+      { "note": 36, "name": "Kick", "sound": { "type": "drum", "hz": 56, "decay": 0.22, "bend": 0.2, "overtones": 0.1, "attack": 1.0, "click_hz": 4500, "drive": 3.0 } },
+      { "note": 37, "name": "Side Stick", "gain_db": -6, "sound": { "type": "drum", "hz": 460, "decay": 0.06, "overtones": 0.8, "attack": 1.0 } },
+      { "note": 38, "name": "Snare", "gain_db": 1.5, "sound": { "type": "drum", "hz": 215, "decay": 0.3, "bend": 0.1, "overtones": 0.45, "attack": 0.9, "wires": 0.6, "wire_decay": 0.26, "drive": 2.5 } },
+      { "note": 39, "name": "Clap", "gain_db": -3, "pan": 0.1, "sound": { "type": "clap", "decay": 0.25 } },
+      { "note": 40, "name": "Rimshot", "gain_db": 1.0, "sound": { "type": "drum", "hz": 225, "decay": 0.3, "bend": 0.12, "overtones": 0.85, "attack": 1.0, "wires": 0.55, "wire_decay": 0.26, "drive": 3.0 } },
+      { "note": 41, "name": "Low Floor Tom", "pan": -0.45, "sound": { "type": "drum", "hz": 85, "decay": 0.7, "bend": 0.1, "overtones": 0.35, "attack": 0.8, "click_hz": 3000, "drive": 2.2 } },
+      { "note": 42, "name": "Closed Hat", "gain_db": -8, "pan": 0.25, "choke": 1, "sound": { "type": "cymbal", "hz": 580, "decay": 0.06 } },
+      { "note": 43, "name": "High Floor Tom", "pan": -0.35, "sound": { "type": "drum", "hz": 98, "decay": 0.62, "bend": 0.1, "overtones": 0.35, "attack": 0.8, "click_hz": 3000, "drive": 2.2 } },
+      { "note": 44, "name": "Pedal Hat", "gain_db": -10, "pan": 0.25, "choke": 1, "sound": { "type": "cymbal", "hz": 580, "decay": 0.04 } },
+      { "note": 45, "name": "Low Tom", "pan": -0.15, "sound": { "type": "drum", "hz": 112, "decay": 0.55, "bend": 0.1, "overtones": 0.35, "attack": 0.8, "click_hz": 3000, "drive": 2.2 } },
+      { "note": 46, "name": "Open Hat", "gain_db": -9, "pan": 0.25, "choke": 1, "sound": { "type": "cymbal", "hz": 580, "decay": 0.5 } },
+      { "note": 47, "name": "Low-Mid Tom", "sound": { "type": "drum", "hz": 128, "decay": 0.5, "bend": 0.1, "overtones": 0.35, "attack": 0.8, "click_hz": 3000, "drive": 2.2 } },
+      { "note": 48, "name": "Hi-Mid Tom", "pan": 0.15, "sound": { "type": "drum", "hz": 146, "decay": 0.45, "bend": 0.1, "overtones": 0.35, "attack": 0.8, "click_hz": 3000, "drive": 2.2 } },
+      { "note": 49, "name": "Crash", "gain_db": -9, "pan": -0.3, "sound": { "type": "cymbal", "hz": 290, "decay": 2.2 } },
+      { "note": 50, "name": "High Tom", "pan": 0.3, "sound": { "type": "drum", "hz": 168, "decay": 0.4, "bend": 0.1, "overtones": 0.35, "attack": 0.8, "click_hz": 3000, "drive": 2.2 } },
+      { "note": 51, "name": "Ride", "gain_db": -12, "pan": 0.35, "sound": { "type": "cymbal", "hz": 380, "decay": 2.0, "bell": 0.35 } },
+      { "note": 52, "name": "China", "gain_db": -9, "pan": -0.45, "sound": { "type": "cymbal", "hz": 220, "decay": 1.5, "trash": 1.0 } },
+      { "note": 53, "name": "Ride Bell", "gain_db": -11, "pan": 0.35, "sound": { "type": "cymbal", "hz": 380, "decay": 1.5, "bell": 0.9 } },
+      { "note": 54, "name": "Tambourine", "gain_db": -12, "pan": 0.4, "sound": { "type": "cymbal", "hz": 1500, "decay": 0.25 } },
+      { "note": 55, "name": "Splash", "gain_db": -11, "pan": 0.25, "sound": { "type": "cymbal", "hz": 450, "decay": 0.8 } },
+      { "note": 56, "name": "Cowbell", "gain_db": -10, "pan": 0.2, "sound": { "type": "drum", "hz": 560, "decay": 0.25, "overtones": 1.0, "attack": 0.4 } },
+      { "note": 57, "name": "Crash 2", "gain_db": -9, "pan": 0.3, "sound": { "type": "cymbal", "hz": 320, "decay": 2.0 } }
+    ]
+  }
+}
