@@ -1,3 +1,4 @@
+use audio3ditor_types::{ClickSound, Metronome};
 use egui::{Button, RichText, Ui, vec2};
 
 use crate::{App, Snap, theme, widgets};
@@ -100,6 +101,15 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 .speed(0.2)
                 .fixed_decimals(1),
         );
+        if ui
+            .button("Tap")
+            .on_hover_text("Tap tempo (T): tap in time and the tempo follows")
+            .clicked()
+        {
+            let now = ui.input(|i| i.time);
+            app.tap_tempo(now);
+        }
+        let p = &mut app.session.project;
         ui.label(RichText::new("Beats/bar").color(theme::TEXT_DIM));
         ui.add(egui::DragValue::new(&mut p.beats_per_bar).range(1..=16));
         ui.add_space(8.0);
@@ -114,9 +124,13 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             p.looping.enabled = !loop_on;
         }
         let met = Button::new("♩ Click").selected(p.metronome);
-        if ui.add(met).on_hover_text("Metronome (K)").clicked() {
+        let met = ui
+            .add(met)
+            .on_hover_text("Metronome (K) · right-click for its settings");
+        if met.clicked() {
             p.metronome = !p.metronome;
         }
+        met.context_menu(|ui| metronome_menu(ui, &mut p.click));
         ui.add_space(8.0);
         ui.label(RichText::new("Snap").color(theme::TEXT_DIM));
         egui::ComboBox::from_id_salt("snap")
@@ -145,6 +159,29 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             );
         });
     });
+}
+
+fn metronome_menu(ui: &mut Ui, click: &mut Metronome) {
+    ui.horizontal(|ui| {
+        ui.label("Volume");
+        ui.add(
+            egui::Slider::new(&mut click.volume_db, -40.0..=6.0)
+                .suffix(" dB")
+                .fixed_decimals(1),
+        );
+    });
+    ui.horizontal(|ui| {
+        ui.label("Sound");
+        egui::ComboBox::from_id_salt("click-sound")
+            .selected_text(click.sound.label())
+            .show_ui(ui, |ui| {
+                for sound in ClickSound::ALL {
+                    ui.selectable_value(&mut click.sound, sound, sound.label());
+                }
+            });
+    });
+    ui.checkbox(&mut click.accent, "Accent the first beat of each bar");
+    ui.checkbox(&mut click.only_recording, "Only while recording");
 }
 
 #[cfg(test)]

@@ -1,15 +1,20 @@
 //! The arrangement: ruler, track headers and lanes of clips.
 
 use audio3ditor_core::edit;
-use audio3ditor_types::{ClipKind, Id, TrackKind, db_to_gain};
+use audio3ditor_core::io::MidiScope;
+use audio3ditor_types::{ClipKind, FadeCurve, Id, Project, TRACK_COLORS, TrackKind, db_to_gain};
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
+    pos2, vec2,
 };
 
 use crate::{App, BottomTab, theme, waveform, widgets};
 
 const HEADER_W: f32 = 226.0;
-const RULER_H: f32 = 28.0;
+const RULER_H: f32 = 40.0;
+/// The band of the ruler that holds the markers, below the loop range.
+const MARKER_TOP: f32 = 12.0;
+const MARKER_H: f32 = 14.0;
 const EDGE: f32 = 7.0;
 const CLIP_HEADER: f32 = 15.0;
 
@@ -22,9 +27,21 @@ pub enum ClipDrag {
 
 #[derive(Debug, Clone, Copy)]
 pub enum Drag {
-    Clip { id: Id, mode: ClipDrag },
+    Clip {
+        id: Id,
+        mode: ClipDrag,
+    },
     Seek,
-    Loop { anchor: f64 },
+    Loop {
+        anchor: f64,
+    },
+    /// A selection rectangle dragged over empty space.
+    Marquee,
+    /// `grab` is how far right of the marker, in beats, the pointer took hold of it.
+    Marker {
+        id: Id,
+        grab: f64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +58,20 @@ struct Geometry {
     ppb: f32,
     scroll_beats: f64,
     scroll_y: f32,
+    /// The usual height of a track.
     track_h: f32,
+    /// Where each track begins, from the top of the first, with where the last one ends at the end.
+    tops: Vec<f32>,
+}
+
+/// Where each track of `app`'s project begins on the timeline, and where the last one ends.
+fn track_tops(app: &App) -> Vec<f32> {
+    let h = app.view.track_height;
+    let mut tops = vec![0.0];
+    for t in &app.session.project.tracks {
+        tops.push(tops[tops.len() - 1] + h * t.height);
+    }
+    tops
 }
 
 impl Geometry {
@@ -53,17 +83,29 @@ impl Geometry {
         self.scroll_beats + (x - self.lanes.left()) as f64 / self.ppb as f64
     }
 
+    /// The lane of track `i`. Tracks added since the heights were measured get the usual height.
     fn lane(&self, i: usize) -> Rect {
-        let top = self.lanes.top() + i as f32 * self.track_h - self.scroll_y;
+        let known = self.tops.len() - 1;
+        let (top, bottom) = if i < known {
+            (self.tops[i], self.tops[i + 1])
+        } else {
+            let top = self.tops[known] + (i - known) as f32 * self.track_h;
+            (top, top + self.track_h)
+        };
+        let y = self.lanes.top() - self.scroll_y;
         Rect::from_min_max(
-            pos2(self.lanes.left(), top),
-            pos2(self.lanes.right(), top + self.track_h),
+            pos2(self.lanes.left(), y + top),
+            pos2(self.lanes.right(), y + bottom),
         )
     }
 
     fn track_at(&self, y: f32, count: usize) -> Option<usize> {
-        let i = ((y - self.lanes.top() + self.scroll_y) / self.track_h).floor();
-        (i >= 0.0 && (i as usize) < count).then_some(i as usize)
+        let at = y - self.lanes.top() + self.scroll_y;
+        if at < 0.0 {
+            return None;
+        }
+        let i = self.tops.partition_point(|&top| top <= at).checked_sub(1)?;
+        (i < count.min(self.tops.len() - 1)).then_some(i)
     }
 }
 
@@ -112,6 +154,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         scroll_beats: app.view.scroll_beats,
         scroll_y: app.view.scroll_y,
         track_h: app.view.track_height,
+        tops: track_tops(app),
     };
 
     scroll_and_zoom(app, ui, &geo, full);
@@ -122,9 +165,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         ppb: app.view.px_per_beat,
         scroll_beats: app.view.scroll_beats,
         scroll_y: app.view.scroll_y,
+        tops: track_tops(app),
         ..geo
     };
     draw_lanes(app, ui, &geo);
+    draw_marker_lines(app, ui, &geo);
     draw_ruler(app, ui, &geo);
     headers(app, ui, &geo);
     corner(
@@ -132,6 +177,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         ui,
         Rect::from_min_max(full.min, pos2(full.left() + HEADER_W, full.top() + RULER_H)),
     );
+    draw_marquee(app, ui, &geo);
     draw_playhead(app, ui, &geo);
     follow(app, &geo);
 }
@@ -155,7 +201,7 @@ fn scroll_and_zoom(app: &mut App, ui: &Ui, geo: &Geometry, full: Rect) {
             (app.view.scroll_beats - scroll.x as f64 / app.view.px_per_beat as f64).max(0.0);
     }
     if scroll.y != 0.0 {
-        let content = app.session.project.tracks.len() as f32 * app.view.track_height + 120.0;
+        let content = geo.tops.last().copied().unwrap_or(0.0) + 120.0;
         let max = (content - geo.lanes.height()).max(0.0);
         app.view.scroll_y = (app.view.scroll_y - scroll.y).clamp(0.0, max);
     }
@@ -183,17 +229,25 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
         ui.ctx().set_cursor_icon(cursor);
     }
 
+    // Shift or ⌘ adds to the selection instead of replacing it.
+    let adding = modifiers.shift || modifiers.command;
     if response.drag_started() {
         let origin = ui
             .input(|i| i.pointer.press_origin())
             .unwrap_or(geo.lanes.center());
         app.drag = Some(match hit(app, geo, origin) {
             Some((id, zone)) => {
-                app.selected_clip = Some(id);
+                // Dragging a selected clip moves the whole selection with it.
+                if adding || app.selection.contains(id) {
+                    app.selection.add(id);
+                } else {
+                    app.selection.set(Some(id));
+                }
                 if let Some((t, _)) = app.session.project.find_clip(id) {
                     app.selected_track = Some(app.session.project.tracks[t].id);
                 }
                 let start = app.session.project.clip(id).map_or(0.0, |c| c.start);
+                app.move_origins = edit::clip_origins(&app.session.project, app.selection.ids());
                 let mode = match zone {
                     Zone::Body => ClipDrag::Move {
                         grab: geo.beat(origin.x) - start,
@@ -203,7 +257,15 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                 };
                 Drag::Clip { id, mode }
             }
-            None => Drag::Seek,
+            None => {
+                let before = if adding {
+                    app.selection.ids().to_vec()
+                } else {
+                    Vec::new()
+                };
+                app.marquee = Some((before, Rect::from_two_pos(origin, origin)));
+                Drag::Marquee
+            }
         });
     }
     if response.dragged() {
@@ -215,11 +277,20 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                     mode: ClipDrag::Move { grab },
                 } => {
                     let start = app.snap_round(beat - grab, modifiers).max(0.0);
-                    let p = &app.session.project;
-                    let track = geo.track_at(pos.y, p.tracks.len()).map(|i| p.tracks[i].id);
-                    let current = p.find_clip(id).map(|(t, _)| p.tracks[t].id);
-                    if let Some(track) = track.or(current) {
-                        edit::move_clip(&mut app.session.project, id, start, track);
+                    // Every frame places the clips from where the drag began, so a clip held
+                    // back by a track of the wrong kind doesn't drift from the rest.
+                    if let Some(grabbed) = app.move_origins.iter().find(|o| o.id == id).copied() {
+                        let p = &app.session.project;
+                        let to = geo.track_at(pos.y, p.tracks.len()).unwrap_or(grabbed.track);
+                        let by = start - grabbed.start;
+                        let origins = std::mem::take(&mut app.move_origins);
+                        edit::place_clips(
+                            &mut app.session.project,
+                            &origins,
+                            by,
+                            to as isize - grabbed.track as isize,
+                        );
+                        app.move_origins = origins;
                         let p = &app.session.project;
                         app.selected_track = p.find_clip(id).map(|(t, _)| p.tracks[t].id);
                     }
@@ -239,25 +310,50 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                     edit::trim_end(&mut app.session.project, id, at);
                 }
                 Drag::Seek => app.seek_beats(beat.max(0.0)),
-                Drag::Loop { .. } => {}
+                Drag::Marquee => {
+                    let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
+                    let rect = Rect::from_two_pos(origin, pos);
+                    let hits = clips_in(app, geo, rect);
+                    if let Some((before, r)) = &mut app.marquee {
+                        *r = rect;
+                        let before = before.clone();
+                        app.selection.set_all(before.into_iter().chain(hits));
+                    }
+                }
+                Drag::Loop { .. } | Drag::Marker { .. } => {}
             }
         }
     }
     if response.drag_stopped() {
         app.drag = None;
+        app.marquee = None;
+        app.move_origins.clear();
     }
 
     if response.clicked() || response.secondary_clicked() {
         if let Some(pos) = response.interact_pointer_pos() {
             match hit(app, geo, pos) {
                 Some((id, _)) => {
-                    app.selected_clip = Some(id);
+                    if response.secondary_clicked() {
+                        // Keep the selection, so the menu acts on all of it.
+                        if app.selection.contains(id) {
+                            app.selection.add(id);
+                        } else {
+                            app.selection.set(Some(id));
+                        }
+                    } else if adding {
+                        app.selection.toggle(id);
+                    } else {
+                        app.selection.set(Some(id));
+                    }
                     let p = &app.session.project;
                     app.selected_track = p.find_clip(id).map(|(t, _)| p.tracks[t].id);
                     app.piano.selected_note = None;
                 }
                 None => {
-                    app.selected_clip = None;
+                    if !adding {
+                        app.selection.clear();
+                    }
                     let p = &app.session.project;
                     if let Some(i) = geo.track_at(pos.y, p.tracks.len()) {
                         app.selected_track = Some(p.tracks[i].id);
@@ -285,8 +381,9 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                             let bar = p.beats_per_bar.max(1) as f64;
                             let start = (geo.beat(pos.x) / bar).floor().max(0.0) * bar;
                             let track = p.tracks[i].id;
-                            app.selected_clip =
+                            let clip =
                                 edit::add_midi_clip(&mut app.session.project, track, start, bar, Vec::new());
+                            app.selection.set(clip);
                             app.show_bottom = true;
                             app.bottom = BottomTab::Editor;
                         }
@@ -299,8 +396,28 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     response.context_menu(|ui| clip_menu(app, ui));
 }
 
+/// The clips whose visible rectangles touch `rect` on screen. Clips scrolled out of the lanes are
+/// never picked, even when the marquee reaches past them over the headers or the ruler.
+fn clips_in(app: &App, geo: &Geometry, rect: Rect) -> Vec<Id> {
+    let rect = rect.intersect(geo.lanes);
+    if rect.is_negative() {
+        return Vec::new();
+    }
+    let p = &app.session.project;
+    let mut ids = Vec::new();
+    for (i, track) in p.tracks.iter().enumerate() {
+        let lane = geo.lane(i);
+        for clip in &track.clips {
+            if clip_rect(geo, lane, clip.start, clip.end(p.bpm)).intersects(rect) {
+                ids.push(clip.id);
+            }
+        }
+    }
+    ids
+}
+
 fn clip_menu(app: &mut App, ui: &mut Ui) {
-    let Some(id) = app.selected_clip else {
+    let Some(id) = app.selection.primary() else {
         if ui.button("New Audio Track").clicked() {
             app.add_track(TrackKind::Audio);
             ui.close_menu();
@@ -311,10 +428,26 @@ fn clip_menu(app: &mut App, ui: &mut Ui) {
         }
         return;
     };
-    let is_audio = matches!(
-        app.session.project.clip(id).map(|c| &c.kind),
-        Some(ClipKind::Audio(_))
-    );
+    let audio: Vec<Id> = app
+        .selection
+        .ids()
+        .iter()
+        .copied()
+        .filter(|&c| {
+            matches!(
+                app.session.project.clip(c).map(|c| &c.kind),
+                Some(ClipKind::Audio(_))
+            )
+        })
+        .collect();
+    let count = app.selection.len();
+    if count > 1 {
+        ui.label(
+            RichText::new(format!("{count} clips selected"))
+                .small()
+                .color(theme::TEXT_DIM),
+        );
+    }
     if ui.button("Edit").clicked() {
         app.show_bottom = true;
         app.bottom = BottomTab::Editor;
@@ -332,14 +465,22 @@ fn clip_menu(app: &mut App, ui: &mut Ui) {
         crate::export::open(app, crate::export::What::Clip(id));
         ui.close_menu();
     }
-    if is_audio {
+    if !audio.contains(&id) && ui.button("Export Clip as MIDI…").clicked() {
+        ui.close_menu();
+        app.export_midi_dialog(MidiScope::Clip(id));
+    }
+    if !audio.is_empty() {
         ui.separator();
         if ui.button("Normalize").clicked() {
-            edit::normalize_clip(&mut app.session.project, id);
+            for &c in &audio {
+                edit::normalize_clip(&mut app.session.project, c);
+            }
             ui.close_menu();
         }
         if ui.button("Reverse").clicked() {
-            edit::reverse_clip(&mut app.session.project, id);
+            for &c in &audio {
+                edit::reverse_clip(&mut app.session.project, c);
+            }
             ui.close_menu();
         }
     }
@@ -353,30 +494,57 @@ fn clip_menu(app: &mut App, ui: &mut Ui) {
 fn ruler_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     let response = ui.interact(geo.ruler, egui::Id::new("ruler"), Sense::click_and_drag());
     let modifiers = ui.input(|i| i.modifiers);
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(if modifiers.shift {
-            CursorIcon::ResizeHorizontal
-        } else {
-            CursorIcon::PointingHand
-        });
+    let markers = marker_rects(ui, geo, &app.session.project);
+    let marker_at = |p: Pos2| markers.iter().find(|(_, r)| r.contains(p)).map(|(id, _)| *id);
+    if let Some(pos) = response.hover_pos() {
+        ui.ctx()
+            .set_cursor_icon(if matches!(app.drag, Some(Drag::Marker { .. })) {
+                CursorIcon::Grabbing
+            } else if modifiers.shift {
+                CursorIcon::ResizeHorizontal
+            } else if marker_at(pos).is_some() {
+                CursorIcon::Grab
+            } else {
+                CursorIcon::PointingHand
+            });
     }
+    if response.secondary_clicked() {
+        let pos = response.interact_pointer_pos().unwrap_or_default();
+        let beat = app.snap_round(geo.beat(pos.x).max(0.0), modifiers);
+        app.ruler_menu = Some((beat, marker_at(pos)));
+    }
+    response.context_menu(|ui| ruler_menu(app, ui));
     let Some(pos) = response.interact_pointer_pos() else {
         return;
     };
     let beat = geo.beat(pos.x).max(0.0);
     if response.drag_started() || response.clicked() {
-        let origin = ui
-            .input(|i| i.pointer.press_origin())
-            .map_or(beat, |o| geo.beat(o.x).max(0.0));
-        app.drag = Some(if modifiers.shift {
+        let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
+        let marker = marker_at(origin).filter(|_| !modifiers.shift);
+        app.drag = Some(if let Some(id) = marker {
+            let at = app.session.project.markers.iter().find(|m| m.id == id);
+            Drag::Marker {
+                id,
+                grab: geo.beat(origin.x) - at.map_or(0.0, |m| m.beat),
+            }
+        } else if modifiers.shift {
             Drag::Loop {
-                anchor: app.snap_round(origin, modifiers),
+                anchor: app.snap_round(geo.beat(origin.x).max(0.0), modifiers),
             }
         } else {
             Drag::Seek
         });
     }
     match app.drag {
+        Some(Drag::Marker { id, .. }) if response.clicked() => {
+            if let Some(m) = app.session.project.markers.iter().find(|m| m.id == id) {
+                app.seek_beats(m.beat);
+            }
+        }
+        Some(Drag::Marker { id, grab }) if response.dragged() => {
+            let b = app.snap_round(beat - grab, modifiers);
+            edit::move_marker(&mut app.session.project, id, b);
+        }
         Some(Drag::Seek) if response.is_pointer_button_down_on() || response.clicked() => {
             app.seek_beats(beat)
         }
@@ -393,6 +561,74 @@ fn ruler_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     }
     if response.drag_stopped() || response.clicked() {
         app.drag = None;
+    }
+}
+
+/// The gain of a fade drawn over `width` pixels from `left`, rising when `rising`, falling otherwise.
+pub(crate) fn fade_line(content: Rect, left: f32, width: f32, curve: FadeCurve, rising: bool) -> Vec<Pos2> {
+    let steps = (width / 3.0).clamp(1.0, 48.0) as usize;
+    (0..=steps)
+        .map(|k| {
+            let t = k as f64 / steps as f64;
+            let gain = curve.gain(if rising { t } else { 1.0 - t }) as f32;
+            pos2(
+                left + width * t as f32,
+                content.bottom() - content.height() * gain,
+            )
+        })
+        .collect()
+}
+
+fn ruler_menu(app: &mut App, ui: &mut Ui) {
+    let Some((beat, marker)) = app.ruler_menu else {
+        return;
+    };
+    let p = &mut app.session.project;
+    if let Some(m) = marker.and_then(|id| p.markers.iter_mut().find(|m| m.id == id)) {
+        let id = m.id;
+        ui.add(egui::TextEdit::singleline(&mut m.name).desired_width(150.0));
+        if ui.button("Loop to Next Marker").clicked() {
+            edit::loop_marker(p, id);
+            ui.close_menu();
+        }
+        if ui.button("Delete Marker").clicked() {
+            edit::delete_marker(p, id);
+            ui.close_menu();
+        }
+        ui.separator();
+    }
+    if ui.button("Add Marker Here").clicked() {
+        edit::add_marker(p, beat);
+        ui.close_menu();
+    }
+}
+
+/// Each marker's flag in the ruler: a label starting at its position.
+fn marker_rects(ui: &Ui, geo: &Geometry, project: &Project) -> Vec<(Id, Rect)> {
+    let top = geo.ruler.top() + MARKER_TOP;
+    project
+        .markers
+        .iter()
+        .map(|m| {
+            let x = geo.x(m.beat);
+            let w = ui.fonts(|f| {
+                f.layout_no_wrap(m.name.clone(), FontId::proportional(11.0), theme::BG)
+                    .size()
+                    .x
+            });
+            (m.id, Rect::from_min_size(pos2(x, top), vec2(w + 8.0, MARKER_H)))
+        })
+        .collect()
+}
+
+fn draw_marker_lines(app: &App, ui: &Ui, geo: &Geometry) {
+    let painter = ui.painter_at(geo.lanes);
+    for m in &app.session.project.markers {
+        let x = geo.x(m.beat);
+        painter.line_segment(
+            [pos2(x, geo.lanes.top()), pos2(x, geo.lanes.bottom())],
+            Stroke::new(1.0_f32, theme::MARKER.gamma_multiply(0.35)),
+        );
     }
 }
 
@@ -479,12 +715,12 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
         }
         let color = theme::track_color(track.color);
         let dim = track.mute || (p.any_solo() && !track.solo);
-        for clip in &track.clips {
+        for (index, clip) in track.clips.iter().enumerate() {
             let r = clip_rect(geo, lane, clip.start, clip.end(bpm));
             if !r.intersects(geo.lanes) {
                 continue;
             }
-            let selected = app.selected_clip == Some(clip.id);
+            let selected = app.selection.contains(clip.id);
             let mut body = theme::clip_fill(track.color, selected);
             if dim {
                 body = body.gamma_multiply(0.5);
@@ -527,16 +763,19 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
                             ink,
                         );
                     }
+                    let (cross_in, cross_out) = audio3ditor_dsp::crossfades(p, track, index);
                     let fade = Stroke::new(1.0_f32, theme::TEXT.gamma_multiply(0.7));
-                    if a.fade_in > 0.0 {
-                        let x = r.left() + (a.fade_in / secs_per_px) as f32;
-                        content_painter
-                            .line_segment([pos2(r.left(), content.bottom()), pos2(x, content.top())], fade);
+                    let fade_in = a.fade_in.max(cross_in);
+                    if fade_in > 0.0 {
+                        let w = (fade_in / secs_per_px) as f32;
+                        let line = fade_line(content, r.left(), w, a.fade_curve, true);
+                        content_painter.add(egui::Shape::line(line, fade));
                     }
-                    if a.fade_out > 0.0 {
-                        let x = r.right() - (a.fade_out / secs_per_px) as f32;
-                        content_painter
-                            .line_segment([pos2(x, content.top()), pos2(r.right(), content.bottom())], fade);
+                    let fade_out = a.fade_out.max(cross_out);
+                    if fade_out > 0.0 {
+                        let w = (fade_out / secs_per_px) as f32;
+                        let line = fade_line(content, r.right() - w, w, a.fade_curve, false);
+                        content_painter.add(egui::Shape::line(line, fade));
                     }
                 }
                 ClipKind::Midi(m) => {
@@ -624,6 +863,21 @@ fn draw_ruler(app: &App, ui: &Ui, geo: &Geometry) {
             },
         );
     }
+    let markers = &p.markers;
+    for (m, (_, r)) in markers.iter().zip(marker_rects(ui, geo, p)) {
+        painter.rect_filled(r, CornerRadius::same(2), theme::MARKER);
+        painter.text(
+            pos2(r.left() + 4.0, r.center().y),
+            Align2::LEFT_CENTER,
+            &m.name,
+            FontId::proportional(11.0),
+            theme::BG,
+        );
+        painter.line_segment(
+            [pos2(r.left(), r.bottom()), pos2(r.left(), geo.ruler.bottom())],
+            Stroke::new(1.0_f32, theme::MARKER),
+        );
+    }
     let step = bar_step(geo.ppb, bpb);
     let first_bar = (geo.beat(geo.ruler.left()) / bpb).floor().max(0.0);
     let last_bar = (geo.beat(geo.ruler.right()) / bpb).ceil();
@@ -647,6 +901,19 @@ fn draw_ruler(app: &App, ui: &Ui, geo: &Geometry) {
         [geo.ruler.left_bottom(), geo.ruler.right_bottom()],
         Stroke::new(1.0_f32, theme::BG),
     );
+}
+
+fn draw_marquee(app: &App, ui: &Ui, geo: &Geometry) {
+    if let Some((_, rect)) = &app.marquee {
+        let painter = ui.painter_at(geo.lanes);
+        painter.rect_filled(*rect, CornerRadius::ZERO, theme::ACCENT.gamma_multiply(0.12));
+        painter.rect_stroke(
+            *rect,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, theme::ACCENT.gamma_multiply(0.8)),
+            StrokeKind::Inside,
+        );
+    }
 }
 
 fn draw_playhead(app: &App, ui: &Ui, geo: &Geometry) {
@@ -714,6 +981,10 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     let mut delete = None;
     let mut move_by = None;
     let mut export = None;
+    let mut duplicate = None;
+    let mut resize = None;
+    let usual = app.view.track_height;
+    let mut export_midi = None;
     let count = app.session.project.tracks.len();
     for i in 0..count {
         let lane = geo.lane(i);
@@ -735,6 +1006,21 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
         if bg.clicked() || bg.secondary_clicked() {
             select = Some(track.id);
         }
+        // Drag the bottom edge to change the height; with ⌥, every track's.
+        let edge = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 4.0), rect.max);
+        let handle = ui.interact(edge, egui::Id::new(("track-resize", track.id)), Sense::drag());
+        if handle.hovered() || handle.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+        }
+        if handle.dragged() {
+            if let Some(pos) = handle.interact_pointer_pos() {
+                let all = ui.input(|i| i.modifiers.alt);
+                resize = Some((track.id, (pos.y - rect.top()) / usual, all));
+            }
+        }
+        if handle.double_clicked() {
+            resize = Some((track.id, 1.0, false));
+        }
         bg.context_menu(|ui| {
             if ui.button("Move Up").clicked() {
                 move_by = Some((track.id, -1));
@@ -744,8 +1030,35 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                 move_by = Some((track.id, 1));
                 ui.close_menu();
             }
+            if ui.button("Duplicate Track").clicked() {
+                duplicate = Some(track.id);
+                ui.close_menu();
+            }
             if ui.button("Export Track…").clicked() {
                 export = Some(track.id);
+                ui.close_menu();
+            }
+            if track.kind == TrackKind::Instrument && ui.button("Export Track as MIDI…").clicked() {
+                export_midi = Some(track.id);
+                ui.close_menu();
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Color");
+                for c in TRACK_COLORS {
+                    let swatch = egui::Button::new("")
+                        .fill(theme::track_color(c))
+                        .min_size(vec2(16.0, 16.0))
+                        .selected(track.color == c);
+                    if ui.add(swatch).clicked() {
+                        track.color = c;
+                    }
+                }
+                ui.color_edit_button_srgb(&mut track.color)
+                    .on_hover_text("Any color");
+            });
+            if ui.button("Reset Height").clicked() {
+                track.height = 1.0;
                 ui.close_menu();
             }
             ui.separator();
@@ -822,7 +1135,7 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                 theme::TEXT_DIM,
             );
         }
-        if geo.track_h >= 66.0 {
+        if rect.height() >= 66.0 {
             let slider = egui::Slider::new(&mut track.volume_db, -60.0..=6.0).show_value(false);
             ui.put(
                 Rect::from_min_size(pos2(x, row + 24.0), vec2(118.0, 16.0)),
@@ -852,8 +1165,56 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     if let Some(id) = delete {
         app.delete_track(id);
     }
+    if let Some(id) = duplicate {
+        app.duplicate_track(id);
+    }
+    if let Some((id, height, all)) = resize {
+        let p = &mut app.session.project;
+        let ids: Vec<Id> = if all {
+            p.tracks.iter().map(|t| t.id).collect()
+        } else {
+            vec![id]
+        };
+        for id in ids {
+            edit::set_track_height(p, id, height);
+        }
+    }
+    if let Some(id) = export_midi {
+        app.export_midi_dialog(MidiScope::Track(id));
+    }
     if let Some(id) = export {
         app.selected_track = Some(id);
         crate::export::open(app, crate::export::What::Track(id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lanes_follow_each_tracks_height() {
+        let lanes = Rect::from_min_max(pos2(0.0, 100.0), pos2(500.0, 600.0));
+        let geo = Geometry {
+            ruler: Rect::NOTHING,
+            headers: Rect::NOTHING,
+            lanes,
+            ppb: 10.0,
+            scroll_beats: 0.0,
+            scroll_y: 20.0,
+            track_h: 50.0,
+            // Heights 50, 100 and 25.
+            tops: vec![0.0, 50.0, 150.0, 175.0],
+        };
+        assert_eq!((geo.lane(1).top(), geo.lane(1).height()), (130.0, 100.0));
+        // A track added since: the usual height after the last.
+        assert_eq!((geo.lane(4).top(), geo.lane(4).height()), (305.0, 50.0));
+        assert_eq!(geo.track_at(100.0, 3), Some(0));
+        assert_eq!(geo.track_at(129.0, 3), Some(0));
+        assert_eq!(geo.track_at(130.0, 3), Some(1));
+        assert_eq!(geo.track_at(254.0, 3), Some(2));
+        assert_eq!(geo.track_at(255.0, 3), None, "below the last track");
+        assert_eq!(geo.track_at(70.0, 3), None, "above the first");
+        assert_eq!(geo.track_at(240.0, 2), None, "a track no longer there");
     }
 }
