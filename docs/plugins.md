@@ -78,8 +78,8 @@ The `kick`, `snare`, `tom`, `clap` and `metal` sounds imitate drum machines. The
 | `tom`    | `hz`, `decay`                                                                           |
 | `clap`   | `decay`                                                                                 |
 | `metal`  | `tone_hz`, `decay`: six detuned square waves, as in analog hi-hats and cymbals          |
-| `drum`   | `hz` (head pitch), `decay`, and optional `bend` (pitch drop on a hard hit, as a fraction of `hz`), `overtones` (0–1), `attack` (stick or beater click, 0–1), `wires` (snare wires, 0–1), `wire_decay`. One model serves for kicks, snares and toms |
-| `cymbal` | `hz` (lowest partial), `decay`, and optional `bell` (0–1). Use a short decay for hi-hats and a long one for crashes and rides |
+| `drum`   | `hz` (head pitch), `decay`, and optional `bend` (pitch drop on a hard hit, as a fraction of `hz`), `overtones` (0–1), `attack` (stick or beater click, 0–1), `wires` (snare wires, 0–1), `wire_decay`, `click_hz` (where the click is centred; 3000–5000 for a metal kick's click pad) and `drive` (saturation: 1 is clean, 2–4 is fat and compressed). One model serves for kicks, snares and toms |
+| `cymbal` | `hz` (lowest partial), `decay`, and optional `bell` (0–1) and `trash` (0–1, the harsh, quickly fading roar of a china or a stack). Use a short decay for hi-hats and a long one for crashes and rides |
 | `sample` | `file`: a path inside the plugin, with `/` separators. WAV, AIFF, FLAC, MP3, Ogg or M4A |
 
 ### Guitar
@@ -112,6 +112,29 @@ The `kick`, `snare`, `tom`, `clap` and `metal` sounds imitate drum machines. The
 | `gain_db`       | Output level                                                              |
 
 Fields you leave out take the values of the Clean Guitar plugin.
+
+### Bundled kits
+
+| Folder              | Sound                                                                                   |
+| ------------------- | --------------------------------------------------------------------------------------- |
+| `analog-kit`        | Analog drum machine                                                                     |
+| `trap-kit`          | 808 trap                                                                                |
+| `rock-kit`          | An acoustic band kit in a small room                                                    |
+| `punk-kit`          | Punk rock: a loose, bright kit with a high, ringing snare and washy hats                |
+| `loud-rock-kit`     | Loud rock: a big, compressed arena kit with a punchy kick and long crashes              |
+| `metal-kit`         | Metal: tight, dry and clicky, for fast double bass and blast beats, with a trashy china |
+| `screamo-kit`       | Screamo: a raw, ringing kit in a lively room with big, washy cymbals                     |
+| `post-hardcore-kit` | Post-hardcore: a deep kick with a clicky beater, a fat low snare and a china stack       |
+
+The acoustic kits cover the General MIDI drum map from 35 (Kick 2) to 57 (Crash 2).
+
+### Samples for other DAWs
+
+```sh
+just render-kits
+```
+
+This renders every drum kit in `plugins/` to `dist/samples/<kit>/`: one 24-bit, 48 kHz WAV file per pad at a soft, medium and hard hit (`38 Snare (hard).wav`), room included, at the level each hit plays at. Load them into any sampler. To render one kit, run `cargo run --release -p audio3ditor-core --example render_kit -- <plugin folder> <output folder>`.
 
 ## Publishing on the download site
 

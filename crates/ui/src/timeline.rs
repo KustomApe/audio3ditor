@@ -1,6 +1,7 @@
 //! The arrangement: ruler, track headers and lanes of clips.
 
 use audio3ditor_core::edit;
+use audio3ditor_core::io::MidiScope;
 use audio3ditor_types::{ClipKind, Id, Project, TrackKind, db_to_gain};
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
@@ -345,6 +346,10 @@ fn clip_menu(app: &mut App, ui: &mut Ui) {
     if ui.button("Export Clip…").clicked() {
         crate::export::open(app, crate::export::What::Clip(id));
         ui.close_menu();
+    }
+    if !is_audio && ui.button("Export Clip as MIDI…").clicked() {
+        ui.close_menu();
+        app.export_midi_dialog(MidiScope::Clip(id));
     }
     if is_audio {
         ui.separator();
@@ -823,6 +828,7 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     let mut delete = None;
     let mut move_by = None;
     let mut export = None;
+    let mut export_midi = None;
     let count = app.session.project.tracks.len();
     for i in 0..count {
         let lane = geo.lane(i);
@@ -855,6 +861,10 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
             }
             if ui.button("Export Track…").clicked() {
                 export = Some(track.id);
+                ui.close_menu();
+            }
+            if track.kind == TrackKind::Instrument && ui.button("Export Track as MIDI…").clicked() {
+                export_midi = Some(track.id);
                 ui.close_menu();
             }
             ui.separator();
@@ -960,6 +970,9 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     }
     if let Some(id) = delete {
         app.delete_track(id);
+    }
+    if let Some(id) = export_midi {
+        app.export_midi_dialog(MidiScope::Track(id));
     }
     if let Some(id) = export {
         app.selected_track = Some(id);

@@ -187,6 +187,14 @@ pub enum DrumSound {
         /// Seconds the wires take to fall 60 dB.
         #[serde(default)]
         wire_decay: f32,
+        /// Where the stick or beater's click is centred, in Hz; 0 lets the hit's strength decide.
+        /// A kick with a hard beater or a click pad, as in metal, clicks at 3–5 kHz.
+        #[serde(default)]
+        click_hz: f32,
+        /// Saturation, as from heavy compression and a hot preamp: 1 or less is clean, 2–4
+        /// fattens the hit and brings up its ring.
+        #[serde(default)]
+        drive: f32,
     },
     /// An acoustic cymbal or hi-hat: many inharmonic partials over a wash of noise.
     Cymbal {
@@ -196,6 +204,10 @@ pub enum DrumSound {
         /// Level of the bell's few strong partials, 0–1: for a ride bell or a cowbell-like clank.
         #[serde(default)]
         bell: f32,
+        /// How trashy the cymbal is, 0–1: a china or a stack, whose bent edge makes its partials
+        /// clash into a harsh, quickly fading roar.
+        #[serde(default)]
+        trash: f32,
     },
     Sample(SampleRef),
 }

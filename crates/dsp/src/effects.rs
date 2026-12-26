@@ -3,6 +3,8 @@
 
 use audio3ditor_types::{Effect, EffectKind, db_to_gain, gain_to_db};
 
+use crate::amp::{Amp, AmpSettings};
+
 #[derive(Debug, Clone, Copy)]
 pub enum FilterType {
     LowPass,
@@ -371,6 +373,7 @@ pub enum EffectState {
     Multiband(Box<Multiband>),
     StereoWidth,
     Limiter(Box<Limiter>),
+    Amp(Box<Amp>),
 }
 
 impl EffectState {
@@ -393,6 +396,7 @@ impl EffectState {
             })),
             EffectKind::StereoWidth { .. } => EffectState::StereoWidth,
             EffectKind::Limiter { .. } => EffectState::Limiter(Box::new(Limiter::new(sample_rate))),
+            EffectKind::Amp { .. } => EffectState::Amp(Box::default()),
         }
     }
 
@@ -407,6 +411,7 @@ impl EffectState {
                 | (EffectState::Multiband(_), EffectKind::Multiband { .. })
                 | (EffectState::StereoWidth, EffectKind::StereoWidth { .. })
                 | (EffectState::Limiter(_), EffectKind::Limiter { .. })
+                | (EffectState::Amp(_), EffectKind::Amp { .. })
         )
     }
 
@@ -557,6 +562,35 @@ impl EffectState {
                 for (a, b) in l.iter_mut().zip(r.iter_mut()) {
                     (*a, *b) = lim.process(*a * gain, *b * gain, ceiling, release);
                 }
+            }
+            (
+                EffectState::Amp(amp),
+                &EffectKind::Amp {
+                    model,
+                    gain,
+                    bass_db,
+                    mid_db,
+                    treble_db,
+                    presence_db,
+                    cabinet,
+                    mic,
+                    gate_db,
+                    level_db,
+                },
+            ) => {
+                let settings = AmpSettings {
+                    model,
+                    gain,
+                    bass_db,
+                    mid_db,
+                    treble_db,
+                    presence_db,
+                    cabinet,
+                    mic,
+                    gate_db,
+                    level_db,
+                };
+                amp.process(&settings, l, r, sample_rate);
             }
             _ => {}
         }
