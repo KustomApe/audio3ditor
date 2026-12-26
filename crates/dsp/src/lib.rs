@@ -12,7 +12,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use audio3ditor_types::{ClipKind, Id, MidiClip, PluginEngine, Project, Track, TrackKind, db_to_gain};
+use audio3ditor_types::{
+    ClickSound, ClipKind, Id, MidiClip, PluginEngine, Project, Track, TrackKind, db_to_gain,
+};
 
 use effects::{Biquad, Chain, FilterType, Reverb};
 pub use loudness::{Loudness, LoudnessReading};
@@ -501,8 +503,35 @@ fn render_notes(
     }
 }
 
+/// The metronome's sound `t` seconds into a click, on the first beat of a bar when `downbeat`.
+fn click_sample(sound: ClickSound, downbeat: bool, t: f64) -> f64 {
+    use std::f64::consts::TAU;
+    match sound {
+        ClickSound::Click => {
+            let hz = if downbeat { 1600.0 } else { 1000.0 };
+            (t * hz * TAU).sin() * (-t * 80.0).exp() * 0.5
+        }
+        ClickSound::Woodblock => {
+            // A hollow knock: two inharmonic partials that die away fast.
+            let hz = if downbeat { 1250.0 } else { 900.0 };
+            let body = (t * hz * TAU).sin() + 0.4 * (t * hz * 2.76 * TAU).sin() * (-t * 90.0).exp();
+            body * (-t * 140.0).exp() * 0.5
+        }
+        ClickSound::Beep => {
+            let hz = if downbeat { 1760.0 } else { 880.0 };
+            // Flat for most of its length, with 3 ms edges so it doesn't click.
+            let edge = (t / 0.003).min((CLICK - t) / 0.003).clamp(0.0, 1.0);
+            (t * hz * TAU).sin() * edge * 0.3
+        }
+    }
+}
+
+/// How long each metronome click lasts, in seconds.
+const CLICK: f64 = 0.05;
+
 fn add_metronome(project: &Project, t0: f64, sr: f64, level: f32, l: &mut [f32], r: &mut [f32]) {
-    const CLICK: f64 = 0.05;
+    let settings = project.click;
+    let level = level * db_to_gain(settings.volume_db);
     let spb = project.seconds_per_beat();
     let n = l.len();
     let t1 = t0 + n as f64 / sr;
@@ -510,16 +539,12 @@ fn add_metronome(project: &Project, t0: f64, sr: f64, level: f32, l: &mut [f32],
     let mut beat = first;
     while (beat as f64) * spb < t1 {
         let at = beat as f64 * spb;
-        let hz = if beat % project.beats_per_bar.max(1) as i64 == 0 {
-            1600.0
-        } else {
-            1000.0
-        };
+        let downbeat = settings.accent && beat % project.beats_per_bar.max(1) as i64 == 0;
         let from = (((at - t0) * sr).ceil().max(0.0) as usize).min(n);
         let to = (((at + CLICK - t0) * sr).ceil().max(0.0) as usize).min(n);
         for i in from..to {
             let t = t0 + i as f64 / sr - at;
-            let v = ((t * hz * std::f64::consts::TAU).sin() * (-t * 80.0).exp() * 0.5) as f32 * level;
+            let v = click_sample(settings.sound, downbeat, t) as f32 * level;
             l[i] += v;
             r[i] += v;
         }
@@ -536,6 +561,42 @@ mod tests {
     use audio3ditor_types::gain_to_db;
 
     use super::*;
+
+    #[test]
+    fn metronome_settings() {
+        let mut p = Project {
+            metronome: true,
+            ..Project::default()
+        };
+        // At a rate high enough for the clicks' pitches.
+        let render = |p: &Project, at: f64| {
+            let mut e = Engine::new(48_000);
+            let (mut l, mut r) = (vec![0.0; 2400], vec![0.0; 2400]);
+            e.render(p, at, &mut l, &mut r, None);
+            l
+        };
+        // 120 BPM: beats at 0, 0.5, 1 and 1.5 s; the bar starts at 0.
+        let peak = |p: &Project, at: f64| render(p, at).iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let loud = peak(&p, 0.0);
+        assert!(loud > 0.1);
+        p.click.volume_db = -20.0;
+        assert!((peak(&p, 0.0) / loud - 0.1).abs() < 0.01, "-20 dB is a tenth");
+
+        // The accent makes the downbeat a different pitch from the other beats.
+        let zero_crossings = |p: &Project, at: f64| {
+            render(p, at)
+                .windows(2)
+                .filter(|w| (w[0] > 0.0) != (w[1] > 0.0))
+                .count()
+        };
+        for sound in ClickSound::ALL {
+            p.click.sound = sound;
+            p.click.accent = true;
+            assert!(zero_crossings(&p, 0.0) > zero_crossings(&p, 0.5), "{sound:?}");
+            p.click.accent = false;
+            assert_eq!(zero_crossings(&p, 0.0), zero_crossings(&p, 0.5), "{sound:?}");
+        }
+    }
 
     fn project_with_tone() -> Project {
         let mut p = Project::default();

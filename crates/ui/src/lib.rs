@@ -125,6 +125,7 @@ pub struct App {
     pub(crate) piano: PianoView,
     pub(crate) snap: Snap,
     pub(crate) drag: Option<timeline::Drag>,
+    tap: audio3ditor_core::tap::TapTempo,
     pub(crate) note_drag: Option<editor::NoteDrag>,
     pub(crate) bottom: BottomTab,
     pub(crate) show_bottom: bool,
@@ -162,6 +163,7 @@ impl App {
             recording: None,
             selected_track: None,
             selected_clip: None,
+            tap: Default::default(),
             view: TimelineView {
                 px_per_beat: 28.0,
                 scroll_beats: 0.0,
@@ -380,6 +382,16 @@ impl App {
         }
         if !split {
             self.status = "Put the playhead over a clip to split it".into();
+        }
+    }
+
+    /// Counts a tap of the tempo at `now` seconds and sets the tempo once there are two.
+    pub(crate) fn tap_tempo(&mut self, now: f64) {
+        if let Some(bpm) = self.tap.tap(now) {
+            self.session.project.bpm = bpm;
+            self.status = format!("Tempo {bpm:.1} BPM from {} taps", self.tap.count());
+        } else {
+            self.status = "Tap again to set the tempo".into();
         }
     }
 
@@ -764,6 +776,10 @@ impl App {
         if consume(none, Key::L) {
             let l = &mut self.session.project.looping;
             l.enabled = !l.enabled;
+        }
+        if consume(none, Key::T) {
+            let now = ctx.input(|i| i.time);
+            self.tap_tempo(now);
         }
         if consume(none, Key::K) {
             self.session.project.metronome = !self.session.project.metronome;
@@ -1167,7 +1183,11 @@ impl eframe::App for App {
             self.session.commit();
         }
         if let Some(o) = &mut self.output {
-            o.publish(self.session.project.clone());
+            let mut project = self.session.project.clone();
+            if project.click.only_recording && self.recording.is_none() {
+                project.metronome = false;
+            }
+            o.publish(project);
         }
         let title = self.session.title();
         if title != self.title {
