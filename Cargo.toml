@@ -26,6 +26,7 @@ cpal = "0.15"
 rtrb = "0.3"
 symphonia = { version = "0.5", features = ["all"] }
 hound = "3.5"
+rusty_mp3 = "1.8"
 flacenc = { version = "0.5", default-features = false, features = ["par"] }
 midly = "0.5"
 rfd = "0.15"

@@ -25,6 +25,7 @@ fn main() -> anyhow::Result<()> {
         tail: 0.0,
         normalize: None,
         dither: true,
+        mp3_kbps: 192,
     };
     let files = export_kit_samples(&kit, &out, &options, |_| {})?;
     println!("{}: {} files -> {}", kit.name, files.len(), out.display());

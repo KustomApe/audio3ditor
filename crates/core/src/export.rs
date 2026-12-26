@@ -22,16 +22,27 @@ pub enum FileType {
     Aiff,
     /// Lossless and compressed; 16 or 24-bit only.
     Flac,
+    /// Lossy, at [`ExportOptions::mp3_kbps`]; the sample format doesn't apply. 48 kHz at most.
+    Mp3,
 }
 
+/// The constant bitrates offered for MP3, in kbit/s.
+pub const MP3_BITRATES: [u32; 4] = [128, 192, 256, 320];
+
+/// The sample rates MP3 can hold (MPEG-1, 2 and 2.5 Layer III).
+const MP3_RATES: [u32; 9] = [
+    8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000,
+];
+
 impl FileType {
-    pub const ALL: [FileType; 3] = [FileType::Wav, FileType::Aiff, FileType::Flac];
+    pub const ALL: [FileType; 4] = [FileType::Wav, FileType::Aiff, FileType::Flac, FileType::Mp3];
 
     pub fn label(self) -> &'static str {
         match self {
             FileType::Wav => "WAV",
             FileType::Aiff => "AIFF",
             FileType::Flac => "FLAC",
+            FileType::Mp3 => "MP3",
         }
     }
 
@@ -40,12 +51,23 @@ impl FileType {
             FileType::Wav => "wav",
             FileType::Aiff => "aiff",
             FileType::Flac => "flac",
+            FileType::Mp3 => "mp3",
         }
     }
 
     /// Whether files of this type can hold samples in `format`.
     pub fn supports(self, format: SampleFormat) -> bool {
         !(self == FileType::Flac && format.is_float())
+    }
+
+    /// Whether files of this type can be at `rate` Hz.
+    pub fn supports_rate(self, rate: u32) -> bool {
+        self != FileType::Mp3 || MP3_RATES.contains(&rate)
+    }
+
+    /// Whether the sample format (and so dither) applies: MP3 is encoded from the mix as it is.
+    pub fn has_sample_format(self) -> bool {
+        self != FileType::Mp3
     }
 }
 
@@ -142,6 +164,8 @@ pub struct ExportOptions {
     pub normalize: Option<Normalize>,
     /// Adds triangular (TPDF) dither before rounding to 16 or 24 bits.
     pub dither: bool,
+    /// The constant bitrate of MP3 files, in kbit/s (one of [`MP3_BITRATES`]).
+    pub mp3_kbps: u32,
 }
 
 impl ExportOptions {
@@ -431,7 +455,7 @@ fn render(
             meter.process(&l_out, &r_out);
             for (&a, &b) in l_out.iter().zip(&r_out) {
                 for v in [a, b] {
-                    if options.format.is_float() {
+                    if options.format.is_float() || !options.file_type.has_sample_format() {
                         out.float(v)?;
                     } else {
                         out.int(q.int(v))?;
@@ -512,7 +536,21 @@ enum Output {
         bits: u16,
         rate: u32,
     },
+    /// Samples wait in `pending` until there are enough for the encoder; the file is written when
+    /// it is finished, so the tag at its start can be filled in.
+    Mp3 {
+        file: File,
+        encoder: Box<rusty_mp3::Mp3Encoder>,
+        pending: Vec<f32>,
+        bytes: Vec<u8>,
+        /// The length of the first packet, the tag's placeholder; `None` until it is out.
+        first: Option<usize>,
+        rate: u32,
+    },
 }
+
+/// Interleaved samples handed to the MP3 encoder at a time.
+const MP3_CHUNK: usize = 1152 * 2 * 16;
 
 impl Output {
     fn create(path: &Path, options: &ExportOptions, frames: usize) -> Result<Self> {
@@ -548,6 +586,30 @@ impl Output {
                     rate: options.sample_rate,
                 }
             }
+            FileType::Mp3 => {
+                if !FileType::Mp3.supports_rate(options.sample_rate) {
+                    bail!(
+                        "MP3 can't be at {} Hz: choose 48 kHz or lower",
+                        options.sample_rate
+                    );
+                }
+                if !MP3_BITRATES.contains(&options.mp3_kbps) {
+                    bail!("MP3 can't be at {} kbit/s", options.mp3_kbps);
+                }
+                Output::Mp3 {
+                    file: File::create(path)?,
+                    encoder: Box::new(rusty_mp3::Mp3Encoder::new(rusty_mp3::Mp3EncoderConfig {
+                        bitrate_kbps: options.mp3_kbps,
+                        vbr_quality: None,
+                    })),
+                    pending: Vec::with_capacity(MP3_CHUNK),
+                    bytes: Vec::with_capacity(
+                        frames / 1152 * (options.mp3_kbps as usize * 1000 / 8 * 1152 / 44_100 + 1),
+                    ),
+                    first: None,
+                    rate: options.sample_rate,
+                }
+            }
         })
     }
 
@@ -558,6 +620,7 @@ impl Output {
             Output::Aiff(w, SampleFormat::Int16, _) => w.write_all(&(v as i16).to_be_bytes())?,
             Output::Aiff(w, _, _) => w.write_all(&v.to_be_bytes()[1..])?,
             Output::Flac { samples, .. } => samples.push(v),
+            Output::Mp3 { .. } => unreachable!("MP3 takes float samples"),
         }
         Ok(())
     }
@@ -567,6 +630,19 @@ impl Output {
             Output::Wav(w, _) => w.write_sample(v)?,
             Output::Aiff(w, _, _) => w.write_all(&v.to_be_bytes())?,
             Output::Flac { .. } => unreachable!("FLAC is never float"),
+            Output::Mp3 {
+                encoder,
+                pending,
+                bytes,
+                first,
+                rate,
+                ..
+            } => {
+                pending.push(v);
+                if pending.len() >= MP3_CHUNK {
+                    mp3_push(encoder, pending, *rate, bytes, first)?;
+                }
+            }
         }
         Ok(())
     }
@@ -586,8 +662,53 @@ impl Output {
                 bits,
                 rate,
             } => file.write_all(&encode_flac(&samples, bits, rate)?)?,
+            Output::Mp3 {
+                mut file,
+                mut encoder,
+                mut pending,
+                mut bytes,
+                mut first,
+                rate,
+            } => {
+                // An empty export still fixes the format, so the file is a valid stream.
+                if !pending.is_empty() || first.is_none() {
+                    mp3_push(&mut encoder, &mut pending, rate, &mut bytes, &mut first)?;
+                }
+                encoder.finish();
+                mp3_drain(&mut encoder, &mut bytes, &mut first);
+                // The first packet held the place of the tag that gives players the encoder delay
+                // and padding, so they can play exactly the samples exported.
+                if let (Some(tag), Some(len)) = (encoder.lame_tag_frame(), first) {
+                    if tag.len() == len {
+                        bytes[..len].copy_from_slice(tag);
+                    }
+                }
+                file.write_all(&bytes)?;
+            }
         }
         Ok(())
+    }
+}
+
+fn mp3_push(
+    encoder: &mut rusty_mp3::Mp3Encoder,
+    pending: &mut Vec<f32>,
+    rate: u32,
+    bytes: &mut Vec<u8>,
+    first: &mut Option<usize>,
+) -> Result<()> {
+    encoder
+        .push_pcm_f32(pending, CHANNELS, rate)
+        .map_err(|e| anyhow::anyhow!("couldn't encode MP3: {e}"))?;
+    pending.clear();
+    mp3_drain(encoder, bytes, first);
+    Ok(())
+}
+
+fn mp3_drain(encoder: &mut rusty_mp3::Mp3Encoder, bytes: &mut Vec<u8>, first: &mut Option<usize>) {
+    while let Ok(packet) = encoder.next_packet() {
+        first.get_or_insert(packet.len());
+        bytes.extend_from_slice(&packet);
     }
 }
 
@@ -718,6 +839,7 @@ mod tests {
             tail: 0.0,
             normalize: None,
             dither: false,
+            mp3_kbps: 192,
         }
     }
 
@@ -762,6 +884,53 @@ mod tests {
         let float = options(&p, FileType::Flac, SampleFormat::Float32);
         assert!(!FileType::Flac.supports(SampleFormat::Float32));
         assert!(export(&p, Target::Mix, &dir.join("f.flac"), &float, |_| {}).is_err());
+    }
+
+    #[test]
+    fn writes_mp3_that_reads_back() {
+        let (p, _) = song();
+        let dir = temp_dir("mp3");
+        let rate = 44_100;
+        let o = |kbps| ExportOptions {
+            sample_rate: rate,
+            mp3_kbps: kbps,
+            ..options(&p, FileType::Mp3, SampleFormat::Float32)
+        };
+        let wav = dir.join("ref.wav");
+        let reference = ExportOptions {
+            file_type: FileType::Wav,
+            ..o(192)
+        };
+        export(&p, Target::Mix, &wav, &reference, |_| {}).unwrap();
+        let reference = io::decode_audio(&wav).unwrap();
+        let mut sizes = Vec::new();
+        for kbps in [128, 320] {
+            let file = dir.join(format!("{kbps}.mp3"));
+            export(&p, Target::Mix, &file, &o(kbps), |_| {}).unwrap();
+            sizes.push(fs::metadata(&file).unwrap().len());
+            let data = io::decode_audio(&file).unwrap();
+            assert_eq!(data.sample_rate, rate);
+            assert_eq!(data.channels.len(), 2);
+            // The decoder keeps the encoder's delay and padding: at most a few frames more.
+            let extra = data.frames() - reference.frames();
+            assert!(extra < 1152 * 4, "{extra} extra frames");
+            // The sound survives: the loudest sample is about where it was.
+            let (a, b) = (peak(&reference), peak(&data));
+            assert!((a - b).abs() < 0.1 * a, "peak {b} for {a}");
+        }
+        assert!(sizes[0] < sizes[1], "a higher bitrate makes a larger file");
+        // The MP3 header starts the file, with the Info tag in place of the placeholder.
+        let bytes = fs::read(dir.join("320.mp3")).unwrap();
+        assert_eq!((bytes[0], bytes[1] & 0xE0), (0xFF, 0xE0));
+        assert!(bytes[..400].windows(4).any(|w| w == b"Info" || w == b"Xing"));
+
+        assert!(!FileType::Mp3.supports_rate(96_000));
+        let high = ExportOptions {
+            sample_rate: 96_000,
+            ..o(192)
+        };
+        assert!(export(&p, Target::Mix, &dir.join("96k.mp3"), &high, |_| {}).is_err());
+        assert!(export(&p, Target::Mix, &dir.join("bad.mp3"), &o(100), |_| {}).is_err());
     }
 
     #[test]

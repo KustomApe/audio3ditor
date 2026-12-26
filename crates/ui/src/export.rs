@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 
-use audio3ditor_core::export::{self, ExportOptions, FileType, Normalize, SampleFormat, Target};
+use audio3ditor_core::export::{
+    self, ExportOptions, FileType, MP3_BITRATES, Normalize, SampleFormat, Target,
+};
 use audio3ditor_core::mixing::LOUDNESS_TARGETS;
 use audio3ditor_types::{Id, Project};
 use egui::Context;
@@ -55,6 +57,7 @@ pub struct Exporter {
     lufs: f32,
     ceiling_db: f32,
     dither: bool,
+    mp3_kbps: u32,
     job: Option<Job>,
 }
 
@@ -81,6 +84,7 @@ impl Exporter {
             lufs: -14.0,
             ceiling_db: -1.0,
             dither: true,
+            mp3_kbps: 192,
             job: None,
         }
     }
@@ -114,6 +118,7 @@ impl Exporter {
                 }
             }),
             dither: self.dither && !self.format.is_float(),
+            mp3_kbps: self.mp3_kbps,
         }
     }
 }
@@ -256,16 +261,34 @@ pub fn window(app: &mut App, ctx: &Context) {
                         if !e.file_type.supports(e.format) {
                             e.format = SampleFormat::Int24;
                         }
+                        // MP3 goes up to 48 kHz.
+                        if !e.file_type.supports_rate(e.sample_rate) {
+                            e.sample_rate = 48000;
+                        }
                         ui.end_row();
                         ui.label("Sample rate");
                         egui::ComboBox::from_id_salt("rate")
                             .selected_text(format!("{} Hz", e.sample_rate))
                             .show_ui(ui, |ui| {
                                 for r in RATES {
-                                    ui.selectable_value(&mut e.sample_rate, r, format!("{r} Hz"));
+                                    ui.add_enabled_ui(e.file_type.supports_rate(r), |ui| {
+                                        ui.selectable_value(&mut e.sample_rate, r, format!("{r} Hz"))
+                                    });
                                 }
                             });
                         ui.end_row();
+                        if !e.file_type.has_sample_format() {
+                            ui.label("Bitrate");
+                            egui::ComboBox::from_id_salt("bitrate")
+                                .selected_text(format!("{} kbps", e.mp3_kbps))
+                                .show_ui(ui, |ui| {
+                                    for k in MP3_BITRATES {
+                                        ui.selectable_value(&mut e.mp3_kbps, k, format!("{k} kbps"));
+                                    }
+                                })
+                                .response
+                                .on_hover_text("Higher bitrates sound closer to the mix and make larger files; 320 kbps is the most MP3 allows");
+                        } else {
                         ui.label("Format");
                         ui.horizontal(|ui| {
                             egui::ComboBox::from_id_salt("format")
@@ -280,6 +303,7 @@ pub fn window(app: &mut App, ctx: &Context) {
                             ui.add_enabled(!e.format.is_float(), egui::Checkbox::new(&mut e.dither, "Dither"))
                                 .on_hover_text("Adds faint noise before rounding to 16 or 24 bits, so quiet fades don't turn into distortion");
                         });
+                        }
                         ui.end_row();
                         ui.label("Normalize");
                         ui.horizontal(|ui| {

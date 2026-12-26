@@ -356,6 +356,7 @@ dependencies = [
  "flacenc",
  "hound",
  "midly",
+ "rusty_mp3",
  "serde",
  "serde_json",
  "sha2",
@@ -2916,6 +2917,12 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "rusty_mp3"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad4bac13cf26ab36a6149efe2534f8e11c947b36334eb295cd6171127712d91"
 
 [[package]]
 name = "same-file"
