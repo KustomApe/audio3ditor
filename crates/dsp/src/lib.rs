@@ -2,6 +2,7 @@
 //! synth, insert effects, volume, pan, solo/mute, sends to buses, the metronome, peak meters and a
 //! loudness meter on the master. The same engine drives realtime playback and offline export.
 
+pub mod amp;
 pub mod drums;
 pub mod effects;
 pub mod guitar;
@@ -12,7 +13,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use audio3ditor_types::{ClipKind, Id, MidiClip, PluginEngine, Project, Track, TrackKind, db_to_gain};
+use audio3ditor_types::{
+    ClickSound, ClipKind, Id, MidiClip, PluginEngine, Project, Track, TrackKind, db_to_gain,
+};
 
 use effects::{Biquad, Chain, FilterType, Reverb};
 pub use loudness::{Loudness, LoudnessReading};
@@ -306,12 +309,46 @@ impl Engine {
     }
 }
 
+/// The span in seconds of an audio clip on the timeline.
+fn audio_span(project: &Project, clip: &audio3ditor_types::Clip) -> Option<(f64, f64)> {
+    match &clip.kind {
+        ClipKind::Audio(a) => {
+            let start = project.beats_to_secs(clip.start);
+            Some((start, start + a.length))
+        }
+        ClipKind::Midi(_) => None,
+    }
+}
+
+/// How long, in seconds, audio clip `index` of `track` crossfades with its neighbours: with a clip
+/// that starts before it and ends inside it (its crossfade in), and with one that starts inside it
+/// and ends after it (its crossfade out). A clip lying wholly inside another is not crossfaded.
+pub fn crossfades(project: &Project, track: &Track, index: usize) -> (f64, f64) {
+    let Some((start, end)) = track.clips.get(index).and_then(|c| audio_span(project, c)) else {
+        return (0.0, 0.0);
+    };
+    let (mut fade_in, mut fade_out) = (0.0f64, 0.0f64);
+    for (j, other) in track.clips.iter().enumerate() {
+        let Some((s, e)) = audio_span(project, other).filter(|_| j != index) else {
+            continue;
+        };
+        // Of two clips starting together, the one listed first counts as the earlier.
+        let before = s < start || (s == start && j < index);
+        if before && e > start && e < end {
+            fade_in = fade_in.max(e - start);
+        } else if !before && s < end && e > end {
+            fade_out = fade_out.max(end - s);
+        }
+    }
+    (fade_in, fade_out)
+}
+
 fn render_clips(project: &Project, track: &Track, t0: f64, sr: f64, l: &mut [f32], r: &mut [f32]) {
     let n = l.len();
     let t1 = t0 + n as f64 / sr;
     // The first frame at or after `t`, within the block.
     let frame = |t: f64| (((t - t0) * sr - 1e-6).ceil().max(0.0) as usize).min(n);
-    for clip in &track.clips {
+    for (index, clip) in track.clips.iter().enumerate() {
         let start = project.beats_to_secs(clip.start);
         match &clip.kind {
             ClipKind::Audio(a) => {
@@ -325,15 +362,19 @@ fn render_clips(project: &Project, track: &Track, t0: f64, sr: f64, l: &mut [f32
                 let data = &source.data;
                 let rate = data.sample_rate as f64;
                 let gain = db_to_gain(a.gain_db);
+                let (cross_in, cross_out) = crossfades(project, track, index);
+                let fade_in = a.fade_in.max(cross_in);
+                let fade_out = a.fade_out.max(cross_out);
+                let curve = a.fade_curve;
                 for i in frame(start)..frame(end) {
                     let local = t0 + i as f64 / sr - start;
                     let mut g = gain;
-                    if a.fade_in > 0.0 && local < a.fade_in {
-                        g *= (local / a.fade_in) as f32;
+                    if fade_in > 0.0 && local < fade_in {
+                        g *= curve.gain(local / fade_in) as f32;
                     }
                     let left = a.length - local;
-                    if a.fade_out > 0.0 && left < a.fade_out {
-                        g *= (left / a.fade_out).max(0.0) as f32;
+                    if fade_out > 0.0 && left < fade_out {
+                        g *= curve.gain(left / fade_out) as f32;
                     }
                     let pos = (a.offset + local) * rate;
                     l[i] += data.sample_at(0, pos) * g;
@@ -501,8 +542,35 @@ fn render_notes(
     }
 }
 
+/// The metronome's sound `t` seconds into a click, on the first beat of a bar when `downbeat`.
+fn click_sample(sound: ClickSound, downbeat: bool, t: f64) -> f64 {
+    use std::f64::consts::TAU;
+    match sound {
+        ClickSound::Click => {
+            let hz = if downbeat { 1600.0 } else { 1000.0 };
+            (t * hz * TAU).sin() * (-t * 80.0).exp() * 0.5
+        }
+        ClickSound::Woodblock => {
+            // A hollow knock: two inharmonic partials that die away fast.
+            let hz = if downbeat { 1250.0 } else { 900.0 };
+            let body = (t * hz * TAU).sin() + 0.4 * (t * hz * 2.76 * TAU).sin() * (-t * 90.0).exp();
+            body * (-t * 140.0).exp() * 0.5
+        }
+        ClickSound::Beep => {
+            let hz = if downbeat { 1760.0 } else { 880.0 };
+            // Flat for most of its length, with 3 ms edges so it doesn't click.
+            let edge = (t / 0.003).min((CLICK - t) / 0.003).clamp(0.0, 1.0);
+            (t * hz * TAU).sin() * edge * 0.3
+        }
+    }
+}
+
+/// How long each metronome click lasts, in seconds.
+const CLICK: f64 = 0.05;
+
 fn add_metronome(project: &Project, t0: f64, sr: f64, level: f32, l: &mut [f32], r: &mut [f32]) {
-    const CLICK: f64 = 0.05;
+    let settings = project.click;
+    let level = level * db_to_gain(settings.volume_db);
     let spb = project.seconds_per_beat();
     let n = l.len();
     let t1 = t0 + n as f64 / sr;
@@ -510,16 +578,12 @@ fn add_metronome(project: &Project, t0: f64, sr: f64, level: f32, l: &mut [f32],
     let mut beat = first;
     while (beat as f64) * spb < t1 {
         let at = beat as f64 * spb;
-        let hz = if beat % project.beats_per_bar.max(1) as i64 == 0 {
-            1600.0
-        } else {
-            1000.0
-        };
+        let downbeat = settings.accent && beat % project.beats_per_bar.max(1) as i64 == 0;
         let from = (((at - t0) * sr).ceil().max(0.0) as usize).min(n);
         let to = (((at + CLICK - t0) * sr).ceil().max(0.0) as usize).min(n);
         for i in from..to {
             let t = t0 + i as f64 / sr - at;
-            let v = ((t * hz * std::f64::consts::TAU).sin() * (-t * 80.0).exp() * 0.5) as f32 * level;
+            let v = click_sample(settings.sound, downbeat, t) as f32 * level;
             l[i] += v;
             r[i] += v;
         }
@@ -531,11 +595,49 @@ fn add_metronome(project: &Project, t0: f64, sr: f64, level: f32, l: &mut [f32],
 mod tests {
     use std::sync::Arc;
 
-    use audio3ditor_types::{AudioClip, AudioData, Clip, DrumKit, DrumPad, DrumSound, Guitar, Note, Source};
+    use audio3ditor_types::{
+        AudioClip, AudioData, Clip, DrumKit, DrumPad, DrumSound, FadeCurve, Guitar, Note, Source,
+    };
 
     use audio3ditor_types::gain_to_db;
 
     use super::*;
+
+    #[test]
+    fn metronome_settings() {
+        let mut p = Project {
+            metronome: true,
+            ..Project::default()
+        };
+        // At a rate high enough for the clicks' pitches.
+        let render = |p: &Project, at: f64| {
+            let mut e = Engine::new(48_000);
+            let (mut l, mut r) = (vec![0.0; 2400], vec![0.0; 2400]);
+            e.render(p, at, &mut l, &mut r, None);
+            l
+        };
+        // 120 BPM: beats at 0, 0.5, 1 and 1.5 s; the bar starts at 0.
+        let peak = |p: &Project, at: f64| render(p, at).iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let loud = peak(&p, 0.0);
+        assert!(loud > 0.1);
+        p.click.volume_db = -20.0;
+        assert!((peak(&p, 0.0) / loud - 0.1).abs() < 0.01, "-20 dB is a tenth");
+
+        // The accent makes the downbeat a different pitch from the other beats.
+        let zero_crossings = |p: &Project, at: f64| {
+            render(p, at)
+                .windows(2)
+                .filter(|w| (w[0] > 0.0) != (w[1] > 0.0))
+                .count()
+        };
+        for sound in ClickSound::ALL {
+            p.click.sound = sound;
+            p.click.accent = true;
+            assert!(zero_crossings(&p, 0.0) > zero_crossings(&p, 0.5), "{sound:?}");
+            p.click.accent = false;
+            assert_eq!(zero_crossings(&p, 0.0), zero_crossings(&p, 0.5), "{sound:?}");
+        }
+    }
 
     fn project_with_tone() -> Project {
         let mut p = Project::default();
@@ -563,6 +665,7 @@ mod tests {
                 gain_db: 0.0,
                 fade_in: 0.0,
                 fade_out: 0.0,
+                fade_curve: FadeCurve::default(),
             }),
         });
         p
@@ -584,6 +687,46 @@ mod tests {
         assert_eq!(l[100], 0.5);
         assert_eq!(r[599], 0.5);
         assert_eq!(l[600], 0.0);
+    }
+
+    #[test]
+    fn crossfades_overlapping_clips() {
+        let mut p = project_with_tone();
+        let track = &mut p.tracks[0];
+        let mut second = track.clips[0].clone();
+        second.id = 10;
+        // Starts 0.2 s into the first clip (beat 2.4 = 1.2 s) and runs 0.5 s.
+        second.start = 2.4;
+        track.clips.push(second);
+        assert!(close(crossfades(&p, &p.tracks[0], 0), (0.0, 0.3)));
+        assert!(close(crossfades(&p, &p.tracks[0], 1), (0.3, 0.0)));
+
+        // The same sound overlapped with a linear crossfade sums to a steady level.
+        let (l, _) = render(&p, 1.0, 700);
+        for (i, v) in l.iter().enumerate() {
+            assert!((v - 0.5).abs() < 1e-3, "frame {i}: {v}");
+        }
+
+        // Equal power keeps the power steady instead: the middle is 3 dB up for one sound.
+        for c in &mut p.tracks[0].clips {
+            if let ClipKind::Audio(a) = &mut c.kind {
+                a.fade_curve = FadeCurve::EqualPower;
+            }
+        }
+        let (l, _) = render(&p, 1.0, 700);
+        assert!((l[350] - 0.5 * std::f32::consts::SQRT_2).abs() < 1e-2);
+
+        // A clip lying wholly inside another is not crossfaded.
+        p.tracks[0].clips[1].start = 2.1;
+        if let ClipKind::Audio(a) = &mut p.tracks[0].clips[1].kind {
+            a.length = 0.1;
+        }
+        assert_eq!(crossfades(&p, &p.tracks[0], 0), (0.0, 0.0));
+        assert_eq!(crossfades(&p, &p.tracks[0], 1), (0.0, 0.0));
+    }
+
+    fn close(a: (f64, f64), b: (f64, f64)) -> bool {
+        (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9
     }
 
     #[test]

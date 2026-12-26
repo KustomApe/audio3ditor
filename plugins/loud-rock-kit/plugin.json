@@ -1,0 +1,38 @@
+{
+  "format": 1,
+  "id": "com.ask35.audio3ditor.loud-rock-kit",
+  "name": "Loud Rock Kit",
+  "version": "1.0.0",
+  "author": "Audio3ditor",
+  "description": "A big, polished arena kit for loud rock: a deep, punchy kick with a clear beater, a fat compressed snare, huge toms and long crashes in a large room. Covers the General MIDI drum map from Kick 2 to Crash 2.",
+  "engine": {
+    "type": "drums",
+    "gain_db": -4.0,
+    "room": 0.4,
+    "pads": [
+      { "note": 35, "name": "Kick 2", "sound": { "type": "drum", "hz": 48, "decay": 0.45, "bend": 0.3, "overtones": 0.15, "attack": 0.7, "click_hz": 3000, "drive": 2.2 } },
+      { "note": 36, "name": "Kick", "sound": { "type": "drum", "hz": 52, "decay": 0.38, "bend": 0.3, "overtones": 0.15, "attack": 0.9, "click_hz": 3500, "drive": 2.5 } },
+      { "note": 37, "name": "Side Stick", "gain_db": -6, "sound": { "type": "drum", "hz": 420, "decay": 0.06, "overtones": 0.8, "attack": 1.0 } },
+      { "note": 38, "name": "Snare", "gain_db": -2.0, "sound": { "type": "drum", "hz": 175, "decay": 0.42, "bend": 0.12, "overtones": 0.5, "attack": 0.65, "wires": 0.75, "wire_decay": 0.4, "drive": 2.5 } },
+      { "note": 39, "name": "Clap", "gain_db": -3, "pan": 0.1, "sound": { "type": "clap", "decay": 0.25 } },
+      { "note": 40, "name": "Rimshot", "gain_db": -2.5, "sound": { "type": "drum", "hz": 185, "decay": 0.4, "bend": 0.14, "overtones": 0.85, "attack": 1.0, "wires": 0.7, "wire_decay": 0.4, "drive": 3.0 } },
+      { "note": 41, "name": "Low Floor Tom", "pan": -0.45, "sound": { "type": "drum", "hz": 75, "decay": 1.1, "bend": 0.15, "overtones": 0.45, "attack": 0.5, "drive": 2.0 } },
+      { "note": 42, "name": "Closed Hat", "gain_db": -8, "pan": 0.25, "choke": 1, "sound": { "type": "cymbal", "hz": 500, "decay": 0.09 } },
+      { "note": 43, "name": "High Floor Tom", "pan": -0.35, "sound": { "type": "drum", "hz": 88, "decay": 1.0, "bend": 0.15, "overtones": 0.45, "attack": 0.5, "drive": 2.0 } },
+      { "note": 44, "name": "Pedal Hat", "gain_db": -10, "pan": 0.25, "choke": 1, "sound": { "type": "cymbal", "hz": 500, "decay": 0.05 } },
+      { "note": 45, "name": "Low Tom", "pan": -0.15, "sound": { "type": "drum", "hz": 104, "decay": 0.85, "bend": 0.15, "overtones": 0.45, "attack": 0.5, "drive": 2.0 } },
+      { "note": 46, "name": "Open Hat", "gain_db": -9, "pan": 0.25, "choke": 1, "sound": { "type": "cymbal", "hz": 500, "decay": 0.7 } },
+      { "note": 47, "name": "Low-Mid Tom", "sound": { "type": "drum", "hz": 120, "decay": 0.75, "bend": 0.15, "overtones": 0.45, "attack": 0.5, "drive": 2.0 } },
+      { "note": 48, "name": "Hi-Mid Tom", "pan": 0.15, "sound": { "type": "drum", "hz": 138, "decay": 0.68, "bend": 0.15, "overtones": 0.45, "attack": 0.5, "drive": 2.0 } },
+      { "note": 49, "name": "Crash", "gain_db": -9, "pan": -0.3, "sound": { "type": "cymbal", "hz": 270, "decay": 2.8 } },
+      { "note": 50, "name": "High Tom", "pan": 0.3, "sound": { "type": "drum", "hz": 160, "decay": 0.6, "bend": 0.15, "overtones": 0.45, "attack": 0.5, "drive": 2.0 } },
+      { "note": 51, "name": "Ride", "gain_db": -12, "pan": 0.35, "sound": { "type": "cymbal", "hz": 320, "decay": 2.8, "bell": 0.2 } },
+      { "note": 52, "name": "China", "gain_db": -9, "pan": -0.45, "sound": { "type": "cymbal", "hz": 230, "decay": 1.6, "trash": 0.8 } },
+      { "note": 53, "name": "Ride Bell", "gain_db": -11, "pan": 0.35, "sound": { "type": "cymbal", "hz": 320, "decay": 2.0999999999999996, "bell": 0.9 } },
+      { "note": 54, "name": "Tambourine", "gain_db": -12, "pan": 0.4, "sound": { "type": "cymbal", "hz": 1500, "decay": 0.25 } },
+      { "note": 55, "name": "Splash", "gain_db": -11, "pan": 0.25, "sound": { "type": "cymbal", "hz": 440, "decay": 1.0 } },
+      { "note": 56, "name": "Cowbell", "gain_db": -10, "pan": 0.2, "sound": { "type": "drum", "hz": 560, "decay": 0.25, "overtones": 1.0, "attack": 0.4 } },
+      { "note": 57, "name": "Crash 2", "gain_db": -9, "pan": 0.3, "sound": { "type": "cymbal", "hz": 300, "decay": 2.6 } }
+    ]
+  }
+}

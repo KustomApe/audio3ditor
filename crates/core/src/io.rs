@@ -1,5 +1,5 @@
 //! Reading and writing files: audio import (WAV, AIFF, MP3, FLAC, Ogg Vorbis, AAC/ALAC in M4A), MIDI
-//! import and project bundles. Rendering the mix to a file lives in [`crate::export`].
+//! import and export, and project bundles. Rendering the mix to a file lives in [`crate::export`].
 //!
 //! A project is a folder ending in `.a3d` that holds `project.json` and an `audio/` folder with one
 //! 32-bit float WAV per source.
@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
-use audio3ditor_types::{AudioData, Note, Project};
+use audio3ditor_types::{AudioData, ClipKind, Id, Note, PluginEngine, Project, TrackKind};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
@@ -125,7 +125,9 @@ pub fn import_midi(path: &Path) -> Result<MidiImport> {
             tick += event.delta.as_int() as u64;
             match event.kind {
                 TrackEventKind::Meta(MetaMessage::Tempo(us)) if bpm.is_none() => {
-                    bpm = Some(60_000_000.0 / us.as_int().max(1) as f64);
+                    // Tempos are whole microseconds per beat: round off the error that leaves.
+                    let exact = 60_000_000.0 / us.as_int().max(1) as f64;
+                    bpm = Some((exact * 1000.0).round() / 1000.0);
                 }
                 TrackEventKind::Meta(MetaMessage::TrackName(n)) => {
                     if let Ok(s) = std::str::from_utf8(n) {
@@ -166,6 +168,192 @@ pub fn import_midi(path: &Path) -> Result<MidiImport> {
         bail!("{} contains no notes", path.display());
     }
     Ok(MidiImport { bpm, tracks })
+}
+
+/// Ticks per beat in exported MIDI files.
+const MIDI_TICKS_PER_BEAT: u16 = 480;
+
+/// The General MIDI percussion channel (channel 10), used for tracks that play a drum kit.
+const DRUM_CHANNEL: u8 = 9;
+
+/// What a MIDI export writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MidiScope {
+    /// Every instrument track with notes, at its place on the timeline.
+    All,
+    /// One instrument track, at its place on the timeline.
+    Track(Id),
+    /// One MIDI clip, starting at beat 0.
+    Clip(Id),
+}
+
+/// A track of an exported MIDI file: its name, channel and notes in beats from the file's start.
+struct MidiTrack {
+    name: String,
+    channel: u8,
+    notes: Vec<Note>,
+}
+
+/// The notes of `scope` as they play: notes past their clip's end are left out and notes that
+/// run past it are cut at the end, as playback does.
+fn midi_tracks(project: &Project, scope: MidiScope) -> Vec<MidiTrack> {
+    let mut out = Vec::new();
+    let mut melodic = (0..16u8).filter(|&c| c != DRUM_CHANNEL).cycle();
+    for track in project.tracks.iter().filter(|t| t.kind == TrackKind::Instrument) {
+        let wanted = match scope {
+            MidiScope::All => true,
+            MidiScope::Track(id) => track.id == id,
+            MidiScope::Clip(id) => track.clips.iter().any(|c| c.id == id),
+        };
+        let drums = matches!(
+            track.plugin.as_ref().map(|p| &p.engine),
+            Some(PluginEngine::Drums(_))
+        );
+        let channel = if drums {
+            DRUM_CHANNEL
+        } else {
+            melodic.next().unwrap_or(0)
+        };
+        if !wanted {
+            continue;
+        }
+        let mut notes = Vec::new();
+        for clip in &track.clips {
+            let ClipKind::Midi(m) = &clip.kind else {
+                continue;
+            };
+            let offset = match scope {
+                MidiScope::Clip(id) if clip.id != id => continue,
+                MidiScope::Clip(_) => 0.0,
+                _ => clip.start,
+            };
+            for n in &m.notes {
+                if n.start >= m.length || n.length <= 0.0 {
+                    continue;
+                }
+                notes.push(Note {
+                    start: offset + n.start,
+                    length: n.length.min(m.length - n.start),
+                    ..*n
+                });
+            }
+        }
+        if !notes.is_empty() {
+            let name = match scope {
+                MidiScope::Clip(id) => project.clip(id).map_or(track.name.clone(), |c| c.name.clone()),
+                _ => track.name.clone(),
+            };
+            out.push(MidiTrack { name, channel, notes });
+        }
+    }
+    out
+}
+
+/// Writes `scope` as a standard MIDI file (format 1): a first track with the song's name, tempo
+/// and time signature, then one track per instrument track. Returns the number of notes written.
+pub fn export_midi(project: &Project, scope: MidiScope, path: &Path) -> Result<usize> {
+    let tracks = midi_tracks(project, scope);
+    let count: usize = tracks.iter().map(|t| t.notes.len()).sum();
+    if count == 0 {
+        bail!("there are no notes to export");
+    }
+    let bytes = midi_bytes(project, &tracks)?;
+    fs::write(path, bytes).with_context(|| format!("couldn't write {}", path.display()))?;
+    Ok(count)
+}
+
+fn midi_bytes(project: &Project, tracks: &[MidiTrack]) -> Result<Vec<u8>> {
+    use midly::num::{u4, u7, u15, u24};
+    use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
+
+    let tpb = MIDI_TICKS_PER_BEAT as f64;
+    let tick = |beats: f64| (beats.max(0.0) * tpb).round() as u64;
+    let tempo = (60_000_000.0 / project.bpm.max(1.0)).round() as u32;
+    let conductor = vec![
+        (
+            0,
+            TrackEventKind::Meta(MetaMessage::TrackName(project.name.as_bytes())),
+        ),
+        (
+            0,
+            TrackEventKind::Meta(MetaMessage::Tempo(u24::new(tempo.min(0xFF_FFFF)))),
+        ),
+        (
+            0,
+            TrackEventKind::Meta(MetaMessage::TimeSignature(
+                project.beats_per_bar.clamp(1, 255) as u8,
+                2, // a quarter note per beat
+                24,
+                8,
+            )),
+        ),
+    ];
+    let mut smf = Smf {
+        header: Header::new(Format::Parallel, Timing::Metrical(u15::new(MIDI_TICKS_PER_BEAT))),
+        tracks: vec![midi_track(conductor, 0)],
+    };
+    for track in tracks {
+        let channel = u4::new(track.channel);
+        let mut offs = Vec::new();
+        let mut ons = Vec::new();
+        let mut end = 0;
+        for n in &track.notes {
+            let on = tick(n.start);
+            let off = tick(n.end()).max(on + 1);
+            end = end.max(off);
+            let key = u7::new(n.pitch.min(127));
+            ons.push((
+                on,
+                TrackEventKind::Midi {
+                    channel,
+                    message: MidiMessage::NoteOn {
+                        key,
+                        vel: u7::new(n.velocity.clamp(1, 127)),
+                    },
+                },
+            ));
+            offs.push((
+                off,
+                TrackEventKind::Midi {
+                    channel,
+                    message: MidiMessage::NoteOff { key, vel: u7::new(0) },
+                },
+            ));
+        }
+        let mut events = vec![(
+            0,
+            TrackEventKind::Meta(MetaMessage::TrackName(track.name.as_bytes())),
+        )];
+        events.extend(offs);
+        events.extend(ons);
+        smf.tracks.push(midi_track(events, end));
+    }
+    let mut bytes = Vec::new();
+    smf.write_std(&mut bytes)
+        .context("couldn't encode the MIDI file")?;
+    Ok(bytes)
+}
+
+/// Turns events at absolute ticks into a track ending at `end` (or its last event).
+fn midi_track(mut events: Vec<(u64, midly::TrackEventKind<'_>)>, end: u64) -> midly::Track<'_> {
+    use midly::num::u28;
+    use midly::{MetaMessage, TrackEvent, TrackEventKind};
+    // Stable, so a note-off sorts before a note-on at the same tick when pushed first.
+    events.sort_by_key(|e| e.0);
+    let mut last = 0;
+    let mut track: Vec<TrackEvent<'_>> = events
+        .into_iter()
+        .map(|(t, kind)| {
+            let delta = u28::new((t - last) as u32);
+            last = t;
+            TrackEvent { delta, kind }
+        })
+        .collect();
+    track.push(TrackEvent {
+        delta: u28::new(end.saturating_sub(last) as u32),
+        kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+    });
+    track
 }
 
 fn write_source(path: &Path, data: &AudioData) -> Result<()> {
@@ -352,5 +540,48 @@ mod tests {
                 length: 0.5
             }]
         );
+    }
+
+    #[test]
+    fn exports_midi_that_imports_back() {
+        let mut p = Project {
+            bpm: 90.0,
+            ..Project::default()
+        };
+        let lead = p.add_track(TrackKind::Instrument);
+        p.track_mut(lead).unwrap().name = "Lead".into();
+        let note = |pitch, start, length| Note {
+            pitch,
+            velocity: 90,
+            start,
+            length,
+        };
+        let notes = vec![
+            note(60, 0.0, 1.0),
+            note(60, 1.0, 0.5),
+            note(64, 3.5, 2.0), // cut at the clip's end
+            note(67, 5.0, 1.0), // past the clip's end
+        ];
+        let clip = edit::add_midi_clip(&mut p, lead, 4.0, 4.0, notes).unwrap();
+        p.add_track(TrackKind::Instrument); // no notes, left out
+
+        let dir = temp_dir("midi-export");
+        let file = dir.join("song.mid");
+        assert_eq!(export_midi(&p, MidiScope::All, &file).unwrap(), 3);
+        let import = import_midi(&file).unwrap();
+        assert_eq!(import.bpm, Some(90.0));
+        assert_eq!(import.tracks.len(), 1);
+        assert_eq!(import.tracks[0].0, "Lead");
+        assert_eq!(
+            import.tracks[0].1,
+            vec![note(60, 4.0, 1.0), note(60, 5.0, 0.5), note(64, 7.5, 0.5)]
+        );
+
+        let file = dir.join("clip.mid");
+        export_midi(&p, MidiScope::Clip(clip), &file).unwrap();
+        let import = import_midi(&file).unwrap();
+        assert_eq!(import.tracks[0].1[0], note(60, 0.0, 1.0));
+
+        assert!(export_midi(&Project::default(), MidiScope::All, &file).is_err());
     }
 }

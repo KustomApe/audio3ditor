@@ -114,7 +114,7 @@ impl App {
             Ok(p) => {
                 let track = edit::add_plugin_track(&mut self.session.project, p);
                 self.selected_track = Some(track);
-                self.selected_clip = None;
+                self.selection.clear();
             }
             Err(e) => self.status = format!("Couldn't load {}: {e:#}", installed.manifest.name),
         }
