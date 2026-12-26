@@ -2,7 +2,7 @@
 
 use audio3ditor_core::edit;
 use audio3ditor_core::io::MidiScope;
-use audio3ditor_types::{ClipKind, FadeCurve, Id, Project, TrackKind, db_to_gain};
+use audio3ditor_types::{ClipKind, FadeCurve, Id, Project, TRACK_COLORS, TrackKind, db_to_gain};
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
     pos2, vec2,
@@ -58,7 +58,20 @@ struct Geometry {
     ppb: f32,
     scroll_beats: f64,
     scroll_y: f32,
+    /// The usual height of a track.
     track_h: f32,
+    /// Where each track begins, from the top of the first, with where the last one ends at the end.
+    tops: Vec<f32>,
+}
+
+/// Where each track of `app`'s project begins on the timeline, and where the last one ends.
+fn track_tops(app: &App) -> Vec<f32> {
+    let h = app.view.track_height;
+    let mut tops = vec![0.0];
+    for t in &app.session.project.tracks {
+        tops.push(tops[tops.len() - 1] + h * t.height);
+    }
+    tops
 }
 
 impl Geometry {
@@ -70,17 +83,29 @@ impl Geometry {
         self.scroll_beats + (x - self.lanes.left()) as f64 / self.ppb as f64
     }
 
+    /// The lane of track `i`. Tracks added since the heights were measured get the usual height.
     fn lane(&self, i: usize) -> Rect {
-        let top = self.lanes.top() + i as f32 * self.track_h - self.scroll_y;
+        let known = self.tops.len() - 1;
+        let (top, bottom) = if i < known {
+            (self.tops[i], self.tops[i + 1])
+        } else {
+            let top = self.tops[known] + (i - known) as f32 * self.track_h;
+            (top, top + self.track_h)
+        };
+        let y = self.lanes.top() - self.scroll_y;
         Rect::from_min_max(
-            pos2(self.lanes.left(), top),
-            pos2(self.lanes.right(), top + self.track_h),
+            pos2(self.lanes.left(), y + top),
+            pos2(self.lanes.right(), y + bottom),
         )
     }
 
     fn track_at(&self, y: f32, count: usize) -> Option<usize> {
-        let i = ((y - self.lanes.top() + self.scroll_y) / self.track_h).floor();
-        (i >= 0.0 && (i as usize) < count).then_some(i as usize)
+        let at = y - self.lanes.top() + self.scroll_y;
+        if at < 0.0 {
+            return None;
+        }
+        let i = self.tops.partition_point(|&top| top <= at).checked_sub(1)?;
+        (i < count.min(self.tops.len() - 1)).then_some(i)
     }
 }
 
@@ -129,6 +154,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         scroll_beats: app.view.scroll_beats,
         scroll_y: app.view.scroll_y,
         track_h: app.view.track_height,
+        tops: track_tops(app),
     };
 
     scroll_and_zoom(app, ui, &geo, full);
@@ -139,6 +165,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         ppb: app.view.px_per_beat,
         scroll_beats: app.view.scroll_beats,
         scroll_y: app.view.scroll_y,
+        tops: track_tops(app),
         ..geo
     };
     draw_lanes(app, ui, &geo);
@@ -174,7 +201,7 @@ fn scroll_and_zoom(app: &mut App, ui: &Ui, geo: &Geometry, full: Rect) {
             (app.view.scroll_beats - scroll.x as f64 / app.view.px_per_beat as f64).max(0.0);
     }
     if scroll.y != 0.0 {
-        let content = app.session.project.tracks.len() as f32 * app.view.track_height + 120.0;
+        let content = geo.tops.last().copied().unwrap_or(0.0) + 120.0;
         let max = (content - geo.lanes.height()).max(0.0);
         app.view.scroll_y = (app.view.scroll_y - scroll.y).clamp(0.0, max);
     }
@@ -954,6 +981,9 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     let mut delete = None;
     let mut move_by = None;
     let mut export = None;
+    let mut duplicate = None;
+    let mut resize = None;
+    let usual = app.view.track_height;
     let mut export_midi = None;
     let count = app.session.project.tracks.len();
     for i in 0..count {
@@ -976,6 +1006,21 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
         if bg.clicked() || bg.secondary_clicked() {
             select = Some(track.id);
         }
+        // Drag the bottom edge to change the height; with ⌥, every track's.
+        let edge = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 4.0), rect.max);
+        let handle = ui.interact(edge, egui::Id::new(("track-resize", track.id)), Sense::drag());
+        if handle.hovered() || handle.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+        }
+        if handle.dragged() {
+            if let Some(pos) = handle.interact_pointer_pos() {
+                let all = ui.input(|i| i.modifiers.alt);
+                resize = Some((track.id, (pos.y - rect.top()) / usual, all));
+            }
+        }
+        if handle.double_clicked() {
+            resize = Some((track.id, 1.0, false));
+        }
         bg.context_menu(|ui| {
             if ui.button("Move Up").clicked() {
                 move_by = Some((track.id, -1));
@@ -985,12 +1030,35 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                 move_by = Some((track.id, 1));
                 ui.close_menu();
             }
+            if ui.button("Duplicate Track").clicked() {
+                duplicate = Some(track.id);
+                ui.close_menu();
+            }
             if ui.button("Export Track…").clicked() {
                 export = Some(track.id);
                 ui.close_menu();
             }
             if track.kind == TrackKind::Instrument && ui.button("Export Track as MIDI…").clicked() {
                 export_midi = Some(track.id);
+                ui.close_menu();
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Color");
+                for c in TRACK_COLORS {
+                    let swatch = egui::Button::new("")
+                        .fill(theme::track_color(c))
+                        .min_size(vec2(16.0, 16.0))
+                        .selected(track.color == c);
+                    if ui.add(swatch).clicked() {
+                        track.color = c;
+                    }
+                }
+                ui.color_edit_button_srgb(&mut track.color)
+                    .on_hover_text("Any color");
+            });
+            if ui.button("Reset Height").clicked() {
+                track.height = 1.0;
                 ui.close_menu();
             }
             ui.separator();
@@ -1067,7 +1135,7 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                 theme::TEXT_DIM,
             );
         }
-        if geo.track_h >= 66.0 {
+        if rect.height() >= 66.0 {
             let slider = egui::Slider::new(&mut track.volume_db, -60.0..=6.0).show_value(false);
             ui.put(
                 Rect::from_min_size(pos2(x, row + 24.0), vec2(118.0, 16.0)),
@@ -1097,11 +1165,56 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     if let Some(id) = delete {
         app.delete_track(id);
     }
+    if let Some(id) = duplicate {
+        app.duplicate_track(id);
+    }
+    if let Some((id, height, all)) = resize {
+        let p = &mut app.session.project;
+        let ids: Vec<Id> = if all {
+            p.tracks.iter().map(|t| t.id).collect()
+        } else {
+            vec![id]
+        };
+        for id in ids {
+            edit::set_track_height(p, id, height);
+        }
+    }
     if let Some(id) = export_midi {
         app.export_midi_dialog(MidiScope::Track(id));
     }
     if let Some(id) = export {
         app.selected_track = Some(id);
         crate::export::open(app, crate::export::What::Track(id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lanes_follow_each_tracks_height() {
+        let lanes = Rect::from_min_max(pos2(0.0, 100.0), pos2(500.0, 600.0));
+        let geo = Geometry {
+            ruler: Rect::NOTHING,
+            headers: Rect::NOTHING,
+            lanes,
+            ppb: 10.0,
+            scroll_beats: 0.0,
+            scroll_y: 20.0,
+            track_h: 50.0,
+            // Heights 50, 100 and 25.
+            tops: vec![0.0, 50.0, 150.0, 175.0],
+        };
+        assert_eq!((geo.lane(1).top(), geo.lane(1).height()), (130.0, 100.0));
+        // A track added since: the usual height after the last.
+        assert_eq!((geo.lane(4).top(), geo.lane(4).height()), (305.0, 50.0));
+        assert_eq!(geo.track_at(100.0, 3), Some(0));
+        assert_eq!(geo.track_at(129.0, 3), Some(0));
+        assert_eq!(geo.track_at(130.0, 3), Some(1));
+        assert_eq!(geo.track_at(254.0, 3), Some(2));
+        assert_eq!(geo.track_at(255.0, 3), None, "below the last track");
+        assert_eq!(geo.track_at(70.0, 3), None, "above the first");
+        assert_eq!(geo.track_at(240.0, 2), None, "a track no longer there");
     }
 }
