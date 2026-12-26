@@ -140,7 +140,7 @@ fn clips_across(project: &Project, at: f64) -> Vec<Id> {
 }
 
 /// Inserts `beats` of silence at `at` on every track: clips from there on move later, and a clip
-/// across `at` is split there. The loop region moves or grows with them.
+/// across `at` is split there. Markers from there on and the loop region move or grow with them.
 pub fn insert_time(project: &mut Project, at: f64, beats: f64) {
     if beats <= 0.0 {
         return;
@@ -154,6 +154,11 @@ pub fn insert_time(project: &mut Project, at: f64, beats: f64) {
             clip.start += beats;
         }
     }
+    for m in &mut project.markers {
+        if m.beat >= at - SAME_BEAT {
+            m.beat += beats;
+        }
+    }
     let l = &mut project.looping;
     if l.start >= at {
         l.start += beats;
@@ -164,8 +169,8 @@ pub fn insert_time(project: &mut Project, at: f64, beats: f64) {
 }
 
 /// Removes the time from `start` to `end` beats on every track and closes the gap: what lies in it
-/// is deleted, clips across its edges are cut there, and later clips move earlier. The loop region
-/// shrinks or moves with them.
+/// is deleted, clips across its edges are cut there, and later clips move earlier. Markers inside
+/// the span are deleted and later ones move earlier; the loop region shrinks or moves with them.
 pub fn delete_time(project: &mut Project, start: f64, end: f64) {
     let start = start.max(0.0);
     if end <= start {
@@ -188,6 +193,19 @@ pub fn delete_time(project: &mut Project, start: f64, end: f64) {
             }
         }
     }
+    // A marker at the start stays and one at the end moves onto it: keep only the first there.
+    project
+        .markers
+        .retain(|m| m.beat <= start + SAME_BEAT || m.beat >= end - SAME_BEAT);
+    for m in &mut project.markers {
+        if m.beat >= end - SAME_BEAT {
+            m.beat = (m.beat - gap).max(start);
+        }
+    }
+    sort_markers(project);
+    project
+        .markers
+        .dedup_by(|later, earlier| (later.beat - earlier.beat).abs() < SAME_BEAT);
     // A position in the removed span goes to its start; one after it moves earlier.
     let shift = |b: f64| if b >= end { b - gap } else { b.min(start) };
     let l = &mut project.looping;
@@ -950,6 +968,30 @@ mod tests {
         delete_time(&mut p, 0.0, 4.0);
         assert!(p.tracks[0].clips.is_empty());
         assert!(!p.looping.enabled, "nothing is left of the loop");
+    }
+
+    #[test]
+    fn markers_follow_inserted_and_deleted_time() {
+        let mut p = Project::default();
+        let beats = |p: &Project| p.markers.iter().map(|m| m.beat).collect::<Vec<_>>();
+        let [a, b, c, d, e] = [0.0, 4.0, 6.0, 8.0, 20.0].map(|beat| add_marker(&mut p, beat));
+
+        // Markers at or after the insertion point move later; earlier ones stay.
+        insert_time(&mut p, 4.0, 4.0);
+        assert_eq!(beats(&p), vec![0.0, 8.0, 10.0, 12.0, 24.0]);
+        // Inserting at 0 moves every marker.
+        insert_time(&mut p, 0.0, 2.0);
+        assert_eq!(beats(&p), vec![2.0, 10.0, 12.0, 14.0, 26.0]);
+        delete_time(&mut p, 0.0, 2.0);
+        assert_eq!(beats(&p), vec![0.0, 8.0, 10.0, 12.0, 24.0]);
+
+        // A marker inside the deleted span goes, one at its end moves onto the start, where the
+        // marker already there is kept, and later ones move earlier.
+        delete_time(&mut p, 8.0, 12.0);
+        assert_eq!(beats(&p), vec![0.0, 8.0, 20.0]);
+        let ids: Vec<Id> = p.markers.iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec![a, b, e]);
+        assert!(!ids.contains(&c) && !ids.contains(&d));
     }
 
     #[test]
