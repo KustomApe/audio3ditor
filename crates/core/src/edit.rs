@@ -126,6 +126,79 @@ pub fn split_clip(project: &mut Project, clip: Id, at: f64) -> Option<Id> {
     Some(id)
 }
 
+/// The clips that start before `at` and end after it, on every track.
+fn clips_across(project: &Project, at: f64) -> Vec<Id> {
+    let bpm = project.bpm;
+    project
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .filter(|c| c.start < at - 1e-9 && c.end(bpm) > at + 1e-9)
+        .map(|c| c.id)
+        .collect()
+}
+
+/// Inserts `beats` of silence at `at` on every track: clips from there on move later, and a clip
+/// across `at` is split there. The loop region moves or grows with them.
+pub fn insert_time(project: &mut Project, at: f64, beats: f64) {
+    if beats <= 0.0 {
+        return;
+    }
+    let at = at.max(0.0);
+    for id in clips_across(project, at) {
+        split_clip(project, id, at);
+    }
+    for clip in project.tracks.iter_mut().flat_map(|t| &mut t.clips) {
+        if clip.start >= at - 1e-9 {
+            clip.start += beats;
+        }
+    }
+    let l = &mut project.looping;
+    if l.start >= at {
+        l.start += beats;
+    }
+    if l.end > at {
+        l.end += beats;
+    }
+}
+
+/// Removes the time from `start` to `end` beats on every track and closes the gap: what lies in it
+/// is deleted, clips across its edges are cut there, and later clips move earlier. The loop region
+/// shrinks or moves with them.
+pub fn delete_time(project: &mut Project, start: f64, end: f64) {
+    let start = start.max(0.0);
+    if end <= start {
+        return;
+    }
+    for at in [start, end] {
+        for id in clips_across(project, at) {
+            split_clip(project, id, at);
+        }
+    }
+    let bpm = project.bpm;
+    let gap = end - start;
+    for track in &mut project.tracks {
+        track
+            .clips
+            .retain(|c| !(c.start >= start - 1e-9 && c.end(bpm) <= end + 1e-9));
+        for clip in &mut track.clips {
+            if clip.start >= end - 1e-9 {
+                clip.start -= gap;
+            }
+        }
+    }
+    // A position in the removed span goes to its start; one after it moves earlier.
+    let shift = |b: f64| if b >= end { b - gap } else { b.min(start) };
+    let l = &mut project.looping;
+    let (a, b) = (shift(l.start), shift(l.end));
+    if b > a {
+        l.start = a;
+        l.end = b;
+    } else {
+        l.enabled = false;
+    }
+}
+
 /// Copies `clip` to the space right after it.
 pub fn duplicate_clip(project: &mut Project, clip: Id) -> Option<Id> {
     let bpm = project.bpm;
@@ -484,5 +557,61 @@ mod tests {
         move_clip(&mut p, clip, 8.0, other);
         assert_eq!(p.tracks[2].clips.len(), 1);
         assert!(p.track(track).unwrap().clips.is_empty());
+    }
+
+    #[test]
+    fn inserts_and_deletes_time() {
+        use audio3ditor_types::LoopRegion;
+        let mut p = Project::default();
+        let t = p.add_track(TrackKind::Instrument);
+        let note = |start| Note {
+            pitch: 60,
+            velocity: 90,
+            start,
+            length: 0.5,
+        };
+        // Beats 0–4 with notes at 1 and 3, and beats 8–10.
+        let a = add_midi_clip(&mut p, t, 0.0, 4.0, vec![note(1.0), note(3.0)]).unwrap();
+        let b = add_midi_clip(&mut p, t, 8.0, 2.0, Vec::new()).unwrap();
+        p.looping = LoopRegion {
+            enabled: true,
+            start: 0.0,
+            end: 8.0,
+        };
+        let layout = |p: &Project| -> Vec<(f64, f64, usize)> {
+            let mut v: Vec<_> = p.tracks[0]
+                .clips
+                .iter()
+                .map(|c| match &c.kind {
+                    ClipKind::Midi(m) => (c.start, m.length, m.notes.len()),
+                    ClipKind::Audio(_) => unreachable!(),
+                })
+                .collect();
+            v.sort_by(|x, y| x.0.total_cmp(&y.0));
+            v
+        };
+
+        // Two bars at beat 2 split the first clip and push everything after along.
+        insert_time(&mut p, 2.0, 8.0);
+        assert_eq!(layout(&p), vec![(0.0, 2.0, 1), (10.0, 2.0, 1), (16.0, 2.0, 0)]);
+        assert_eq!((p.looping.start, p.looping.end), (0.0, 16.0));
+        assert_eq!(p.clip(a).unwrap().start, 0.0);
+        assert_eq!(p.clip(b).unwrap().start, 16.0);
+
+        // Deleting the inserted time closes the gap again.
+        delete_time(&mut p, 2.0, 10.0);
+        assert_eq!(layout(&p), vec![(0.0, 2.0, 1), (2.0, 2.0, 1), (8.0, 2.0, 0)]);
+        assert_eq!((p.looping.start, p.looping.end), (0.0, 8.0));
+
+        // Deleting across clips cuts them at the edges and drops what lay inside.
+        delete_time(&mut p, 1.5, 8.5);
+        assert_eq!(layout(&p), vec![(0.0, 1.5, 1), (1.5, 1.5, 0)]);
+        assert_eq!(
+            (p.looping.start, p.looping.end, p.looping.enabled),
+            (0.0, 1.5, true)
+        );
+        delete_time(&mut p, 0.0, 4.0);
+        assert!(p.tracks[0].clips.is_empty());
+        assert!(!p.looping.enabled, "nothing is left of the loop");
     }
 }
