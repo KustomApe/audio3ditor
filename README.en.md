@@ -15,7 +15,7 @@
 
 - **Multitrack editing**: any number of audio and instrument (MIDI) tracks. Move clips, including between tracks; trim either edge; split, duplicate, copy and paste. Snap to a grid from one bar to 1/32.
 - **Audio editing**: import WAV, AIFF, MP3, FLAC, Ogg, M4A (AAC or ALAC) and CAF. Waveform display, gain, fade in and out with a choice of curves, automatic crossfades where clips overlap, normalize and reverse.
-- **Music production**: a piano roll for drawing, moving, resizing, quantizing and transposing notes. A built-in polyphonic synth with sine, triangle, saw and square waves, detune, ADSR and a resonant lowpass filter. MIDI file import and export.
+- **Music production**: a piano roll for drawing, moving, resizing, quantizing (with swing), transposing, humanizing and legato, and velocity tools. A built-in polyphonic synth with sine, triangle, saw and square waves, detune, ADSR and a resonant lowpass filter. MIDI file import and export.
 - **Plugins**: add drum kits (beats) and guitar tones as modules. Browse, install and update them from the download site inside the app (each download checked against its SHA-256), and play an instrument track with them. See [Plugins](./docs/plugins.md).
 - **Mixing**: volume, pan, mute, solo and peak meters. Insert effects on tracks, buses and the master: EQ, compressor, delay, reverb, distortion, multiband compressor, stereo width and limiter. Send/return buses with pre- or post-fader sends.
 - **Mastering**: mastering presets (Streaming, Loud, Gentle), an EBU R128 loudness meter (momentary, short-term, integrated, peak), and normalisation to a target LUFS on export.

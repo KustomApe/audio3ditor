@@ -117,6 +117,7 @@ pub struct PianoView {
     /// it, and is forgotten once another clip becomes primary.
     pub note_clip: Option<Id>,
     pub centered_on: Option<Id>,
+    pub tools: editor::NoteTools,
 }
 
 pub struct App {
@@ -196,6 +197,7 @@ impl App {
                 selected_note: None,
                 note_clip: None,
                 centered_on: None,
+                tools: Default::default(),
             },
             snap: Snap::Sixteenth,
             drag: None,

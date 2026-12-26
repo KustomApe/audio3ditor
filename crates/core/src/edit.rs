@@ -427,19 +427,133 @@ pub fn reverse_clip(project: &mut Project, clip: Id) -> bool {
 }
 
 pub fn quantize_notes(project: &mut Project, clip: Id, grid: f64) {
+    swing_quantize_notes(project, clip, grid, 0.5);
+}
+
+/// Snaps notes to `grid` like [`quantize_notes`], then delays every second grid step so the pair
+/// splits `swing` to `1 - swing`: 0.5 is straight, about 0.67 a triplet feel, up to 0.75.
+pub fn swing_quantize_notes(project: &mut Project, clip: Id, grid: f64, swing: f64) {
     if grid <= 0.0 {
         return;
     }
+    let delay = (swing.clamp(0.5, 0.75) * 2.0 - 1.0) * grid;
+    with_notes(project, clip, |_, notes| {
+        for n in notes {
+            let step = (n.start / grid).round();
+            n.start = step * grid + if step as i64 % 2 == 1 { delay } else { 0.0 };
+            n.length = ((n.length / grid).round() * grid).max(grid);
+        }
+    });
+}
+
+/// Runs `f` on the notes of MIDI clip `clip`, with the clip's length.
+fn with_notes(project: &mut Project, clip: Id, f: impl FnOnce(f64, &mut Vec<Note>)) {
     if let Some(Clip {
         kind: ClipKind::Midi(m),
         ..
     }) = project.clip_mut(clip)
     {
-        for n in &mut m.notes {
-            n.start = (n.start / grid).round() * grid;
-            n.length = ((n.length / grid).round() * grid).max(grid);
-        }
+        f(m.length, &mut m.notes);
     }
+}
+
+/// A small, seeded random number generator (SplitMix64), so humanizing can be tested.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Evenly between -1 and 1.
+    fn signed(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+    }
+}
+
+/// Moves each note by up to `timing` beats either way and changes its velocity by up to `velocity`,
+/// at random. Notes stay inside the clip and velocities within 1–127. The same `seed` gives the
+/// same result.
+pub fn humanize_notes(project: &mut Project, clip: Id, timing: f64, velocity: u8, seed: u64) {
+    let mut random = Random(seed);
+    with_notes(project, clip, |length, notes| {
+        for n in notes {
+            let shift = random.signed() * timing.max(0.0);
+            n.start = (n.start + shift).clamp(0.0, (length - MIN_NOTE).max(0.0));
+            let change = (random.signed() * velocity as f64).round() as i32;
+            n.velocity = (n.velocity as i32 + change).clamp(1, 127) as u8;
+        }
+    });
+}
+
+/// The shortest a note gets from the MIDI tools, in beats.
+const MIN_NOTE: f64 = 1.0 / 64.0;
+
+/// A change to the velocities of a clip's notes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VelocityChange {
+    /// Every note at this velocity.
+    Set(u8),
+    /// Multiplied by this.
+    Scale(f32),
+    /// This much added (or taken away).
+    Add(i32),
+    /// From the first velocity at the earliest note to the second at the latest, in a straight
+    /// line, for a crescendo or diminuendo.
+    Ramp(u8, u8),
+}
+
+pub fn change_velocities(project: &mut Project, clip: Id, change: VelocityChange) {
+    with_notes(project, clip, |_, notes| {
+        let first = notes.iter().map(|n| n.start).fold(f64::INFINITY, f64::min);
+        let last = notes.iter().map(|n| n.start).fold(f64::NEG_INFINITY, f64::max);
+        for n in notes {
+            let v = match change {
+                VelocityChange::Set(v) => v as f64,
+                VelocityChange::Scale(k) => n.velocity as f64 * k as f64,
+                VelocityChange::Add(d) => n.velocity as f64 + d as f64,
+                VelocityChange::Ramp(from, to) => {
+                    let t = if last > first {
+                        (n.start - first) / (last - first)
+                    } else {
+                        0.0
+                    };
+                    from as f64 + (to as f64 - from as f64) * t
+                }
+            };
+            n.velocity = v.round().clamp(1.0, 127.0) as u8;
+        }
+    });
+}
+
+/// Lengthens or shortens each note to end where the next later note starts, so the notes join.
+/// Notes starting together (a chord) all reach the next one; the last notes keep their length.
+pub fn legato_notes(project: &mut Project, clip: Id) {
+    with_notes(project, clip, |length, notes| {
+        let mut starts: Vec<f64> = notes.iter().map(|n| n.start).collect();
+        starts.sort_by(f64::total_cmp);
+        for n in notes {
+            if let Some(&next) = starts.iter().find(|&&s| s > n.start + 1e-9) {
+                n.length = (next - n.start).max(MIN_NOTE);
+            } else {
+                n.length = n.length.min(length - n.start).max(MIN_NOTE);
+            }
+        }
+    });
+}
+
+/// Sets every note to `length` beats.
+pub fn set_note_lengths(project: &mut Project, clip: Id, length: f64) {
+    let length = length.max(MIN_NOTE);
+    with_notes(project, clip, |_, notes| {
+        for n in notes {
+            n.length = length;
+        }
+    });
 }
 
 pub fn transpose_notes(project: &mut Project, clip: Id, semitones: i32) {
@@ -683,6 +797,108 @@ mod tests {
         move_clip(&mut p, clip, 8.0, other);
         assert_eq!(p.tracks[2].clips.len(), 1);
         assert!(p.track(track).unwrap().clips.is_empty());
+    }
+
+    fn midi_project(notes: Vec<Note>) -> (Project, Id) {
+        let mut p = Project::default();
+        let t = p.add_track(TrackKind::Instrument);
+        let c = add_midi_clip(&mut p, t, 0.0, 8.0, notes).unwrap();
+        (p, c)
+    }
+
+    fn notes_of(p: &Project, c: Id) -> Vec<Note> {
+        match &p.clip(c).unwrap().kind {
+            ClipKind::Midi(m) => m.notes.clone(),
+            ClipKind::Audio(_) => unreachable!(),
+        }
+    }
+
+    fn n(pitch: u8, start: f64, length: f64, velocity: u8) -> Note {
+        Note {
+            pitch,
+            velocity,
+            start,
+            length,
+        }
+    }
+
+    #[test]
+    fn swing_quantizes_every_second_step() {
+        let (mut p, c) = midi_project(vec![
+            n(60, 0.02, 0.5, 90),
+            n(62, 0.49, 0.5, 90),
+            n(64, 1.04, 0.5, 90),
+        ]);
+        swing_quantize_notes(&mut p, c, 0.5, 0.75);
+        let starts: Vec<f64> = notes_of(&p, c).iter().map(|n| n.start).collect();
+        assert_eq!(starts, vec![0.0, 0.75, 1.0]);
+        quantize_notes(&mut p, c, 0.5);
+        let starts: Vec<f64> = notes_of(&p, c).iter().map(|n| n.start).collect();
+        assert_eq!(
+            starts,
+            vec![0.0, 1.0, 1.0],
+            "straight quantize moves the swung note on"
+        );
+    }
+
+    #[test]
+    fn humanizes_within_limits_and_repeatably() {
+        let notes: Vec<Note> = (0..32)
+            .map(|i| n(60, i as f64 * 0.25, 0.25, if i == 0 { 1 } else { 120 }))
+            .collect();
+        let (mut p, c) = midi_project(notes.clone());
+        humanize_notes(&mut p, c, 0.05, 10, 7);
+        let a = notes_of(&p, c);
+        for (before, after) in notes.iter().zip(&a) {
+            assert!((after.start - before.start).abs() <= 0.05 + 1e-12);
+            assert!(after.start >= 0.0);
+            assert!((after.velocity as i32 - before.velocity as i32).abs() <= 10);
+            assert!((1..=127).contains(&after.velocity));
+        }
+        assert!(
+            a.iter().zip(&notes).any(|(x, y)| x.start != y.start),
+            "something moved"
+        );
+        let (mut q, d) = midi_project(notes);
+        humanize_notes(&mut q, d, 0.05, 10, 7);
+        assert_eq!(notes_of(&q, d), a, "the same seed gives the same result");
+    }
+
+    #[test]
+    fn changes_velocities() {
+        let (mut p, c) = midi_project(vec![
+            n(60, 0.0, 1.0, 100),
+            n(62, 2.0, 1.0, 50),
+            n(64, 4.0, 1.0, 10),
+        ]);
+        let velocities = |p: &Project| notes_of(p, c).iter().map(|n| n.velocity).collect::<Vec<_>>();
+        change_velocities(&mut p, c, VelocityChange::Scale(1.5));
+        assert_eq!(velocities(&p), vec![127, 75, 15]);
+        change_velocities(&mut p, c, VelocityChange::Add(-20));
+        assert_eq!(velocities(&p), vec![107, 55, 1]);
+        change_velocities(&mut p, c, VelocityChange::Ramp(40, 120));
+        assert_eq!(velocities(&p), vec![40, 80, 120]);
+        change_velocities(&mut p, c, VelocityChange::Set(0));
+        assert_eq!(velocities(&p), vec![1, 1, 1]);
+    }
+
+    #[test]
+    fn legato_and_fixed_lengths() {
+        let (mut p, c) = midi_project(vec![
+            n(60, 0.0, 0.25, 90),
+            n(64, 0.0, 0.5, 90),
+            n(67, 1.5, 0.25, 90),
+            n(72, 7.5, 2.0, 90),
+        ]);
+        legato_notes(&mut p, c);
+        let lengths: Vec<f64> = notes_of(&p, c).iter().map(|n| n.length).collect();
+        assert_eq!(
+            lengths,
+            vec![1.5, 1.5, 6.0, 0.5],
+            "the last note is cut at the clip's end"
+        );
+        set_note_lengths(&mut p, c, 0.25);
+        assert!(notes_of(&p, c).iter().all(|n| n.length == 0.25));
     }
 
     #[test]
