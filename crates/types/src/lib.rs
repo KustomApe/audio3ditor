@@ -101,6 +101,43 @@ impl Waveform {
     }
 }
 
+/// The shape of an audio clip's fades, and of the crossfades where it overlaps another clip.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FadeCurve {
+    /// Gain rises in a straight line. Two overlapping copies of the same sound sum to a steady
+    /// level, so it suits a clip split and overlapped with itself.
+    #[default]
+    Linear,
+    /// Constant power: unrelated sounds keep a steady loudness through the crossfade.
+    EqualPower,
+    /// Starts and ends gently, changing fastest in the middle.
+    SCurve,
+}
+
+impl FadeCurve {
+    pub const ALL: [FadeCurve; 3] = [FadeCurve::Linear, FadeCurve::EqualPower, FadeCurve::SCurve];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FadeCurve::Linear => "Linear",
+            FadeCurve::EqualPower => "Equal power",
+            FadeCurve::SCurve => "S-curve",
+        }
+    }
+
+    /// The gain of a fade-in `x` of the way through (0 to 1). A fade-out `x` of the way through
+    /// has the gain of a fade-in at `1 - x`, so a fade-out and a fade-in over the same span
+    /// cross at the same point.
+    pub fn gain(self, x: f64) -> f64 {
+        let x = x.clamp(0.0, 1.0);
+        match self {
+            FadeCurve::Linear => x,
+            FadeCurve::EqualPower => (x * std::f64::consts::FRAC_PI_2).sin(),
+            FadeCurve::SCurve => 0.5 - 0.5 * (x * std::f64::consts::PI).cos(),
+        }
+    }
+}
+
 /// The built-in polyphonic synthesizer of an instrument track.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -184,10 +221,81 @@ pub enum EffectKind {
         ceiling_db: f32,
         release_ms: f32,
     },
+    /// A guitar amp and speaker cabinet: valve preamp stages, a tone stack, a power amp that sags
+    /// and a miked cabinet.
+    Amp {
+        model: AmpModel,
+        /// Preamp gain, 0–1, over the model's range.
+        gain: f32,
+        bass_db: f32,
+        mid_db: f32,
+        treble_db: f32,
+        presence_db: f32,
+        cabinet: Cabinet,
+        /// The microphone, from the cone's centre (0, bright) to its edge (1, dark).
+        mic: f32,
+        /// Noise gate threshold; -96 dB and below is off.
+        gate_db: f32,
+        level_db: f32,
+    },
+}
+
+/// The voicing of an `EffectKind::Amp`, from one valve stage to four.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AmpModel {
+    Clean,
+    Crunch,
+    Lead,
+    HighGain,
+}
+
+impl AmpModel {
+    pub const ALL: [AmpModel; 4] = [
+        AmpModel::Clean,
+        AmpModel::Crunch,
+        AmpModel::Lead,
+        AmpModel::HighGain,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AmpModel::Clean => "Clean",
+            AmpModel::Crunch => "Crunch",
+            AmpModel::Lead => "Lead",
+            AmpModel::HighGain => "High Gain",
+        }
+    }
+}
+
+/// The speaker cabinet after an `EffectKind::Amp`, or none for a direct signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Cabinet {
+    Direct,
+    Open1x12,
+    Closed2x12,
+    Closed4x12,
+}
+
+impl Cabinet {
+    pub const ALL: [Cabinet; 4] = [
+        Cabinet::Direct,
+        Cabinet::Open1x12,
+        Cabinet::Closed2x12,
+        Cabinet::Closed4x12,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Cabinet::Direct => "No cabinet",
+            Cabinet::Open1x12 => "1×12 open back",
+            Cabinet::Closed2x12 => "2×12 closed back",
+            Cabinet::Closed4x12 => "4×12 closed back",
+        }
+    }
 }
 
 impl EffectKind {
-    pub fn defaults() -> [EffectKind; 8] {
+    pub fn defaults() -> [EffectKind; 9] {
         [
             EffectKind::Eq {
                 low_db: 0.0,
@@ -229,6 +337,18 @@ impl EffectKind {
                 ceiling_db: -1.0,
                 release_ms: 80.0,
             },
+            EffectKind::Amp {
+                model: AmpModel::Crunch,
+                gain: 0.5,
+                bass_db: 0.0,
+                mid_db: 0.0,
+                treble_db: 0.0,
+                presence_db: 0.0,
+                cabinet: Cabinet::Closed2x12,
+                mic: 0.3,
+                gate_db: -96.0,
+                level_db: 0.0,
+            },
         ]
     }
 
@@ -242,6 +362,7 @@ impl EffectKind {
             EffectKind::Multiband { .. } => "Multiband",
             EffectKind::StereoWidth { .. } => "Stereo Width",
             EffectKind::Limiter { .. } => "Limiter",
+            EffectKind::Amp { .. } => "Amp",
         }
     }
 
@@ -281,6 +402,8 @@ pub struct AudioClip {
     pub gain_db: f32,
     pub fade_in: f64,
     pub fade_out: f64,
+    #[serde(default)]
+    pub fade_curve: FadeCurve,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -387,6 +510,59 @@ pub struct LoopRegion {
     pub end: f64,
 }
 
+/// The sound of the metronome.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClickSound {
+    #[default]
+    Click,
+    Woodblock,
+    Beep,
+}
+
+impl ClickSound {
+    pub const ALL: [ClickSound; 3] = [ClickSound::Click, ClickSound::Woodblock, ClickSound::Beep];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ClickSound::Click => "Click",
+            ClickSound::Woodblock => "Woodblock",
+            ClickSound::Beep => "Beep",
+        }
+    }
+}
+
+/// How the metronome sounds. Whether it plays at all is `Project::metronome`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Metronome {
+    pub volume_db: f32,
+    pub sound: ClickSound,
+    /// Play the first beat of each bar higher.
+    pub accent: bool,
+    /// Click only while recording.
+    pub only_recording: bool,
+}
+
+impl Default for Metronome {
+    fn default() -> Self {
+        Self {
+            volume_db: 0.0,
+            sound: ClickSound::Click,
+            accent: true,
+            only_recording: false,
+        }
+    }
+}
+
+/// A named position on the timeline, such as the start of a verse.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Marker {
+    pub id: Id,
+    pub name: String,
+    /// Beats.
+    pub beat: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
     pub name: String,
@@ -399,7 +575,12 @@ pub struct Project {
     pub sources: BTreeMap<Id, Source>,
     pub looping: LoopRegion,
     pub metronome: bool,
+    #[serde(default)]
+    pub click: Metronome,
     pub next_id: Id,
+    /// Sorted by position.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<Marker>,
 }
 
 impl Default for Project {
@@ -418,7 +599,9 @@ impl Default for Project {
                 end: 16.0,
             },
             metronome: false,
+            click: Metronome::default(),
             next_id: 1,
+            markers: Vec::new(),
         }
     }
 }
@@ -595,10 +778,34 @@ mod tests {
                 gain_db: 0.0,
                 fade_in: 0.0,
                 fade_out: 0.0,
+                fade_curve: FadeCurve::Linear,
             }),
         };
         assert_eq!(clip.length_beats(120.0), 4.0);
         assert_eq!(clip.end(60.0), 6.0);
+    }
+
+    #[test]
+    fn fade_curves() {
+        for curve in FadeCurve::ALL {
+            assert_eq!(curve.gain(0.0), 0.0, "{curve:?}");
+            assert!((curve.gain(1.0) - 1.0).abs() < 1e-12, "{curve:?}");
+            assert!(curve.gain(0.25) < curve.gain(0.75), "{curve:?}");
+        }
+        let x = 0.3;
+        let (fade_in, fade_out) = (FadeCurve::Linear.gain(x), FadeCurve::Linear.gain(1.0 - x));
+        assert!((fade_in + fade_out - 1.0).abs() < 1e-12, "linear sums to one");
+        let (fade_in, fade_out) = (FadeCurve::EqualPower.gain(x), FadeCurve::EqualPower.gain(1.0 - x));
+        assert!(
+            (fade_in.powi(2) + fade_out.powi(2) - 1.0).abs() < 1e-12,
+            "equal power"
+        );
+        // Projects saved before curves existed load with linear fades, as they sounded.
+        let a: AudioClip = serde_json::from_str(
+            r#"{"source":1,"offset":0,"length":1,"gain_db":0,"fade_in":0.1,"fade_out":0}"#,
+        )
+        .unwrap();
+        assert_eq!(a.fade_curve, FadeCurve::Linear);
     }
 
     #[test]

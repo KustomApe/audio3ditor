@@ -214,7 +214,7 @@ pub fn window(app: &mut App, ctx: &Context) {
         let choices: Vec<What> = [What::Mix, What::Stems]
             .into_iter()
             .chain(app.selected_track.map(What::Track))
-            .chain(app.selected_clip.map(What::Clip))
+            .chain(app.selection.primary().map(What::Clip))
             .chain(Some(app.export.what))
             .fold(Vec::new(), |mut v, w| {
                 if !v.contains(&w) && w.exists(p) {

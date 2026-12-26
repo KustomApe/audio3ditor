@@ -18,6 +18,10 @@ check:
 pack-plugins base_url="":
     ./scripts/pack-plugins.nu --base-url "$1"
 
+# Render every drum kit in plugins/ to one-shot WAV samples in dist/samples (scripts/render-kits.nu)
+render-kits:
+    ./scripts/render-kits.nu
+
 # Build target/bundle/Audio3ditor.app (scripts/bundle.nu)
 bundle:
     ./scripts/bundle.nu
