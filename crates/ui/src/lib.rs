@@ -122,6 +122,10 @@ pub struct PianoView {
     pub tools: editor::NoteTools,
 }
 
+const SNAP_TO_EDGES_KEY: &str = "snap_to_edges";
+/// How near, in pixels, a dragged edge comes to a target before it snaps there.
+const SNAP_PIXELS: f32 = 8.0;
+
 pub struct App {
     pub(crate) session: Session,
     pub(crate) output: Option<Output>,
@@ -136,6 +140,10 @@ pub struct App {
     pub(crate) view: TimelineView,
     pub(crate) piano: PianoView,
     pub(crate) snap: Snap,
+    /// Whether dragged clip edges snap to other clips' edges, markers, the loop and the playhead.
+    pub(crate) snap_to_edges: bool,
+    /// The beat a drag snapped to this frame, drawn as a guide line.
+    pub(crate) snap_guide: Option<f64>,
     pub(crate) drag: Option<timeline::Drag>,
     tap: audio3ditor_core::tap::TapTempo,
     /// The beat and the marker, if any, under the ruler's open context menu.
@@ -208,6 +216,11 @@ impl App {
                 tools: Default::default(),
             },
             snap: Snap::Sixteenth,
+            snap_to_edges: cc
+                .storage
+                .and_then(|s| s.get_string(SNAP_TO_EDGES_KEY))
+                .is_none_or(|v| v != "false"),
+            snap_guide: None,
             drag: None,
             note_drag: None,
             bottom: BottomTab::Mixer,
@@ -399,6 +412,52 @@ impl App {
             beat
         } else {
             (beat / grid).round() * grid
+        }
+    }
+
+    /// How far to move dragged `edges` (beats) so they snap: to the nearest clip edge, marker,
+    /// loop end or the playhead within a few pixels when snapping to edges is on, or else to the
+    /// grid by the first edge. ⌥ turns snapping off. `moving` are the clips being dragged.
+    pub(crate) fn snap_drag(&mut self, edges: &[f64], moving: &[Id], modifiers: Modifiers, ppb: f32) -> f64 {
+        self.snap_guide = None;
+        let Some(&first) = edges.first() else {
+            return 0.0;
+        };
+        if modifiers.alt {
+            return 0.0;
+        }
+        if self.snap_to_edges && ppb > 0.0 {
+            let mut targets = edit::snap_targets(&self.session.project, moving);
+            targets.push(self.position_beats());
+            let tolerance = SNAP_PIXELS as f64 / ppb as f64;
+            if let Some((by, at)) = edit::snap_to_targets(edges, &targets, tolerance) {
+                self.snap_guide = Some(at);
+                return by;
+            }
+        }
+        self.snap_round(first, modifiers) - first
+    }
+
+    /// Moves the selected clips `beats` later and `tracks` tracks down, as one undo step.
+    pub(crate) fn nudge_selection(&mut self, beats: f64, tracks: isize) {
+        if self.selection.is_empty() {
+            return;
+        }
+        let ids = self.selection.ids().to_vec();
+        edit::move_clips(&mut self.session.project, &ids, beats, tracks);
+        let p = &self.session.project;
+        if let Some((t, _)) = self.selection.primary().and_then(|id| p.find_clip(id)) {
+            self.selected_track = Some(p.tracks[t].id);
+        }
+    }
+
+    /// Sets the loop region to the span of the selected clips and turns looping on.
+    pub(crate) fn loop_selection(&mut self) {
+        if let Some((start, end)) = edit::clips_span(&self.session.project, self.selection.ids()) {
+            let l = &mut self.session.project.looping;
+            l.start = start;
+            l.end = end;
+            l.enabled = true;
         }
     }
 
@@ -988,6 +1047,28 @@ impl App {
             self.jump_to_marker(true);
         }
         let step = self.snap_beats().max(0.25);
+        let bar = self.session.project.beats_per_bar as f64;
+        if consume(shift_cmd, Key::ArrowLeft) {
+            self.nudge_selection(-bar, 0);
+        }
+        if consume(shift_cmd, Key::ArrowRight) {
+            self.nudge_selection(bar, 0);
+        }
+        if consume(cmd, Key::ArrowLeft) {
+            self.nudge_selection(-step, 0);
+        }
+        if consume(cmd, Key::ArrowRight) {
+            self.nudge_selection(step, 0);
+        }
+        if consume(cmd, Key::ArrowUp) {
+            self.nudge_selection(0.0, -1);
+        }
+        if consume(cmd, Key::ArrowDown) {
+            self.nudge_selection(0.0, 1);
+        }
+        if consume(cmd, Key::L) {
+            self.loop_selection();
+        }
         if consume(none, Key::ArrowLeft) {
             self.seek_beats(self.position_beats() - step);
         }
@@ -1127,6 +1208,30 @@ impl App {
                     self.split_at_playhead();
                     ui.close_menu();
                 }
+                if ui
+                    .add_enabled(has_clip, egui::Button::new("Loop Selection     ⌘L"))
+                    .clicked()
+                {
+                    self.loop_selection();
+                    ui.close_menu();
+                }
+                ui.menu_button("Move Clips", |ui| {
+                    let step = self.snap_beats().max(0.25);
+                    let bar = self.session.project.beats_per_bar as f64;
+                    for (label, beats, tracks) in [
+                        ("Earlier by Grid      ⌘←", -step, 0),
+                        ("Later by Grid        ⌘→", step, 0),
+                        ("Earlier by a Bar   ⇧⌘←", -bar, 0),
+                        ("Later by a Bar     ⇧⌘→", bar, 0),
+                        ("Up a Track           ⌘↑", 0.0, -1),
+                        ("Down a Track         ⌘↓", 0.0, 1),
+                    ] {
+                        if ui.add_enabled(has_clip, egui::Button::new(label)).clicked() {
+                            self.nudge_selection(beats, tracks);
+                            ui.close_menu();
+                        }
+                    }
+                });
                 ui.menu_button("Time", |ui| self.time_menu(ui));
                 ui.separator();
                 if ui.button("Add Marker            M").clicked() {
@@ -1223,6 +1328,8 @@ impl App {
                     ui.close_menu();
                 }
                 ui.checkbox(&mut self.view.follow, "Follow Playhead");
+                ui.checkbox(&mut self.snap_to_edges, "Snap to Clip Edges")
+                    .on_hover_text("Dragged clips and their edges snap to other clips, markers, the loop and the playhead; hold ⌥ to drag freely");
             });
             ui.menu_button("Help", |ui| {
                 ui.label(format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION")));
@@ -1341,6 +1448,7 @@ impl eframe::App for App {
         storage.set_string(catalog::URL_KEY, self.plugins.browser.url.trim().to_string());
         self.updater.save(storage);
         devices::save(&self.devices, storage);
+        storage.set_string(SNAP_TO_EDGES_KEY, self.snap_to_edges.to_string());
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {

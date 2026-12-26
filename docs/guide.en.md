@@ -17,7 +17,7 @@ English · [日本語](./guide.md)
 | Click a clip / Shift- or ⌘-click | Select it / add it to or remove it from the selection |
 | Drag a clip | Move it, with the rest of the selection, also to another track (audio clips only to audio tracks, MIDI clips only to instrument tracks) |
 | Drag a clip's left or right edge | Trim |
-| Hold ⌥ while dragging | Ignore the grid |
+| Hold ⌥ while dragging | Ignore the grid and snapping |
 | Click an empty spot | Move the playhead and clear the selection |
 | Drag over empty space | Select the clips it touches (Shift or ⌘ adds to the selection) |
 | Double-click an empty spot on an instrument track | Create a one-bar MIDI clip |
@@ -32,6 +32,8 @@ English · [日本語](./guide.md)
 | Scroll / ⌘-scroll (pinch) | Scroll / zoom |
 
 Drop files on the window to import them: audio files, `.mid` files and `.a3d` projects.
+
+**Snapping**: when you move a clip or trim its edge, it snaps to another clip's edge, a marker, an end of the loop region or the playhead within 8 pixels on screen, and a blue line shows where. With nothing that near, it snaps to the grid. **View ▸ Snap to Clip Edges** turns snapping to edges off, and holding ⌥ turns off both. **Edit ▸ Loop Selection** (⌘L) sets the loop region to the span of the selected clips.
 
 **Fades and crossfades**: set an audio clip's fade in and fade out in the Editor tab, and their shape with Curve. Linear suits joining a sound to itself, such as a split clip overlapped a little; Equal power joins different sounds at a steady loudness; S-curve starts and ends gently. Where audio clips on the same track overlap, the overlap becomes a crossfade, so the join doesn't click: the earlier clip fades out as the later one fades in. The crossfade lasts as long as the overlap and takes each clip's Curve. A clip lying wholly inside another plays on top of it without a crossfade.
 
@@ -112,6 +114,10 @@ File ▸ Audio Settings… (⌘,) picks the output device for playback, the inpu
 | T | Tap tempo (tap twice or more and the tempo follows) |
 | M | Add a marker at the playhead |
 | ⌥← / ⌥→ | Previous / next marker |
+| ⌘← / ⌘→ | Move the selected clips earlier / later by the grid |
+| ⇧⌘← / ⇧⌘→ | Move the selected clips earlier / later by a bar |
+| ⌘↑ / ⌘↓ | Move the selected clips to the track above / below |
+| ⌘L | Set the loop region to the selected clips |
 | ⌫ | Delete the selected clips (or notes) |
 | ⌘A / Esc | Select all clips / clear the selection |
 | ⌘Z / ⇧⌘Z | Undo / redo |
