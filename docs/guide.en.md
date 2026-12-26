@@ -108,3 +108,7 @@ Press R on an audio track to arm it, start recording with ⏺ or the R key, and 
 ## Project files
 
 `Name.a3d` is a folder. `project.json` holds the tracks and clips, and `audio/<id>.wav` (32-bit float) holds the source audio. Sources never change once written, so saving writes only the new ones.
+
+## Updates
+
+On launch, at most once a day, Audio3ditor reads the latest GitHub release's `update.json` to see whether a newer version is out. If one is, the status bar says so and **Help ▸ Download Audio3ditor …** opens the release page (with Homebrew, run `brew upgrade --cask audio3ditor`). **Help ▸ Check for Updates…** checks at any time, and clearing **Check for Updates Automatically** stops the check on launch. The check is a plain HTTP request whose User-Agent gives the app's name and version; nothing is downloaded or replaced automatically.

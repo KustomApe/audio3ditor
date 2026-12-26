@@ -108,3 +108,7 @@ File メニュー、またはトラック名やクリップの右クリックメ
 ## プロジェクトファイル
 
 `名前.a3d` はフォルダです。`project.json` にトラックやクリップ、`audio/<id>.wav` (32-bit float) に素材が入ります。素材は書き換えないため、保存時は新しい素材だけを書き込みます。
+
+## アップデート
+
+起動時 (1 日 1 回まで) に、GitHub の最新リリースの `update.json` を読んで新しいバージョンがあるかを確認します。新しい版があればステータスバーに表示され、**Help ▸ Download Audio3ditor …** でリリースページを開けます (Homebrew で入れた場合は `brew upgrade --cask audio3ditor`)。**Help ▸ Check for Updates…** でいつでも確認でき、**Check for Updates Automatically** のチェックを外すと起動時の確認をしません。送るのは通常の HTTP リクエスト (アプリ名とバージョンの User-Agent) だけで、ダウンロードや置き換えは自動では行いません。

@@ -9,6 +9,7 @@ pub mod io;
 pub mod mixing;
 pub mod plugins;
 pub mod tap;
+pub mod update;
 
 use std::path::PathBuf;
 

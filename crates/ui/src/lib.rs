@@ -9,6 +9,7 @@ mod selection;
 mod theme;
 mod timeline;
 mod transport;
+mod update;
 mod waveform;
 mod widgets;
 
@@ -153,6 +154,7 @@ pub struct App {
     allow_close: bool,
     title: String,
     pub(crate) plugins: plugins::Library,
+    pub(crate) updater: update::Updater,
 }
 
 impl App {
@@ -213,7 +215,9 @@ impl App {
             allow_close: false,
             title: String::new(),
             plugins: plugins::Library::new(cc.storage.and_then(|s| s.get_string(catalog::URL_KEY))),
+            updater: update::Updater::new(cc.storage),
         };
+        app.updater.start_if_due();
         app.selected_track = app.session.project.tracks.first().map(|t| t.id);
         if let Some(path) = open {
             app.open_path(&path);
@@ -1127,6 +1131,7 @@ impl App {
             });
             ui.menu_button("Help", |ui| {
                 ui.label(format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION")));
+                update::menu(self, ui);
                 ui.separator();
                 for (k, v) in [
                     ("Space", "Play / Stop"),
@@ -1237,6 +1242,7 @@ impl App {
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(catalog::URL_KEY, self.plugins.browser.url.trim().to_string());
+        self.updater.save(storage);
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
@@ -1248,6 +1254,7 @@ impl eframe::App for App {
             rec.recorder.drain();
         }
         self.receive_loads();
+        update::poll(self, ctx);
         self.update_meters();
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw

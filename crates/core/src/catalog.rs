@@ -207,7 +207,7 @@ pub fn download(entry: &Entry, root: &Path, mut progress: impl FnMut(f32)) -> Re
 }
 
 /// Reads `url` in chunks, at most `limit` bytes.
-fn read_url(url: &str, limit: u64, mut sink: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+pub(crate) fn read_url(url: &str, limit: u64, mut sink: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
     let mut reader: Box<dyn Read> = match local_path(url) {
         Some(path) => {
             Box::new(fs::File::open(&path).with_context(|| format!("couldn't open {}", path.display()))?)
