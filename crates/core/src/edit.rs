@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use audio3ditor_types::{
-    AudioClip, AudioData, Clip, ClipKind, Id, MidiClip, Note, PluginInstance, Project, Source, TrackKind,
-    gain_to_db,
+    AudioClip, AudioData, Clip, ClipKind, FadeCurve, Id, MidiClip, Note, PluginInstance, Project, Source,
+    TrackKind, gain_to_db,
 };
 
 /// The shortest a clip may be trimmed to, in beats.
@@ -40,6 +40,7 @@ pub fn add_audio_clip(project: &mut Project, track: Id, source: Id, start: f64) 
             gain_db: 0.0,
             fade_in: 0.0,
             fade_out: 0.0,
+            fade_curve: FadeCurve::default(),
         }),
     });
     Some(id)
