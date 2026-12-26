@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use audio3ditor_audio::{Output, Recorder};
-use audio3ditor_core::io::{self, AUDIO_EXTENSIONS, MIDI_EXTENSIONS, PROJECT_EXTENSION};
+use audio3ditor_core::io::{self, AUDIO_EXTENSIONS, MIDI_EXTENSIONS, MidiScope, PROJECT_EXTENSION};
 use audio3ditor_core::{APP_NAME, Session, demo, edit};
 use audio3ditor_types::{AudioData, Clip, ClipKind, Id, Project, TrackKind};
 use egui::{Context, Key, KeyboardShortcut, Modifiers};
@@ -584,6 +584,28 @@ impl App {
         }
     }
 
+    /// Asks where to write `scope` as a MIDI file and writes it.
+    pub(crate) fn export_midi_dialog(&mut self, scope: MidiScope) {
+        let p = &self.session.project;
+        let name = match scope {
+            MidiScope::All => p.name.clone(),
+            MidiScope::Track(id) => p.track(id).map_or(p.name.clone(), |t| t.name.clone()),
+            MidiScope::Clip(id) => p.clip(id).map_or(p.name.clone(), |c| c.name.clone()),
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export MIDI")
+            .add_filter("MIDI", &MIDI_EXTENSIONS)
+            .set_file_name(format!("{}.mid", audio3ditor_core::export::safe_name(&name)))
+            .save_file()
+        else {
+            return;
+        };
+        self.status = match io::export_midi(p, scope, &path) {
+            Ok(notes) => format!("Exported {notes} notes to {}", path.display()),
+            Err(e) => format!("Couldn't export MIDI: {e:#}"),
+        };
+    }
+
     /// Imports audio and MIDI files at the playhead and opens projects.
     pub(crate) fn import_files(&mut self, files: Vec<PathBuf>) {
         let (packages, files): (Vec<PathBuf>, Vec<PathBuf>) =
@@ -838,6 +860,10 @@ impl App {
                 if ui.button("Export Stems…     ⇧⌘E").clicked() {
                     ui.close_menu();
                     export::open(self, export::What::Stems);
+                }
+                if ui.button("Export MIDI…").clicked() {
+                    ui.close_menu();
+                    self.export_midi_dialog(MidiScope::All);
                 }
                 let track = self
                     .selected_track
