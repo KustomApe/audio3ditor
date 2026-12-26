@@ -2,7 +2,7 @@
 
 use audio3ditor_core::edit;
 use audio3ditor_core::io::MidiScope;
-use audio3ditor_types::{ClipKind, Id, Project, TrackKind, db_to_gain};
+use audio3ditor_types::{ClipKind, FadeCurve, Id, Project, TrackKind, db_to_gain};
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
@@ -442,6 +442,21 @@ fn ruler_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     }
 }
 
+/// The gain of a fade drawn over `width` pixels from `left`, rising when `rising`, falling otherwise.
+pub(crate) fn fade_line(content: Rect, left: f32, width: f32, curve: FadeCurve, rising: bool) -> Vec<Pos2> {
+    let steps = (width / 3.0).clamp(1.0, 48.0) as usize;
+    (0..=steps)
+        .map(|k| {
+            let t = k as f64 / steps as f64;
+            let gain = curve.gain(if rising { t } else { 1.0 - t }) as f32;
+            pos2(
+                left + width * t as f32,
+                content.bottom() - content.height() * gain,
+            )
+        })
+        .collect()
+}
+
 fn ruler_menu(app: &mut App, ui: &mut Ui) {
     let Some((beat, marker)) = app.ruler_menu else {
         return;
@@ -578,7 +593,7 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
         }
         let color = theme::track_color(track.color);
         let dim = track.mute || (p.any_solo() && !track.solo);
-        for clip in &track.clips {
+        for (index, clip) in track.clips.iter().enumerate() {
             let r = clip_rect(geo, lane, clip.start, clip.end(bpm));
             if !r.intersects(geo.lanes) {
                 continue;
@@ -626,16 +641,19 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
                             ink,
                         );
                     }
+                    let (cross_in, cross_out) = audio3ditor_dsp::crossfades(p, track, index);
                     let fade = Stroke::new(1.0_f32, theme::TEXT.gamma_multiply(0.7));
-                    if a.fade_in > 0.0 {
-                        let x = r.left() + (a.fade_in / secs_per_px) as f32;
-                        content_painter
-                            .line_segment([pos2(r.left(), content.bottom()), pos2(x, content.top())], fade);
+                    let fade_in = a.fade_in.max(cross_in);
+                    if fade_in > 0.0 {
+                        let w = (fade_in / secs_per_px) as f32;
+                        let line = fade_line(content, r.left(), w, a.fade_curve, true);
+                        content_painter.add(egui::Shape::line(line, fade));
                     }
-                    if a.fade_out > 0.0 {
-                        let x = r.right() - (a.fade_out / secs_per_px) as f32;
-                        content_painter
-                            .line_segment([pos2(x, content.top()), pos2(r.right(), content.bottom())], fade);
+                    let fade_out = a.fade_out.max(cross_out);
+                    if fade_out > 0.0 {
+                        let w = (fade_out / secs_per_px) as f32;
+                        let line = fade_line(content, r.right() - w, w, a.fade_curve, false);
+                        content_painter.add(egui::Shape::line(line, fade));
                     }
                 }
                 ClipKind::Midi(m) => {

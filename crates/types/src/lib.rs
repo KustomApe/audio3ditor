@@ -101,6 +101,43 @@ impl Waveform {
     }
 }
 
+/// The shape of an audio clip's fades, and of the crossfades where it overlaps another clip.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FadeCurve {
+    /// Gain rises in a straight line. Two overlapping copies of the same sound sum to a steady
+    /// level, so it suits a clip split and overlapped with itself.
+    #[default]
+    Linear,
+    /// Constant power: unrelated sounds keep a steady loudness through the crossfade.
+    EqualPower,
+    /// Starts and ends gently, changing fastest in the middle.
+    SCurve,
+}
+
+impl FadeCurve {
+    pub const ALL: [FadeCurve; 3] = [FadeCurve::Linear, FadeCurve::EqualPower, FadeCurve::SCurve];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FadeCurve::Linear => "Linear",
+            FadeCurve::EqualPower => "Equal power",
+            FadeCurve::SCurve => "S-curve",
+        }
+    }
+
+    /// The gain of a fade-in `x` of the way through (0 to 1). A fade-out `x` of the way through
+    /// has the gain of a fade-in at `1 - x`, so a fade-out and a fade-in over the same span
+    /// cross at the same point.
+    pub fn gain(self, x: f64) -> f64 {
+        let x = x.clamp(0.0, 1.0);
+        match self {
+            FadeCurve::Linear => x,
+            FadeCurve::EqualPower => (x * std::f64::consts::FRAC_PI_2).sin(),
+            FadeCurve::SCurve => 0.5 - 0.5 * (x * std::f64::consts::PI).cos(),
+        }
+    }
+}
+
 /// The built-in polyphonic synthesizer of an instrument track.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -365,6 +402,8 @@ pub struct AudioClip {
     pub gain_db: f32,
     pub fade_in: f64,
     pub fade_out: f64,
+    #[serde(default)]
+    pub fade_curve: FadeCurve,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -692,10 +731,34 @@ mod tests {
                 gain_db: 0.0,
                 fade_in: 0.0,
                 fade_out: 0.0,
+                fade_curve: FadeCurve::Linear,
             }),
         };
         assert_eq!(clip.length_beats(120.0), 4.0);
         assert_eq!(clip.end(60.0), 6.0);
+    }
+
+    #[test]
+    fn fade_curves() {
+        for curve in FadeCurve::ALL {
+            assert_eq!(curve.gain(0.0), 0.0, "{curve:?}");
+            assert!((curve.gain(1.0) - 1.0).abs() < 1e-12, "{curve:?}");
+            assert!(curve.gain(0.25) < curve.gain(0.75), "{curve:?}");
+        }
+        let x = 0.3;
+        let (fade_in, fade_out) = (FadeCurve::Linear.gain(x), FadeCurve::Linear.gain(1.0 - x));
+        assert!((fade_in + fade_out - 1.0).abs() < 1e-12, "linear sums to one");
+        let (fade_in, fade_out) = (FadeCurve::EqualPower.gain(x), FadeCurve::EqualPower.gain(1.0 - x));
+        assert!(
+            (fade_in.powi(2) + fade_out.powi(2) - 1.0).abs() < 1e-12,
+            "equal power"
+        );
+        // Projects saved before curves existed load with linear fades, as they sounded.
+        let a: AudioClip = serde_json::from_str(
+            r#"{"source":1,"offset":0,"length":1,"gain_db":0,"fade_in":0.1,"fade_out":0}"#,
+        )
+        .unwrap();
+        assert_eq!(a.fade_curve, FadeCurve::Linear);
     }
 
     #[test]
