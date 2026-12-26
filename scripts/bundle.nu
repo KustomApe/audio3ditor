@@ -18,6 +18,7 @@ def main [
     if not $skip_cargo {
         ^cargo build --release --locked --target aarch64-apple-darwin
     }
+    ^./scripts/licenses.nu --out target/ThirdPartyLicenses.html
     let app = $out | path join Audio3ditor.app
     rm -rf $app
     mkdir ($app | path join Contents/MacOS) ($app | path join Contents/Resources)
@@ -27,6 +28,7 @@ def main [
     | str replace --all "@build@" $build
     | save --force ($app | path join Contents/Info.plist)
     make-icns ($app | path join Contents/Resources/audio3ditor.icns)
+    cp target/ThirdPartyLicenses.html ($app | path join Contents/Resources/ThirdPartyLicenses.html)
     print $"Built ($app) \(($version), build ($build)\)"
 }
 

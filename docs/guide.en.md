@@ -126,6 +126,10 @@ File ▸ Audio Settings… (⌘,) picks the output device for playback, the inpu
 
 `Name.a3d` is a folder. `project.json` holds the tracks and clips, and `audio/<id>.wav` (32-bit float) holds the source audio. Sources never change once written, so saving writes only the new ones.
 
+## Licences
+
+Audio3ditor is under the MIT licence. **Help ▸ Third-Party Licenses…** opens, in your browser, the list of the open-source libraries built into it and their licences.
+
 ## Updates
 
 On launch, at most once a day, Audio3ditor reads the latest GitHub release's `update.json` to see whether a newer version is out. If one is, the status bar says so and **Help ▸ Download Audio3ditor …** opens the release page (with Homebrew, run `brew upgrade --cask audio3ditor`). **Help ▸ Check for Updates…** checks at any time, and clearing **Check for Updates Automatically** stops the check on launch. The check is a plain HTTP request whose User-Agent gives the app's name and version; nothing is downloaded or replaced automatically.

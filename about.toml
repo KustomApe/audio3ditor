@@ -1,0 +1,24 @@
+# Settings for cargo-about, which lists the licences of every crate in the app for
+# ThirdPartyLicenses.html (scripts/licenses.nu). A crate under a licence missing from `accepted`
+# fails the listing, so a licence the app can't ship under is caught before release. For a crate
+# offered under a choice of licences, the earliest one here is listed: MIT, as the app's own.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "0BSD",
+    "MPL-2.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+targets = ["aarch64-apple-darwin"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+# The app's own crates are under its MIT licence, not third-party ones.
+private = { ignore = true }

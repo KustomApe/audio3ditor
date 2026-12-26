@@ -2,7 +2,7 @@
 
 1. Bump `VERSION` and `[workspace.package] version` in `Cargo.toml` together, run `cargo check` to update `Cargo.lock`, and merge to `master`.
 2. Push a tag `v<VERSION>` (for example `git tag v0.1.0 && git push origin v0.1.0`).
-3. `.github/workflows/release.yml` checks the tag against `VERSION`, packages the app with `scripts/package-app.nu`, creates the GitHub release with the ZIP, DMG and `update.json`, and then, when enabled, updates the Homebrew tap.
+3. `.github/workflows/release.yml` checks the tag against `VERSION`, packages the app with `scripts/package-app.nu` (which includes the list of third-party licences from `scripts/licenses.nu`; see [Development](development.md#third-party-licences)), creates the GitHub release with the ZIP, DMG and `update.json`, and then, when enabled, updates the Homebrew tap.
 
 ## Signing and notarisation
 
