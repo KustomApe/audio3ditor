@@ -138,6 +138,8 @@ pub struct App {
     tap: audio3ditor_core::tap::TapTempo,
     /// The beat and the marker, if any, under the ruler's open context menu.
     pub(crate) ruler_menu: Option<(f64, Option<Id>)>,
+    /// How many bars Edit ▸ Time ▸ Insert adds.
+    insert_bars: u32,
     pub(crate) note_drag: Option<editor::NoteDrag>,
     pub(crate) bottom: BottomTab,
     pub(crate) show_bottom: bool,
@@ -181,6 +183,7 @@ impl App {
             move_origins: Vec::new(),
             ruler_menu: None,
             tap: Default::default(),
+            insert_bars: 1,
             view: TimelineView {
                 px_per_beat: 28.0,
                 scroll_beats: 0.0,
@@ -414,6 +417,43 @@ impl App {
         }
         if !split {
             self.status = "Put the playhead over a clip to split it".into();
+        }
+    }
+
+    /// Inserting bars at the playhead, or deleting the loop range, on every track.
+    fn time_menu(&mut self, ui: &mut egui::Ui) {
+        let bar = self.session.project.beats_per_bar.max(1) as f64;
+        // The bar line at or before the playhead, so the inserted bars stay on the grid.
+        let at = (self.position_beats() / bar + 1e-9).floor() * bar;
+        ui.horizontal(|ui| {
+            if ui
+                .button("Insert")
+                .on_hover_text("Moves everything from the start of the playhead's bar later, on every track")
+                .clicked()
+            {
+                let beats = self.insert_bars as f64 * bar;
+                edit::insert_time(&mut self.session.project, at, beats);
+                self.status = format!(
+                    "Inserted {} bar(s) at bar {}",
+                    self.insert_bars,
+                    (at / bar) as u64 + 1
+                );
+                ui.close_menu();
+            }
+            ui.add(egui::DragValue::new(&mut self.insert_bars).range(1..=64));
+            ui.label("bar(s) at the playhead");
+        });
+        let l = self.session.project.looping;
+        if ui
+            .add_enabled(l.end > l.start, egui::Button::new("Delete Loop Range"))
+            .on_hover_text("Removes the loop range from every track and closes the gap")
+            .clicked()
+        {
+            edit::delete_time(&mut self.session.project, l.start, l.end);
+            let p = &self.session.project;
+            self.selection.retain(|&c| p.clip(c).is_some());
+            self.status = format!("Deleted beats {:.2}–{:.2}", l.start, l.end);
+            ui.close_menu();
         }
     }
 
@@ -1046,6 +1086,7 @@ impl App {
                     self.split_at_playhead();
                     ui.close_menu();
                 }
+                ui.menu_button("Time", |ui| self.time_menu(ui));
                 ui.separator();
                 if ui.button("Add Marker            M").clicked() {
                     self.add_marker_at_playhead();

@@ -35,6 +35,8 @@ Drop files on the window to import them: audio files, `.mid` files and `.a3d` pr
 
 **Fades and crossfades**: set an audio clip's fade in and fade out in the Editor tab, and their shape with Curve. Linear suits joining a sound to itself, such as a split clip overlapped a little; Equal power joins different sounds at a steady loudness; S-curve starts and ends gently. Where audio clips on the same track overlap, the overlap becomes a crossfade, so the join doesn't click: the earlier clip fades out as the later one fades in. The crossfade lasts as long as the overlap and takes each clip's Curve. A clip lying wholly inside another plays on top of it without a crossfade.
 
+**Inserting and deleting bars**: **Edit ▸ Time ▸ Insert** adds the chosen number of bars at the start of the playhead's bar on every track, moving later clips along (a clip across that point is split there). **Delete Loop Range** removes the loop range from every track and closes the gap, cutting clips at its edges. The loop region moves with both, and ⌘Z undoes them.
+
 ## Piano roll
 
 Select a MIDI clip and open the Editor tab. Click an empty spot to add a note (drag to set its length), drag a note to move it, drag its right edge to change its length, and right-click or double-click it to delete it. Delete also removes the selected notes, and the Velocity field changes their velocity. The panel on the right adjusts the track's synth: drag a knob up or down, hold Shift for fine steps, and double-click to reset it.
