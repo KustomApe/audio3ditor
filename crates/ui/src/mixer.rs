@@ -299,20 +299,20 @@ fn strip(ui: &mut Ui, selected: bool, add: impl FnOnce(&mut Ui)) -> egui::Respon
         })
         .corner_radius(CornerRadius::same(4))
         .inner_margin(egui::Margin::same(6));
-    let inner = frame.show(ui, |ui| {
-        ui.set_width(STRIP_W);
-        ui.vertical(|ui| {
-            egui::ScrollArea::vertical()
-                .id_salt(ui.next_auto_id())
-                .max_height(ui.available_height())
-                .show(ui, add);
+    // The strip's own click (which selects the track) is registered below the widgets inside it,
+    // so its buttons and menus still get their clicks.
+    ui.scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
+        frame.show(ui, |ui| {
+            ui.set_width(STRIP_W);
+            ui.vertical(|ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(ui.next_auto_id())
+                    .max_height(ui.available_height())
+                    .show(ui, add);
+            });
         });
-    });
-    ui.interact(
-        inner.response.rect,
-        inner.response.id.with("strip"),
-        egui::Sense::click(),
-    )
+    })
+    .response
 }
 
 fn fader(ui: &mut Ui, volume_db: &mut f32, pan: &mut f32, meter: [f32; 2]) {
@@ -539,4 +539,71 @@ fn params(ui: &mut Ui, kind: &mut EffectKind) {
             widgets::knob(ui, level_db, -24.0..=12.0, 0.0, "Level", db);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Clicks at `at` over a few frames and reports whether the button inside the strip and the
+    /// strip itself saw the click.
+    fn click_in_strip(at: impl Fn(egui::Rect) -> egui::Pos2) -> (bool, bool) {
+        let ctx = egui::Context::default();
+        let mut button_rect = egui::Rect::NOTHING;
+        let (mut button, mut strip_clicked) = (false, false);
+        let mut events: Vec<egui::Event> = Vec::new();
+        for frame in 0..6 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+                ..Default::default()
+            };
+            if frame == 2 {
+                let pos = at(button_rect);
+                events = vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                ];
+            } else if frame == 3 {
+                let pos = at(button_rect);
+                events = vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                }];
+            }
+            input.events = std::mem::take(&mut events);
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let r = strip(ui, false, |ui| {
+                        let b = ui.button("Inside");
+                        button_rect = b.rect;
+                        button |= b.clicked();
+                        ui.add_space(80.0);
+                    });
+                    strip_clicked |= r.clicked();
+                });
+            });
+        }
+        (button, strip_clicked)
+    }
+
+    #[test]
+    fn buttons_inside_a_strip_get_their_clicks() {
+        let (button, strip) = click_in_strip(|r| r.center());
+        assert!(button, "the button inside the strip is clicked");
+        assert!(!strip, "the strip doesn't take the button's click");
+    }
+
+    #[test]
+    fn clicking_a_strip_outside_its_widgets_selects_it() {
+        let (button, strip) = click_in_strip(|r| r.left_bottom() + vec2(10.0, 50.0));
+        assert!(!button);
+        assert!(strip, "empty space in the strip still selects it");
+    }
 }
