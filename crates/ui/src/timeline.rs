@@ -178,6 +178,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         Rect::from_min_max(full.min, pos2(full.left() + HEADER_W, full.top() + RULER_H)),
     );
     draw_marquee(app, ui, &geo);
+    draw_snap_guide(app, ui, &geo);
     draw_playhead(app, ui, &geo);
     follow(app, &geo);
 }
@@ -276,10 +277,23 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                     id,
                     mode: ClipDrag::Move { grab },
                 } => {
-                    let start = app.snap_round(beat - grab, modifiers).max(0.0);
                     // Every frame places the clips from where the drag began, so a clip held
                     // back by a track of the wrong kind doesn't drift from the rest.
                     if let Some(grabbed) = app.move_origins.iter().find(|o| o.id == id).copied() {
+                        // Where each moving clip's edges would be, to snap any of them.
+                        let raw = beat - grab - grabbed.start;
+                        let bpm = app.session.project.bpm;
+                        let mut edges = vec![grabbed.start + raw];
+                        let mut moving = Vec::new();
+                        for o in &app.move_origins {
+                            moving.push(o.id);
+                            if let Some(c) = app.session.project.clip(o.id) {
+                                let len = c.length_beats(bpm);
+                                edges.extend([o.start + raw, o.start + raw + len]);
+                            }
+                        }
+                        let start =
+                            (beat - grab + app.snap_drag(&edges, &moving, modifiers, geo.ppb)).max(0.0);
                         let p = &app.session.project;
                         let to = geo.track_at(pos.y, p.tracks.len()).unwrap_or(grabbed.track);
                         let by = start - grabbed.start;
@@ -299,14 +313,14 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                     id,
                     mode: ClipDrag::TrimStart,
                 } => {
-                    let at = app.snap_round(beat, modifiers);
+                    let at = beat + app.snap_drag(&[beat], &[id], modifiers, geo.ppb);
                     edit::trim_start(&mut app.session.project, id, at);
                 }
                 Drag::Clip {
                     id,
                     mode: ClipDrag::TrimEnd,
                 } => {
-                    let at = app.snap_round(beat, modifiers);
+                    let at = beat + app.snap_drag(&[beat], &[id], modifiers, geo.ppb);
                     edit::trim_end(&mut app.session.project, id, at);
                 }
                 Drag::Seek => app.seek_beats(beat.max(0.0)),
@@ -328,6 +342,7 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
         app.drag = None;
         app.marquee = None;
         app.move_origins.clear();
+        app.snap_guide = None;
     }
 
     if response.clicked() || response.secondary_clicked() {
@@ -914,6 +929,21 @@ fn draw_marquee(app: &App, ui: &Ui, geo: &Geometry) {
             StrokeKind::Inside,
         );
     }
+}
+
+/// The line where a dragged clip edge has snapped.
+fn draw_snap_guide(app: &App, ui: &Ui, geo: &Geometry) {
+    let Some(beat) = app.snap_guide.filter(|_| app.drag.is_some()) else {
+        return;
+    };
+    let x = geo.x(beat);
+    if x < geo.lanes.left() || x > geo.lanes.right() {
+        return;
+    }
+    ui.painter().line_segment(
+        [pos2(x, geo.lanes.top()), pos2(x, geo.lanes.bottom())],
+        Stroke::new(1.0_f32, theme::ACCENT),
+    );
 }
 
 fn draw_playhead(app: &App, ui: &Ui, geo: &Geometry) {

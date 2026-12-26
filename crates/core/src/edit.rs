@@ -324,6 +324,44 @@ pub fn place_clips(project: &mut Project, origins: &[ClipOrigin], beats: f64, tr
     }
 }
 
+/// The beats a dragged clip edge can snap to: where every clip other than `moving` starts and ends,
+/// the markers, and the loop region's ends when it has any length.
+pub fn snap_targets(project: &Project, moving: &[Id]) -> Vec<f64> {
+    let bpm = project.bpm;
+    let mut targets: Vec<f64> = project
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .filter(|c| !moving.contains(&c.id))
+        .flat_map(|c| [c.start, c.end(bpm)])
+        .chain(project.markers.iter().map(|m| m.beat))
+        .collect();
+    let l = project.looping;
+    if l.end > l.start {
+        targets.extend([l.start, l.end]);
+    }
+    targets
+}
+
+/// Of the `edges` (beats) being dragged, the one nearest to a target within `tolerance` beats:
+/// how far to move them all to meet it, and the target.
+pub fn snap_to_targets(edges: &[f64], targets: &[f64], tolerance: f64) -> Option<(f64, f64)> {
+    edges
+        .iter()
+        .flat_map(|&e| targets.iter().map(move |&t| (t - e, t)))
+        .filter(|(d, _)| d.abs() <= tolerance)
+        .min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))
+}
+
+/// The span from the start of the earliest of `clips` to the end of the latest, in beats.
+pub fn clips_span(project: &Project, clips: &[Id]) -> Option<(f64, f64)> {
+    let bpm = project.bpm;
+    let found: Vec<&Clip> = clips.iter().filter_map(|&id| project.clip(id)).collect();
+    let start = found.iter().map(|c| c.start).reduce(f64::min)?;
+    let end = found.iter().map(|c| c.end(bpm)).reduce(f64::max)?;
+    (end > start).then_some((start, end))
+}
+
 /// Copies `clips` together to the space right after the last of them ends, each on its own track.
 /// Returns the copies.
 pub fn duplicate_clips(project: &mut Project, clips: &[Id]) -> Vec<Id> {
@@ -992,6 +1030,39 @@ mod tests {
         let ids: Vec<Id> = p.markers.iter().map(|m| m.id).collect();
         assert_eq!(ids, vec![a, b, e]);
         assert!(!ids.contains(&c) && !ids.contains(&d));
+    }
+
+    #[test]
+    fn snaps_to_clip_edges_markers_and_the_loop() {
+        let mut p = Project::default();
+        let t = p.add_track(TrackKind::Instrument);
+        let a = add_midi_clip(&mut p, t, 0.0, 4.0, Vec::new()).unwrap();
+        let b = add_midi_clip(&mut p, t, 8.0, 2.0, Vec::new()).unwrap();
+        add_marker(&mut p, 13.0);
+        p.looping.start = 16.0;
+        p.looping.end = 16.0;
+        let mut targets = snap_targets(&p, &[b]);
+        targets.sort_by(f64::total_cmp);
+        // The moving clip's own edges and an empty loop region aren't targets.
+        assert_eq!(targets, vec![0.0, 4.0, 13.0]);
+        p.looping.end = 20.0;
+        assert_eq!(snap_targets(&p, &[a, b]), vec![13.0, 16.0, 20.0]);
+
+        // A clip from 4.2 to 6.2: its start is 0.2 from 4, within reach; its end is far from all.
+        let targets = snap_targets(&p, &[b]);
+        assert_eq!(
+            snap_to_targets(&[4.2, 6.2], &targets, 0.25),
+            Some((4.0 - 4.2, 4.0))
+        );
+        // The nearer of two edges wins: the end at 12.9 is 0.1 from the marker at 13.
+        assert_eq!(
+            snap_to_targets(&[10.9, 12.9], &targets, 0.25),
+            Some((13.0 - 12.9, 13.0))
+        );
+        assert_eq!(snap_to_targets(&[6.0, 8.0], &targets, 0.25), None);
+
+        assert_eq!(clips_span(&p, &[a, b]), Some((0.0, 10.0)));
+        assert_eq!(clips_span(&p, &[]), None);
     }
 
     #[test]

@@ -155,4 +155,22 @@ mod tests {
         assert!(s.undo());
         assert_eq!(s.project.bpm, 120.0);
     }
+
+    #[test]
+    fn each_nudge_is_its_own_undo_step() {
+        let mut s = Session::default();
+        let t = s.project.add_track(TrackKind::Instrument);
+        let clip = edit::add_midi_clip(&mut s.project, t, 4.0, 4.0, Vec::new()).unwrap();
+        s.commit();
+        // The UI commits at the end of every frame in which a key moved the clips.
+        for _ in 0..2 {
+            edit::move_clips(&mut s.project, &[clip], 1.0, 0);
+            s.commit();
+        }
+        assert_eq!(s.project.clip(clip).unwrap().start, 6.0);
+        assert!(s.undo());
+        assert_eq!(s.project.clip(clip).unwrap().start, 5.0);
+        assert!(s.undo());
+        assert_eq!(s.project.clip(clip).unwrap().start, 4.0);
+    }
 }
