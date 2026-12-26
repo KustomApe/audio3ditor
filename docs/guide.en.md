@@ -70,6 +70,15 @@ A track saves its own copy of the settings, so a song still plays after you remo
 - **Stereo Width**: mid/side width (0% is mono, 100% leaves the image alone, 200% doubles the side signal).
 - **Limiter**: a brickwall limiter with 5 ms look-ahead. Gain drives the signal into a ceiling it never exceeds; the look-ahead delays the sound by 5 ms.
 
+**Gate and modulation**: "＋ Effect" also has these four:
+
+- **Gate**: below Thresh, turns the sound down by Range. Attack sets how fast it opens, Hold how long it stays open after the sound drops away, and Release how fast it closes.
+- **Chorus / Flanger**: a swaying delay that thickens the sound (Chorus) or sweeps a comb filter (Flanger). Rate is how fast it sways, Depth how far, and Feedback how much comes back round (negative flips its phase). The right side sways a quarter cycle behind the left, to spread the sound.
+- **Filter**: low-pass, high-pass or band-pass. Cutoff sets the frequency and Reso the peak around it (its Q).
+- **Tremolo / Auto-pan**: moves the level (Tremolo) or the position (Auto-pan) up and down. The shape is Sine, Triangle or Square. With Sync to tempo on, a cycle lasts a note length from 1/16 to 2 bars; with it off, Rate sets it in Hz.
+
+Chorus / Flanger and Tremolo take their sway from the playhead, so starting playback part-way in, or exporting, sounds the same.
+
 **Guitar amp**: the **Amp** effect in "＋ Effect" puts a guitar, recorded or from the Guitar plugin, through a valve amp and speaker cabinet: noise gate → input filter → valve preamp stages (4× oversampled) → tone stack → a power amp whose supply sags → cabinet and microphone.
 
 - **Model**: Clean (one stage), Crunch (two), Lead (three) or High Gain (four). More stages distort more and keep the low end tighter.
