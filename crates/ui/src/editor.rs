@@ -2,13 +2,13 @@
 //! audio clips.
 
 use audio3ditor_core::edit;
-use audio3ditor_types::{ClipKind, Id, Note, Synth, TrackKind, Waveform, db_to_gain, note_name};
+use audio3ditor_types::{ClipKind, FadeCurve, Id, Note, Synth, TrackKind, Waveform, db_to_gain, note_name};
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2,
     vec2,
 };
 
-use crate::{App, plugins, theme, waveform, widgets};
+use crate::{App, plugins, theme, timeline, waveform, widgets};
 
 const KEY_W: f32 = 46.0;
 const KEY_H: f32 = 12.0;
@@ -178,6 +178,18 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
                     .suffix(" s")
                     .fixed_decimals(2),
             );
+            ui.label("Curve");
+            egui::ComboBox::from_id_salt(("fade-curve", id))
+                .selected_text(a.fade_curve.label())
+                .show_ui(ui, |ui| {
+                    for curve in FadeCurve::ALL {
+                        ui.selectable_value(&mut a.fade_curve, curve, curve.label());
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "The shape of the fades, and of the crossfades where the clip overlaps another",
+                );
         });
         ui.horizontal(|ui| {
             ui.label(
@@ -256,12 +268,14 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
     );
     let fade = Stroke::new(1.5_f32, theme::TEXT.gamma_multiply(0.8));
     if a.fade_in > 0.0 {
-        let x = rect.left() + (a.fade_in / secs_per_px) as f32;
-        painter.line_segment([rect.left_bottom(), pos2(x, rect.top())], fade);
+        let w = (a.fade_in / secs_per_px) as f32;
+        let line = timeline::fade_line(rect, rect.left(), w, a.fade_curve, true);
+        painter.add(egui::Shape::line(line, fade));
     }
     if a.fade_out > 0.0 {
-        let x = rect.right() - (a.fade_out / secs_per_px) as f32;
-        painter.line_segment([pos2(x, rect.top()), rect.right_bottom()], fade);
+        let w = (a.fade_out / secs_per_px) as f32;
+        let line = timeline::fade_line(rect, rect.right() - w, w, a.fade_curve, false);
+        painter.add(egui::Shape::line(line, fade));
     }
     let local = (app.position_beats() - clip.start) * 60.0 / p.bpm;
     if local >= 0.0 && local <= a.length {

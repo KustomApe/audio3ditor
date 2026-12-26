@@ -23,9 +23,13 @@ English · [日本語](./guide.md)
 | Right-click | Split, duplicate, normalize, reverse, delete (every selected clip) |
 | Click or drag the ruler | Move the playhead |
 | Shift-drag the ruler | Set the loop region |
+| Right-click the ruler | Add a marker; on a marker, rename it, loop to the next marker or delete it |
+| Click / drag a marker | Move the playhead to it / move the marker |
 | Scroll / ⌘-scroll (pinch) | Scroll / zoom |
 
 Drop files on the window to import them: audio files, `.mid` files and `.a3d` projects.
+
+**Fades and crossfades**: set an audio clip's fade in and fade out in the Editor tab, and their shape with Curve. Linear suits joining a sound to itself, such as a split clip overlapped a little; Equal power joins different sounds at a steady loudness; S-curve starts and ends gently. Where audio clips on the same track overlap, the overlap becomes a crossfade, so the join doesn't click: the earlier clip fades out as the later one fades in. The crossfade lasts as long as the overlap and takes each clip's Curve. A clip lying wholly inside another plays on top of it without a crossfade.
 
 ## Piano roll
 
@@ -50,6 +54,12 @@ A track saves its own copy of the settings, so a song still plays after you remo
 - **Stereo Width**: mid/side width (0% is mono, 100% leaves the image alone, 200% doubles the side signal).
 - **Limiter**: a brickwall limiter with 5 ms look-ahead. Gain drives the signal into a ceiling it never exceeds; the look-ahead delays the sound by 5 ms.
 
+**Guitar amp**: the **Amp** effect in "＋ Effect" puts a guitar, recorded or from the Guitar plugin, through a valve amp and speaker cabinet: noise gate → input filter → valve preamp stages (4× oversampled) → tone stack → a power amp whose supply sags → cabinet and microphone.
+
+- **Model**: Clean (one stage), Crunch (two), Lead (three) or High Gain (four). More stages distort more and keep the low end tighter.
+- **Cabinet**: 1×12 open back, 2×12 or 4×12 closed back, or no cabinet for a direct signal.
+- **Knobs**: Gain, Bass, Mid, Treble, Presence, Mic (bright at the cone's centre, darker at its edge), Gate (Off disables it) and Level.
+
 **Mastering presets**: the master's "Mastering" menu replaces the master effects with a chain: Streaming (EQ, Multiband, Width and Limiter for about −14 LUFS), Loud (heavier, for club tracks) or Gentle (light compression and a safety limiter). ⌘Z undoes it.
 
 **Loudness meter**: the master shows loudness as EBU R128 / ITU-R BS.1770 define it: Momentary (400 ms), Short-term (3 s), Integrated (gated, since playback started) and Peak (the highest sample since playback started, red above −1 dB). It resets each time playback starts.
@@ -65,6 +75,8 @@ Open the Export window from the File menu, or from the right-click menu of a tra
 
 Files are WAV or AIFF, at 16 or 24-bit or 32-bit float. **Normalize** measures the export first, then sets its level. **Peak** scales it so its loudest peak reaches the level you set, in dBFS. **Loudness** brings its integrated loudness (EBU R128) to a LUFS target: a preset (Streaming −14, Apple Music −16, broadcast −23, Club −9) or any value. Loudness never lifts the peak over the peak ceiling; when that stops it short, the status bar says so (add a Limiter to the master to go louder). Stems are normalised by peak only, and all get the same gain, so the balance between tracks stays as mixed. After an export, the status bar shows the file's loudness and peak. **Dither** adds a faint noise before rounding to 16 or 24 bits, so quiet fades don't distort. The metronome is never exported.
 
+**MIDI**: **File ▸ Export MIDI…** writes every instrument track that has notes to one `.mid` file (SMF format 1). **Export Track as MIDI…** in a track name's right-click menu writes only that track, and **Export Clip as MIDI…** in a MIDI clip's right-click menu writes only that clip, starting at beat 0. The tempo, time signature and track names are included. Notes after a clip's end are left out and notes that run past it are cut there, as in playback. Tracks playing a drum kit use the General MIDI drum channel (channel 10).
+
 ## Recording
 
 Press R on an audio track to arm it, start recording with ⏺ or the R key, and stop with Space. With no armed track, Audio3ditor records into the selected audio track, or into a new track if none is selected. The first time, macOS asks for permission to use the microphone.
@@ -79,6 +91,8 @@ Press R on an audio track to arm it, start recording with ⏺ or the R key, and 
 | ← → | Move the playhead by one grid step |
 | S | Split at the playhead |
 | L / K | Loop / metronome |
+| M | Add a marker at the playhead |
+| ⌥← / ⌥→ | Previous / next marker |
 | ⌫ | Delete the selected clips (or notes) |
 | ⌘A / Esc | Select all clips / clear the selection |
 | ⌘Z / ⇧⌘Z | Undo / redo |
