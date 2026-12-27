@@ -1,6 +1,7 @@
 //! Editing, undo history and file I/O for Audio3ditor projects. Nothing here touches the GUI or the
 //! audio hardware.
 
+pub mod autosave;
 pub mod catalog;
 pub mod demo;
 pub mod edit;
@@ -48,6 +49,8 @@ pub fn same_project(a: &Project, b: &Project) -> bool {
         && a.beats_per_bar == b.beats_per_bar
         && a.looping == b.looping
         && a.metronome == b.metronome
+        && a.click == b.click
+        && a.markers == b.markers
         && a.name == b.name
         && a.sources.len() == b.sources.len()
         && a.sources.iter().zip(&b.sources).all(|((ia, sa), (ib, sb))| {
@@ -133,6 +136,16 @@ mod tests {
     use audio3ditor_types::TrackKind;
 
     use super::*;
+
+    #[test]
+    fn marker_edits_are_changes() {
+        let mut s = Session::default();
+        edit::add_marker(&mut s.project, 4.0);
+        assert!(s.commit(), "adding a marker is an undo step");
+        assert!(s.dirty);
+        s.project.click.volume_db -= 3.0;
+        assert!(s.commit(), "so is changing the click");
+    }
 
     #[test]
     fn undo_and_redo() {

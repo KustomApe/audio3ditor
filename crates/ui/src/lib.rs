@@ -7,6 +7,7 @@ mod export;
 mod licenses;
 mod mixer;
 mod plugins;
+mod recovery;
 mod selection;
 mod theme;
 mod timeline;
@@ -77,12 +78,13 @@ pub enum BottomTab {
     Mixer,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Pending {
     Quit,
     New,
     Demo,
     Open,
+    OpenPath(PathBuf),
 }
 
 struct Recording {
@@ -164,6 +166,9 @@ pub struct App {
     loading: usize,
     pub(crate) export: export::Exporter,
     pending: Option<Pending>,
+    pub(crate) autosave: recovery::Autosaver,
+    /// Recently opened or saved projects, newest first.
+    recent: Vec<PathBuf>,
     allow_close: bool,
     title: String,
     pub(crate) plugins: plugins::Library,
@@ -235,6 +240,8 @@ impl App {
             loading: 0,
             export: export::Exporter::new(device_rate),
             pending: None,
+            autosave: recovery::Autosaver::new(),
+            recent: recovery::load_recent(cc.storage),
             allow_close: false,
             title: String::new(),
             plugins: plugins::Library::new(cc.storage.and_then(|s| s.get_string(catalog::URL_KEY))),
@@ -665,7 +672,9 @@ impl App {
 
     // Files -------------------------------------------------------------------------------------
 
-    fn replace_session(&mut self, session: Session) {
+    pub(crate) fn replace_session(&mut self, session: Session) {
+        // The old session's changes were saved or thrown away by now.
+        self.autosave.discard();
         self.stop();
         self.session = session;
         self.selection.clear();
@@ -697,6 +706,7 @@ impl App {
                     self.open_path(&dir);
                 }
             }
+            Pending::OpenPath(path) => self.open_path(&path),
         }
     }
 
@@ -721,13 +731,9 @@ impl App {
         }
         match io::load_project(dir) {
             Ok(mut project) => {
-                let problems = self
-                    .plugins
-                    .dir
-                    .as_deref()
-                    .map(|root| audio3ditor_core::plugins::load_project_samples(&mut project, root))
-                    .unwrap_or_default();
+                let problems = self.load_plugin_samples(&mut project);
                 self.replace_session(Session::new(project, Some(dir.to_path_buf())));
+                recovery::remember(&mut self.recent, dir);
                 self.status = if problems.is_empty() {
                     format!("Opened {}", dir.display())
                 } else {
@@ -740,6 +746,15 @@ impl App {
             }
             Err(e) => self.status = format!("Couldn't open: {e:#}"),
         }
+    }
+
+    /// Loads the plugin samples `project` uses, and returns what couldn't be found.
+    pub(crate) fn load_plugin_samples(&self, project: &mut Project) -> Vec<String> {
+        self.plugins
+            .dir
+            .as_deref()
+            .map(|root| audio3ditor_core::plugins::load_project_samples(project, root))
+            .unwrap_or_default()
     }
 
     fn save(&mut self, save_as: bool) -> bool {
@@ -763,7 +778,9 @@ impl App {
         match io::save_project(&self.session.project, &path) {
             Ok(()) => {
                 self.status = format!("Saved {}", path.display());
+                recovery::remember(&mut self.recent, &path);
                 self.session.mark_saved(path);
+                self.autosave.discard();
                 true
             }
             Err(e) => {
@@ -1093,6 +1110,34 @@ impl App {
                     self.guard(Pending::Open, &ctx);
                     ui.close_menu();
                 }
+                ui.add_enabled_ui(!self.recent.is_empty(), |ui| {
+                    ui.menu_button("Open Recent", |ui| {
+                        let mut open = None;
+                        for path in &self.recent {
+                            let name = path.file_stem().map_or_else(
+                                || path.display().to_string(),
+                                |n| n.to_string_lossy().into_owned(),
+                            );
+                            if ui
+                                .add_enabled(path.exists(), egui::Button::new(name))
+                                .on_hover_text(path.display().to_string())
+                                .on_disabled_hover_text(format!("{} is missing", path.display()))
+                                .clicked()
+                            {
+                                open = Some(path.clone());
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Clear Menu").clicked() {
+                            self.recent.clear();
+                            ui.close_menu();
+                        }
+                        if let Some(path) = open {
+                            self.guard(Pending::OpenPath(path), &ctx);
+                        }
+                    });
+                });
                 ui.separator();
                 if ui.button("Save                       ⌘S").clicked() {
                     self.save(false);
@@ -1360,7 +1405,8 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &Context) {
-        if let Some(action) = self.pending {
+        recovery::window(self, ctx);
+        if let Some(action) = self.pending.clone() {
             let mut choice = None;
             egui::Window::new("Unsaved changes")
                 .collapsible(false)
@@ -1449,13 +1495,20 @@ impl eframe::App for App {
         self.updater.save(storage);
         devices::save(&self.devices, storage);
         storage.set_string(SNAP_TO_EDGES_KEY, self.snap_to_edges.to_string());
+        recovery::save_recent(&self.recent, storage);
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.session.dirty {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.pending = Some(Pending::Quit);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if !self.allow_close && self.session.dirty {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.pending = Some(Pending::Quit);
+            } else {
+                // Quitting with the changes saved or thrown away: nothing to recover.
+                self.autosave.discard();
+            }
         }
+        recovery::tick(self, ctx);
         if let Some(rec) = &mut self.recording {
             rec.recorder.drain();
         }
@@ -1473,7 +1526,7 @@ impl eframe::App for App {
         if !dropped.is_empty() {
             self.import_files(dropped);
         }
-        if self.pending.is_none() && !self.export.open {
+        if self.pending.is_none() && !self.export.open && self.autosave.offer.is_none() {
             self.shortcuts(ctx);
         }
 
