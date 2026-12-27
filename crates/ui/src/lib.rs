@@ -22,7 +22,7 @@ use std::sync::mpsc;
 
 use audio3ditor_audio::{Output, Recorder};
 use audio3ditor_core::io::{self, AUDIO_EXTENSIONS, MIDI_EXTENSIONS, MidiScope, PROJECT_EXTENSION};
-use audio3ditor_core::{APP_NAME, Session, demo, edit};
+use audio3ditor_core::{APP_NAME, Session, bounce, demo, edit};
 use audio3ditor_types::{AudioData, Clip, Id, Project, TrackKind};
 use egui::{Context, Key, KeyboardShortcut, Modifiers};
 
@@ -344,11 +344,13 @@ impl App {
         let armed = project
             .tracks
             .iter()
-            .find(|t| t.armed && t.kind == TrackKind::Audio)
+            .find(|t| t.armed && t.kind == TrackKind::Audio && t.frozen.is_none())
             .map(|t| t.id);
-        let selected = self
-            .selected_track
-            .filter(|id| project.track(*id).is_some_and(|t| t.kind == TrackKind::Audio));
+        let selected = self.selected_track.filter(|id| {
+            project
+                .track(*id)
+                .is_some_and(|t| t.kind == TrackKind::Audio && t.frozen.is_none())
+        });
         let track = match armed.or(selected) {
             Some(t) => t,
             None => {
@@ -466,6 +468,87 @@ impl App {
             l.end = end;
             l.enabled = true;
         }
+    }
+
+    /// The rate bounces and freezes are rendered at: the output's, so they play back unresampled.
+    fn render_rate(&self) -> u32 {
+        self.output.as_ref().map_or(48000, |o| o.sample_rate)
+    }
+
+    /// Renders track `id` onto a new audio track below it and mutes it.
+    pub(crate) fn bounce_track(&mut self, id: Id) {
+        let rate = self.render_rate();
+        self.status = match bounce::bounce_in_place(&mut self.session.project, id, None, rate) {
+            Ok(Some(new)) => {
+                self.selected_track = Some(new);
+                self.selection.clear();
+                "Bounced the track in place".into()
+            }
+            Ok(None) => "The track has no clips to bounce".into(),
+            Err(e) => format!("Couldn't bounce: {e:#}"),
+        };
+    }
+
+    /// Renders the selected clips, track by track, onto new audio tracks, in place of the clips.
+    pub(crate) fn bounce_selection(&mut self) {
+        let rate = self.render_rate();
+        let p = &self.session.project;
+        let mut by_track: Vec<(Id, Vec<Id>)> = Vec::new();
+        for &clip in self.selection.ids() {
+            let Some((t, _)) = p.find_clip(clip) else {
+                continue;
+            };
+            let track = p.tracks[t].id;
+            match by_track.iter_mut().find(|(id, _)| *id == track) {
+                Some((_, clips)) => clips.push(clip),
+                None => by_track.push((track, vec![clip])),
+            }
+        }
+        let mut made = Vec::new();
+        for (track, clips) in by_track {
+            match bounce::bounce_in_place(&mut self.session.project, track, Some(&clips), rate) {
+                Ok(Some(new)) => made.push(new),
+                Ok(None) => {}
+                Err(e) => {
+                    self.status = format!("Couldn't bounce: {e:#}");
+                    return;
+                }
+            }
+        }
+        self.selection.clear();
+        if let Some(&last) = made.last() {
+            self.selected_track = Some(last);
+        }
+        self.status = format!(
+            "Bounced {} in place",
+            if made.len() == 1 {
+                "the clips".into()
+            } else {
+                format!("clips on {} tracks", made.len())
+            }
+        );
+    }
+
+    /// Freezes track `id`, or unfreezes it.
+    pub(crate) fn toggle_freeze(&mut self, id: Id) {
+        let rate = self.render_rate();
+        let p = &mut self.session.project;
+        if p.track(id).is_some_and(|t| t.frozen.is_some()) {
+            bounce::unfreeze(p, id);
+            self.status = "Unfrozen".into();
+            return;
+        }
+        self.status = match bounce::freeze(p, id, rate) {
+            Ok(true) => {
+                // Frozen clips can't be edited, so they can't stay selected.
+                let p = &self.session.project;
+                self.selection
+                    .retain(|&c| p.find_clip(c).is_none_or(|(t, _)| p.tracks[t].id != id));
+                "Frozen: unfreeze the track to edit it".into()
+            }
+            Ok(false) => "The track has no clips to freeze".into(),
+            Err(e) => format!("Couldn't freeze: {e:#}"),
+        };
     }
 
     pub(crate) fn add_track(&mut self, kind: TrackKind) {
@@ -599,8 +682,14 @@ impl App {
 
     pub(crate) fn select_all_clips(&mut self) {
         let p = &self.session.project;
-        self.selection
-            .set_all(p.tracks.iter().flat_map(|t| &t.clips).map(|c| c.id));
+        // Frozen tracks' clips can't be edited, so they aren't selected.
+        self.selection.set_all(
+            p.tracks
+                .iter()
+                .filter(|t| t.frozen.is_none())
+                .flat_map(|t| &t.clips)
+                .map(|c| c.id),
+        );
     }
 
     pub(crate) fn delete_selection(&mut self) {
@@ -852,7 +941,7 @@ impl App {
                     .session
                     .project
                     .track(*id)
-                    .is_some_and(|t| t.kind == TrackKind::Audio)
+                    .is_some_and(|t| t.kind == TrackKind::Audio && t.frozen.is_none())
         });
         for file in &files {
             if io::has_extension(file, &[PROJECT_EXTENSION]) || file.join("project.json").exists() {
@@ -1342,6 +1431,17 @@ impl App {
                         self.duplicate_track(id);
                         ui.close_menu();
                     }
+                    ui.separator();
+                    let frozen = self.session.project.track(id).is_some_and(|t| t.frozen.is_some());
+                    if ui.button("Bounce in Place").clicked() {
+                        self.bounce_track(id);
+                        ui.close_menu();
+                    }
+                    if ui.button(if frozen { "Unfreeze" } else { "Freeze" }).clicked() {
+                        self.toggle_freeze(id);
+                        ui.close_menu();
+                    }
+                    ui.separator();
                     if ui.button("Delete Track").clicked() {
                         self.delete_track(id);
                         ui.close_menu();

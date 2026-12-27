@@ -2,6 +2,7 @@
 //! audio hardware.
 
 pub mod autosave;
+pub mod bounce;
 pub mod catalog;
 pub mod demo;
 pub mod edit;

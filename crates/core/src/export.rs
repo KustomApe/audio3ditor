@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use audio3ditor_dsp::{Engine, Loudness, LoudnessReading, drums};
 use audio3ditor_types::{
-    Clip, ClipKind, Id, MidiClip, Note, PluginEngine, PluginInstance, Project, TrackKind, db_to_gain,
-    gain_to_db,
+    AudioData, Clip, ClipKind, Id, MidiClip, Note, PluginEngine, PluginInstance, Project, TrackKind,
+    db_to_gain, gain_to_db,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -370,6 +370,84 @@ pub fn safe_name(name: &str) -> String {
         "" => "Untitled".into(),
         s => s.into(),
     }
+}
+
+/// The longest tail rendered after a track's last clip, in seconds, for reverbs and delays to die
+/// away. Silence at the end of it is trimmed.
+const RENDER_TAIL: f64 = 10.0;
+
+/// Below this level the end of a rendered track counts as silence.
+const SILENCE: f32 = 1e-5;
+
+/// Renders `track` as it plays, with its instrument and effects but before its volume, pan and
+/// sends, at `sample_rate`: only `clips` of it, or all its clips. Returns the beat the render
+/// starts at and the audio, which runs on past the last clip until the effects fall silent; or
+/// `None` when there is nothing to render.
+pub fn render_track(
+    project: &Project,
+    track: Id,
+    clips: Option<&[Id]>,
+    sample_rate: u32,
+) -> Result<Option<(f64, AudioData)>> {
+    let mut p = offline(project);
+    p.master.effects.clear();
+    p.master.volume_db = 0.0;
+    for bus in &mut p.buses {
+        bus.mute = true;
+    }
+    let bpm = p.bpm;
+    let t = p.track_mut(track).context("the track no longer exists")?;
+    t.frozen = None;
+    t.volume_db = 0.0;
+    t.pan = 0.0;
+    t.sends.clear();
+    if let Some(keep) = clips {
+        t.clips.retain(|c| keep.contains(&c.id));
+    }
+    let start = t.clips.iter().map(|c| c.start).reduce(f64::min);
+    let end = t.clips.iter().map(|c| c.end(bpm)).reduce(f64::max);
+    let (Some(start), Some(end)) = (start, end) else {
+        return Ok(None);
+    };
+    if end <= start {
+        return Ok(None);
+    }
+    solo(&mut p, track);
+    let options = ExportOptions {
+        sample_rate,
+        file_type: FileType::Wav,
+        format: SampleFormat::Float32,
+        start,
+        end,
+        tail: RENDER_TAIL,
+        normalize: None,
+        dither: false,
+        mp3_kbps: 192,
+    };
+    let pass = options.pass(p, PathBuf::new(), start, end);
+    let (mut l, mut r) = (Vec::with_capacity(pass.frames), Vec::with_capacity(pass.frames));
+    render_pass(&pass, sample_rate, |a, b| {
+        l.extend_from_slice(a);
+        r.extend_from_slice(b);
+        Ok(())
+    })?;
+    // Keep the clips whole, and the tail until it falls silent.
+    let body = (pass.project.beats_to_secs(end - start) * sample_rate as f64).ceil() as usize;
+    let last = l
+        .iter()
+        .zip(&r)
+        .rposition(|(a, b)| a.abs().max(b.abs()) > SILENCE)
+        .map_or(0, |i| i + 1);
+    let len = last.max(body).min(l.len());
+    l.truncate(len);
+    r.truncate(len);
+    Ok(Some((
+        start,
+        AudioData {
+            sample_rate,
+            channels: vec![l, r],
+        },
+    )))
 }
 
 /// A copy of the project for rendering offline.

@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use audio3ditor_types::{
-    ClickSound, ClipKind, Id, MidiClip, PluginEngine, Project, Track, TrackKind, db_to_gain,
+    ClickSound, ClipKind, Frozen, Id, MidiClip, PluginEngine, Project, Track, TrackKind, db_to_gain,
 };
 
 use effects::{Biquad, Chain, Clock, FilterType, Reverb};
@@ -228,11 +228,15 @@ impl Engine {
                 self.peaks.push((track.id, [0.0; 2]));
                 continue;
             }
-            render_clips(project, track, t0, sr, l, r);
-            if track.kind == TrackKind::Instrument {
-                instrument_post(track, state, srf, l, r);
+            if let Some(frozen) = &track.frozen {
+                render_frozen(project, frozen, t0, sr, l, r);
+            } else {
+                render_clips(project, track, t0, sr, l, r);
+                if track.kind == TrackKind::Instrument {
+                    instrument_post(track, state, srf, l, r);
+                }
+                state.chain.process(&track.effects, l, r, srf, clock);
             }
-            state.chain.process(&track.effects, l, r, srf, clock);
             let (gl, gr) = pan_gains(db_to_gain(track.volume_db), track.pan);
             for send in &track.sends {
                 let Some(bus) = self.buses.get_mut(&send.bus) else {
@@ -392,6 +396,24 @@ fn render_clips(project: &Project, track: &Track, t0: f64, sr: f64, l: &mut [f32
                 }
             }
         }
+    }
+}
+
+/// Plays a frozen track's render.
+fn render_frozen(project: &Project, frozen: &Frozen, t0: f64, sr: f64, l: &mut [f32], r: &mut [f32]) {
+    let Some(source) = project.sources.get(&frozen.source) else {
+        return;
+    };
+    let data = &source.data;
+    let start = project.beats_to_secs(frozen.start);
+    let rate = data.sample_rate as f64;
+    for (i, (a, b)) in l.iter_mut().zip(r.iter_mut()).enumerate() {
+        let local = t0 + i as f64 / sr - start;
+        if local < 0.0 || local >= data.duration() {
+            continue;
+        }
+        *a += data.sample_at(0, local * rate);
+        *b += data.sample_at(1, local * rate);
     }
 }
 
