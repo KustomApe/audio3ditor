@@ -76,6 +76,8 @@ A track saves its own copy of the settings, so a song still plays after you remo
 - **Stereo Width**: mid/side width (0% is mono, 100% leaves the image alone, 200% doubles the side signal).
 - **Limiter**: a brickwall limiter with 5 ms look-ahead. Gain drives the signal into a ceiling it never exceeds; the look-ahead delays the sound by 5 ms.
 
+**Sidechain**: pick another track in a Compressor's or Multiband's **Sidechain** menu, and it compresses when that track is loud instead of when its own input is. Put one on a bass or pad and pick the kick's track, and they duck under every kick (a Multiband listens to the same band of the kick in each of its bands). The sidechain hears the track after its effects and before its fader, so a muted track (a ghost kick nobody hears) or a turned-down one still works. A track can't listen to itself or to a track that listens to it, as that would make a loop. Deleting the track a compressor listens to sets it back to its own input.
+
 **Gate and modulation**: "＋ Effect" also has these four:
 
 - **Gate**: below Thresh, turns the sound down by Range. Attack sets how fast it opens, Hold how long it stays open after the sound drops away, and Release how fast it closes.

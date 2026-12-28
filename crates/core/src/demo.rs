@@ -91,6 +91,7 @@ pub fn demo_project() -> Project {
             attack_ms: 5.0,
             release_ms: 100.0,
             makeup_db: 3.0,
+            sidechain: None,
         },
     });
 

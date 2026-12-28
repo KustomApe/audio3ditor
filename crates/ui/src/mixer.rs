@@ -35,8 +35,24 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     .map(|b| (b.id, b.name.clone()))
                     .collect();
                 let count = app.session.project.tracks.len();
+                // The tracks a compressor can listen to: on a track, those that don't loop back.
+                let all_tracks: Vec<(Id, String)> = app
+                    .session
+                    .project
+                    .tracks
+                    .iter()
+                    .map(|t| (t.id, t.name.clone()))
+                    .collect();
                 for i in 0..count {
                     let id = app.session.project.tracks[i].id;
+                    let keys: Vec<(Id, String)> = {
+                        let p = &app.session.project;
+                        all_tracks
+                            .iter()
+                            .filter(|(t, _)| !p.sidechain_loops(id, *t))
+                            .cloned()
+                            .collect()
+                    };
                     let meter = app.track_meters.get(&id).copied().unwrap_or_default();
                     let selected = app.selected_track == Some(id);
                     let track = &mut app.session.project.tracks[i];
@@ -86,7 +102,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             ui.label(RichText::new("❄ Frozen").small().color(theme::ACCENT))
                                 .on_hover_text("Unfreeze the track to change its effects");
                         } else {
-                            effects(ui, &mut track.effects, ("track", id));
+                            effects(ui, &mut track.effects, ("track", id), &keys);
                         }
                         if !buses.is_empty() {
                             ui.separator();
@@ -128,7 +144,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             ui.label(RichText::new("return").small().color(theme::TEXT_DIM));
                         });
                         ui.separator();
-                        effects(ui, &mut bus.effects, ("bus", id));
+                        effects(ui, &mut bus.effects, ("bus", id), &all_tracks);
                     });
                 }
                 ui.vertical(|ui| {
@@ -170,7 +186,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     fader(ui, &mut m.volume_db, &mut pan, master);
                     loudness_panel(ui, loudness);
                     ui.separator();
-                    effects(ui, &mut m.effects, ("master", 0));
+                    effects(ui, &mut m.effects, ("master", 0), &all_tracks);
                 });
             });
         });
@@ -349,7 +365,8 @@ fn fader(ui: &mut Ui, volume_db: &mut f32, pan: &mut f32, meter: [f32; 2]) {
     });
 }
 
-fn effects(ui: &mut Ui, list: &mut Vec<Effect>, salt: (&str, u64)) {
+/// The effects of a track, bus or the master; compressors can listen to one of `keys`.
+fn effects(ui: &mut Ui, list: &mut Vec<Effect>, salt: (&str, u64), keys: &[(Id, String)]) {
     let mut remove = None;
     let mut swap = None;
     let count = list.len();
@@ -380,7 +397,7 @@ fn effects(ui: &mut Ui, list: &mut Vec<Effect>, salt: (&str, u64)) {
                     });
                 });
             })
-            .body(|ui| params(ui, &mut fx.kind));
+            .body(|ui| params(ui, &mut fx.kind, keys));
     }
     if let Some(i) = remove {
         list.remove(i);
@@ -435,7 +452,20 @@ fn choice<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]
         });
 }
 
-fn params(ui: &mut Ui, kind: &mut EffectKind) {
+/// Which track a compressor listens to: its own input, or one of `keys`.
+fn sidechain_choice(ui: &mut Ui, sidechain: &mut Option<Id>, keys: &[(Id, String)]) {
+    let mut options: Vec<(Option<Id>, &str)> = vec![(None, "Own input")];
+    options.extend(keys.iter().map(|(id, name)| (Some(*id), name.as_str())));
+    ui.vertical(|ui| {
+        ui.label(RichText::new("Sidechain").small().color(theme::TEXT_DIM))
+            .on_hover_text(
+                "The track whose sound drives the compressor, to duck under a kick. A muted track still works.",
+            );
+        choice(ui, sidechain, &options);
+    });
+}
+
+fn params(ui: &mut Ui, kind: &mut EffectKind, keys: &[(Id, String)]) {
     let db = |v: f32| format!("{v:+.1} dB");
     let pct = |v: f32| format!("{:.0}%", v * 100.0);
     let ms = |v: f32| format!("{v:.0} ms");
@@ -466,12 +496,14 @@ fn params(ui: &mut Ui, kind: &mut EffectKind) {
             attack_ms,
             release_ms,
             makeup_db,
+            sidechain,
         } => {
             widgets::knob(ui, threshold_db, -60.0..=0.0, -18.0, "Thresh", db);
             widgets::knob(ui, ratio, 1.0..=20.0, 4.0, "Ratio", |v| format!("{v:.1}:1"));
             widgets::knob(ui, attack_ms, 0.1..=100.0, 10.0, "Attack", ms);
             widgets::knob(ui, release_ms, 10.0..=1000.0, 120.0, "Release", ms);
             widgets::knob(ui, makeup_db, 0.0..=24.0, 0.0, "Makeup", db);
+            sidechain_choice(ui, sidechain, keys);
         }
         EffectKind::Delay {
             time_ms,
@@ -499,6 +531,7 @@ fn params(ui: &mut Ui, kind: &mut EffectKind) {
             attack_ms,
             release_ms,
             makeup_db,
+            sidechain,
         } => {
             log_knob(ui, low_hz, 40.0..=1000.0, 200.0, "Low/Mid");
             log_knob(ui, high_hz, 500.0..=16000.0, 3000.0, "Mid/High");
@@ -509,6 +542,7 @@ fn params(ui: &mut Ui, kind: &mut EffectKind) {
             widgets::knob(ui, attack_ms, 0.1..=100.0, 20.0, "Attack", ms);
             widgets::knob(ui, release_ms, 10.0..=1000.0, 200.0, "Release", ms);
             widgets::knob(ui, makeup_db, 0.0..=12.0, 0.0, "Makeup", db);
+            sidechain_choice(ui, sidechain, keys);
         }
         EffectKind::StereoWidth { width } => {
             widgets::knob(ui, width, 0.0..=2.0, 1.0, "Width", pct);

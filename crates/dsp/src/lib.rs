@@ -18,7 +18,7 @@ use audio3ditor_types::{
     ClickSound, ClipKind, Frozen, Id, MidiClip, PluginEngine, Project, Track, TrackKind, db_to_gain,
 };
 
-use effects::{Biquad, Chain, Clock, FilterType, Reverb};
+use effects::{Biquad, Chain, Clock, FilterType, Keys, Reverb};
 pub use loudness::{Loudness, LoudnessReading};
 
 pub const MAX_BLOCK: usize = 512;
@@ -171,6 +171,9 @@ pub struct Engine {
     mix_r: Vec<f32>,
     /// The watched track's sound this block, in mono.
     watched: Vec<f32>,
+    /// The sound this block of each track a compressor listens to, after its effects and before
+    /// its fader.
+    keys: Vec<(Id, Vec<f32>, Vec<f32>)>,
     peaks: Vec<(Id, [f32; 2])>,
     limit: bool,
 }
@@ -188,6 +191,7 @@ impl Engine {
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
             watched: vec![0.0; MAX_BLOCK],
+            keys: Vec::new(),
             peaks: Vec::new(),
             limit: true,
         }
@@ -207,6 +211,7 @@ impl Engine {
     pub fn reset(&mut self) {
         self.tracks.clear();
         self.buses.clear();
+        self.keys.clear();
         self.master = Chain::default();
         self.loudness = Loudness::new(self.sample_rate as u32);
     }
@@ -260,14 +265,29 @@ impl Engine {
             seconds: t0,
             beats_per_second: project.bpm / 60.0,
         };
+        // Silence until their tracks play this block, which is also what a loop hears.
+        let sources = project.sidechain_keys();
+        self.keys.retain(|(id, ..)| sources.contains(id));
+        for &id in &sources {
+            if !self.keys.iter().any(|(k, ..)| *k == id) {
+                self.keys.push((id, vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK]));
+            }
+        }
+        for (_, l, r) in &mut self.keys {
+            l[..n].fill(0.0);
+            r[..n].fill(0.0);
+        }
 
-        for track in &project.tracks {
+        // Tracks that others listen to come first.
+        for index in project.mix_order() {
+            let track = &project.tracks[index];
             let state = self.tracks.entry(track.id).or_default();
             let (l, r) = (&mut self.track_l[..n], &mut self.track_r[..n]);
             l.fill(0.0);
             r.fill(0.0);
             let audible = !track.mute && (!any_solo || track.solo);
-            if !audible {
+            let key = sources.contains(&track.id);
+            if !audible && !key {
                 self.peaks.push((track.id, [0.0; 2]));
                 continue;
             }
@@ -278,7 +298,20 @@ impl Engine {
                 if track.kind == TrackKind::Instrument {
                     instrument_post(track, state, srf, l, r);
                 }
-                state.chain.process(&track.effects, l, r, srf, clock);
+                state
+                    .chain
+                    .process(&track.effects, l, r, srf, clock, Keys(&self.keys));
+            }
+            if key {
+                if let Some((_, kl, kr)) = self.keys.iter_mut().find(|(id, ..)| *id == track.id) {
+                    kl[..n].copy_from_slice(l);
+                    kr[..n].copy_from_slice(r);
+                }
+            }
+            if !audible {
+                // Heard only by the compressors listening to it.
+                self.peaks.push((track.id, [0.0; 2]));
+                continue;
             }
             let (gl, gr) = pan_gains(db_to_gain(track.volume_db), track.pan);
             for send in &track.sends {
@@ -322,7 +355,9 @@ impl Engine {
                 continue;
             }
             let (l, r) = (&mut state.l[..n], &mut state.r[..n]);
-            state.chain.process(&bus.effects, l, r, srf, clock);
+            state
+                .chain
+                .process(&bus.effects, l, r, srf, clock, Keys(&self.keys));
             let (gl, gr) = pan_gains(db_to_gain(bus.volume_db), bus.pan);
             let mut peak = [0.0f32; 2];
             for i in 0..n {
@@ -341,6 +376,7 @@ impl Engine {
             &mut self.mix_r[..n],
             srf,
             clock,
+            Keys(&self.keys),
         );
         let gain = db_to_gain(project.master.volume_db);
         for x in self.mix_l[..n].iter_mut().chain(&mut self.mix_r[..n]) {
@@ -679,7 +715,8 @@ mod tests {
     use std::sync::Arc;
 
     use audio3ditor_types::{
-        AudioClip, AudioData, Clip, DrumKit, DrumPad, DrumSound, FadeCurve, Guitar, Note, Source,
+        AudioClip, AudioData, Clip, DrumKit, DrumPad, DrumSound, Effect, EffectKind, FadeCurve, Guitar, Note,
+        Source,
     };
 
     use audio3ditor_types::gain_to_db;
@@ -759,6 +796,90 @@ mod tests {
         let (mut l, mut r) = (vec![0.0; frames], vec![0.0; frames]);
         e.render(p, start, &mut l, &mut r, None);
         (l, r)
+    }
+
+    /// Adds an audio track playing `level` from `start` beats for `secs` seconds, at 1 kHz.
+    fn dc_track(p: &mut Project, level: f32, start: f64, secs: f64) -> Id {
+        let track = p.add_track(TrackKind::Audio);
+        let source = p.alloc_id();
+        let frames = (secs * 1000.0) as usize;
+        p.sources.insert(
+            source,
+            Source {
+                id: source,
+                name: "dc".into(),
+                data: Arc::new(AudioData {
+                    sample_rate: 1000,
+                    channels: vec![vec![level; frames]],
+                }),
+            },
+        );
+        let clip = p.alloc_id();
+        p.track_mut(track).unwrap().clips.push(Clip {
+            id: clip,
+            name: "dc".into(),
+            start,
+            kind: ClipKind::Audio(AudioClip {
+                source,
+                offset: 0.0,
+                length: secs,
+                gain_db: 0.0,
+                fade_in: 0.0,
+                fade_out: 0.0,
+                fade_curve: FadeCurve::default(),
+            }),
+        });
+        track
+    }
+
+    fn ducker(sidechain: Option<Id>) -> Effect {
+        Effect {
+            enabled: true,
+            kind: EffectKind::Compressor {
+                threshold_db: -20.0,
+                ratio: 10.0,
+                attack_ms: 0.1,
+                release_ms: 20.0,
+                makeup_db: 0.0,
+                sidechain,
+            },
+        }
+    }
+
+    #[test]
+    fn a_sidechained_bass_ducks_under_the_kick() {
+        let mut p = Project::default();
+        // The bass comes first, so the kick it listens to has to be mixed before it.
+        let bass = dc_track(&mut p, 0.25, 0.0, 3.0);
+        let kick = dc_track(&mut p, 1.0, 2.0, 0.2);
+        p.track_mut(kick).unwrap().mute = true;
+        p.track_mut(bass).unwrap().effects.push(ducker(Some(kick)));
+        let (l, _) = render(&p, 0.0, 2000);
+        assert!(
+            (l[500] - 0.25).abs() < 1e-3,
+            "untouched between kicks: {}",
+            l[500]
+        );
+        assert!(l[1100] < 0.04, "ducked under the kick: {}", l[1100]);
+        assert!((l[1600] - 0.25).abs() < 1e-3, "back after it: {}", l[1600]);
+
+        // Listening to itself, the bass is compressed all the time.
+        p.track_mut(bass).unwrap().effects[0] = ducker(None);
+        let (l, _) = render(&p, 0.0, 2000);
+        assert!((l[500] - 0.109).abs() < 0.005, "7.2 dB down: {}", l[500]);
+
+        // A sidechain loop, or a track that no longer exists, still renders.
+        p.track_mut(bass).unwrap().effects[0] = ducker(Some(kick));
+        p.track_mut(kick).unwrap().effects.push(ducker(Some(bass)));
+        p.track_mut(kick).unwrap().mute = false;
+        let (l, _) = render(&p, 0.0, 2000);
+        assert!(l.iter().all(|x| x.is_finite()));
+        p.track_mut(bass).unwrap().effects[0] = ducker(Some(999));
+        let (l, _) = render(&p, 0.0, 2000);
+        assert!(
+            (l[500] - 0.109).abs() < 0.005,
+            "a missing key falls back to the bass itself"
+        );
     }
 
     #[test]
