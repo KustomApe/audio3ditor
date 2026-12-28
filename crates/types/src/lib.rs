@@ -1272,24 +1272,44 @@ impl AutomationLane {
     }
 }
 
-impl Track {
-    /// The lane of `param`, if the track has one.
-    pub fn lane(&self, param: AutomationParam) -> Option<&AutomationLane> {
-        self.automation.iter().find(|l| l.param == param)
+/// What a group of automation lanes belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Strip {
+    Track(Id),
+    Bus(Id),
+    Master,
+}
+
+/// A mixer strip whose fader, pan and effect settings automation can move: a track, a bus or the
+/// master.
+pub trait Automatable {
+    fn automation(&self) -> &[AutomationLane];
+    fn automation_mut(&mut self) -> &mut Vec<AutomationLane>;
+    fn chain(&self) -> &[Effect];
+    fn chain_mut(&mut self) -> &mut Vec<Effect>;
+    /// The fader's or pan knob's value; `None` for one the strip doesn't have, as the master has
+    /// no pan.
+    fn control(&self, param: AutomationParam) -> Option<f32>;
+
+    /// The lane of `param`, if the strip has one.
+    fn lane(&self, param: AutomationParam) -> Option<&AutomationLane> {
+        self.automation().iter().find(|l| l.param == param)
     }
 
-    /// What `param` is on this track; `None` for an effect setting it doesn't have.
-    pub fn spec(&self, param: AutomationParam) -> Option<ParamSpec> {
-        param.spec(&self.effects)
+    /// What `param` is on this strip; `None` for a setting it doesn't have.
+    fn spec(&self, param: AutomationParam) -> Option<ParamSpec> {
+        if param.effect_slot().is_none() {
+            self.control(param)?;
+        }
+        param.spec(self.chain())
     }
 
     /// The value of `param` at `beat`: the automation's when its lane has points, otherwise the
     /// fader's, pan knob's or effect's own.
-    pub fn automated(&self, param: AutomationParam, beat: f64) -> f32 {
+    fn automated(&self, param: AutomationParam, beat: f64) -> f32 {
         let lane = self.lane(param).filter(|l| !l.points.is_empty());
         if let Some(lane) = lane {
-            let log = matches!(param, AutomationParam::Effect { .. })
-                && self.spec(param).is_some_and(|s| s.unit == Unit::Hz);
+            let log = param.effect_slot().is_some() && self.spec(param).is_some_and(|s| s.unit == Unit::Hz);
             if let Some(v) = if log {
                 lane.value_at_log(beat)
             } else {
@@ -1299,20 +1319,19 @@ impl Track {
             }
         }
         match param {
-            AutomationParam::Volume => self.volume_db,
-            AutomationParam::Pan => self.pan,
             AutomationParam::Effect { slot, param } => self
-                .effects
+                .chain()
                 .get(slot as usize)
                 .and_then(|e| e.kind.param(param as usize))
                 .unwrap_or(0.0),
+            _ => self.control(param).unwrap_or(0.0),
         }
     }
 
     /// Writes the effects' settings at `beat` into `out`, a copy of the chain, where automation
     /// moves them.
-    pub fn automate_effects(&self, beat: f64, out: &mut [Effect]) {
-        for lane in self.automation.iter().filter(|l| !l.points.is_empty()) {
+    fn automate_effects(&self, beat: f64, out: &mut [Effect]) {
+        for lane in self.automation().iter().filter(|l| !l.points.is_empty()) {
             if let AutomationParam::Effect { slot, param } = lane.param {
                 let v = self.automated(lane.param, beat);
                 if let Some(e) = out.get_mut(slot as usize) {
@@ -1323,15 +1342,15 @@ impl Track {
     }
 
     /// Removes effect `slot`, with the automation of its settings; later effects' lanes move up.
-    pub fn remove_effect(&mut self, slot: usize) {
-        if slot >= self.effects.len() {
+    fn remove_effect(&mut self, slot: usize) {
+        if slot >= self.chain().len() {
             return;
         }
-        self.effects.remove(slot);
+        self.chain_mut().remove(slot);
         let slot = slot as u16;
-        self.automation
-            .retain(|l| !matches!(l.param, AutomationParam::Effect { slot: s, .. } if s == slot));
-        for lane in &mut self.automation {
+        let lanes = self.automation_mut();
+        lanes.retain(|l| !matches!(l.param, AutomationParam::Effect { slot: s, .. } if s == slot));
+        for lane in lanes {
             if let AutomationParam::Effect { slot: s, .. } = &mut lane.param {
                 if *s > slot {
                     *s -= 1;
@@ -1341,13 +1360,13 @@ impl Track {
     }
 
     /// Swaps effects `a` and `b`, and their settings' automation with them.
-    pub fn swap_effects(&mut self, a: usize, b: usize) {
-        if a >= self.effects.len() || b >= self.effects.len() {
+    fn swap_effects(&mut self, a: usize, b: usize) {
+        if a >= self.chain().len() || b >= self.chain().len() {
             return;
         }
-        self.effects.swap(a, b);
+        self.chain_mut().swap(a, b);
         let (a, b) = (a as u16, b as u16);
-        for lane in &mut self.automation {
+        for lane in self.automation_mut() {
             if let AutomationParam::Effect { slot, .. } = &mut lane.param {
                 if *slot == a {
                     *slot = b;
@@ -1359,15 +1378,87 @@ impl Track {
     }
 
     /// Whether any effect setting follows automation.
-    pub fn automates_effects(&self) -> bool {
-        self.automation
+    fn automates_effects(&self) -> bool {
+        self.automation()
             .iter()
-            .any(|l| matches!(l.param, AutomationParam::Effect { .. }) && !l.points.is_empty())
+            .any(|l| l.param.effect_slot().is_some() && !l.points.is_empty())
     }
 
     /// Whether `param` follows automation rather than its control.
-    pub fn is_automated(&self, param: AutomationParam) -> bool {
+    fn is_automated(&self, param: AutomationParam) -> bool {
         self.lane(param).is_some_and(|l| !l.points.is_empty())
+    }
+
+    /// Whether effect `slot` has a setting that follows automation.
+    fn automates_effect(&self, slot: usize) -> bool {
+        self.automation()
+            .iter()
+            .any(|l| !l.points.is_empty() && l.param.effect_slot() == Some(slot))
+    }
+}
+
+impl Automatable for Track {
+    fn automation(&self) -> &[AutomationLane] {
+        &self.automation
+    }
+    fn automation_mut(&mut self) -> &mut Vec<AutomationLane> {
+        &mut self.automation
+    }
+    fn chain(&self) -> &[Effect] {
+        &self.effects
+    }
+    fn chain_mut(&mut self) -> &mut Vec<Effect> {
+        &mut self.effects
+    }
+    fn control(&self, param: AutomationParam) -> Option<f32> {
+        match param {
+            AutomationParam::Volume => Some(self.volume_db),
+            AutomationParam::Pan => Some(self.pan),
+            AutomationParam::Effect { .. } => None,
+        }
+    }
+}
+
+impl Automatable for Bus {
+    fn automation(&self) -> &[AutomationLane] {
+        &self.automation
+    }
+    fn automation_mut(&mut self) -> &mut Vec<AutomationLane> {
+        &mut self.automation
+    }
+    fn chain(&self) -> &[Effect] {
+        &self.effects
+    }
+    fn chain_mut(&mut self) -> &mut Vec<Effect> {
+        &mut self.effects
+    }
+    fn control(&self, param: AutomationParam) -> Option<f32> {
+        match param {
+            AutomationParam::Volume => Some(self.volume_db),
+            AutomationParam::Pan => Some(self.pan),
+            AutomationParam::Effect { .. } => None,
+        }
+    }
+}
+
+impl Automatable for Master {
+    fn automation(&self) -> &[AutomationLane] {
+        &self.automation
+    }
+    fn automation_mut(&mut self) -> &mut Vec<AutomationLane> {
+        &mut self.automation
+    }
+    fn chain(&self) -> &[Effect] {
+        &self.effects
+    }
+    fn chain_mut(&mut self) -> &mut Vec<Effect> {
+        &mut self.effects
+    }
+    fn control(&self, param: AutomationParam) -> Option<f32> {
+        match param {
+            AutomationParam::Volume => Some(self.volume_db),
+            _ => None,
+        }
     }
 }
 
@@ -1412,12 +1503,18 @@ pub struct Bus {
     pub pan: f32,
     pub mute: bool,
     pub effects: Vec<Effect>,
+    /// Lanes that move the bus's volume, pan or effect settings over time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automation: Vec<AutomationLane>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Master {
     pub volume_db: f32,
     pub effects: Vec<Effect>,
+    /// Lanes that move the master's volume or effect settings over time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automation: Vec<AutomationLane>,
 }
 
 impl Default for Master {
@@ -1425,6 +1522,7 @@ impl Default for Master {
         Self {
             volume_db: 0.0,
             effects: Vec::new(),
+            automation: Vec::new(),
         }
     }
 }
@@ -1767,8 +1865,43 @@ impl Project {
             pan: 0.0,
             mute: false,
             effects,
+            automation: Vec::new(),
         });
         id
+    }
+
+    /// The strip `strip`, if it still exists.
+    pub fn strip(&self, strip: Strip) -> Option<&dyn Automatable> {
+        match strip {
+            Strip::Track(id) => self.track(id).map(|t| t as &dyn Automatable),
+            Strip::Bus(id) => self
+                .buses
+                .iter()
+                .find(|b| b.id == id)
+                .map(|b| b as &dyn Automatable),
+            Strip::Master => Some(&self.master),
+        }
+    }
+
+    pub fn strip_mut(&mut self, strip: Strip) -> Option<&mut dyn Automatable> {
+        match strip {
+            Strip::Track(id) => self.track_mut(id).map(|t| t as &mut dyn Automatable),
+            Strip::Bus(id) => self
+                .buses
+                .iter_mut()
+                .find(|b| b.id == id)
+                .map(|b| b as &mut dyn Automatable),
+            Strip::Master => Some(&mut self.master),
+        }
+    }
+
+    /// Every automation lane of every track, bus and the master.
+    pub fn lanes_mut(&mut self) -> impl Iterator<Item = &mut AutomationLane> {
+        self.tracks
+            .iter_mut()
+            .flat_map(|t| &mut t.automation)
+            .chain(self.buses.iter_mut().flat_map(|b| &mut b.automation))
+            .chain(&mut self.master.automation)
     }
 
     /// Removes bus `id` and every send to it.

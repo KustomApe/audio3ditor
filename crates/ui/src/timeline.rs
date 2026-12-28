@@ -3,7 +3,8 @@
 use audio3ditor_core::edit;
 use audio3ditor_core::io::MidiScope;
 use audio3ditor_types::{
-    AutomationParam, ClipKind, FadeCurve, Id, MAX_BPM, MIN_BPM, Project, TRACK_COLORS, TrackKind, db_to_gain,
+    Automatable, AutomationParam, ClipKind, FadeCurve, Id, MAX_BPM, MIN_BPM, Project, Strip, TRACK_COLORS,
+    TrackKind, db_to_gain,
 };
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
@@ -97,6 +98,12 @@ impl Geometry {
 
     pub(crate) fn beat(&self, x: f32) -> f64 {
         self.scroll_beats + (x - self.lanes.left()) as f64 / self.ppb as f64
+    }
+
+    /// Where the last track ends on screen, which is where the buses' and the master's lanes
+    /// begin.
+    pub(crate) fn end_of_tracks(&self) -> f32 {
+        self.lanes.top() - self.scroll_y + self.tops.last().copied().unwrap_or(0.0)
     }
 
     /// Where track `i`'s automation lanes are: under its clips, to the bottom of the track.
@@ -244,7 +251,8 @@ fn scroll_and_zoom(app: &mut App, ui: &Ui, geo: &Geometry, full: Rect) {
             (app.view.scroll_beats - scroll.x as f64 / app.view.px_per_beat as f64).max(0.0);
     }
     if scroll.y != 0.0 {
-        let content = geo.tops.last().copied().unwrap_or(0.0) + 120.0;
+        let content =
+            geo.tops.last().copied().unwrap_or(0.0) + automation::others_height(&app.session.project) + 120.0;
         let max = (content - geo.lanes.height()).max(0.0);
         app.view.scroll_y = (app.view.scroll_y - scroll.y).clamp(0.0, max);
     }
@@ -1256,7 +1264,7 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                 freeze = Some(track.id);
                 ui.close_menu();
             }
-            if let Some(toggle) = automation::track_menu(ui, track) {
+            if let Some(toggle) = automation::menu(ui, &*track) {
                 show_lane = Some((track.id, toggle));
             }
             if track.kind == TrackKind::Instrument && ui.button("Export Track as MIDI…").clicked() {
@@ -1419,7 +1427,7 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
         app.toggle_freeze(id);
     }
     if let Some((id, (param, shown))) = show_lane {
-        edit::show_automation(&mut app.session.project, id, param, shown);
+        edit::show_automation(&mut app.session.project, Strip::Track(id), param, shown);
     }
     if let Some(id) = export {
         app.selected_track = Some(id);
