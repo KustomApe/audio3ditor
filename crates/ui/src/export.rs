@@ -146,7 +146,7 @@ fn start(app: &mut App) {
             .save_file()
     };
     let clip_span = match app.export.what {
-        What::Clip(id) => p.clip(id).map(|c| (c.start, c.end(p.bpm))),
+        What::Clip(id) => p.clip(id).map(|c| (c.start, c.end(&p.tempo()))),
         _ => None,
     };
     let (start_beats, end_beats) = clip_span.unwrap_or((options.start, options.end));

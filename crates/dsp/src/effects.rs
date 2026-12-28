@@ -258,6 +258,9 @@ pub fn eq_response_db(bands: &[EqBand], hz: f32, sample_rate: f32) -> f32 {
 pub struct Clock {
     /// The time of the block's first frame, in seconds.
     pub seconds: f64,
+    /// Where the block's first frame is in the song, in beats.
+    pub beats: f64,
+    /// The tempo at the block's first frame.
     pub beats_per_second: f64,
 }
 
@@ -265,6 +268,7 @@ impl Default for Clock {
     fn default() -> Self {
         Self {
             seconds: 0.0,
+            beats: 0.0,
             beats_per_second: 2.0,
         }
     }
@@ -274,6 +278,11 @@ impl Clock {
     /// The time of frame `i` of the block, in seconds.
     fn at(&self, i: usize, sample_rate: f32) -> f64 {
         self.seconds + i as f64 / sample_rate as f64
+    }
+
+    /// The beat of frame `i` of the block.
+    fn beat_at(&self, i: usize, sample_rate: f32) -> f64 {
+        self.beats + i as f64 / sample_rate as f64 * self.beats_per_second
     }
 }
 
@@ -865,13 +874,16 @@ impl EffectState {
                 },
             ) => {
                 let depth = depth.clamp(0.0, 1.0);
-                let cycles_per_second = if sync {
-                    clock.beats_per_second / beats.max(1.0 / 64.0) as f64
-                } else {
-                    rate_hz.max(0.0) as f64
-                };
+                // Synced to the beat, so it keeps in step across tempo changes.
+                let beats = beats.max(1.0 / 64.0) as f64;
+                let rate = rate_hz.max(0.0) as f64;
                 for (i, (a, b)) in l.iter_mut().zip(r.iter_mut()).enumerate() {
-                    let lfo = shape.at(clock.at(i, sample_rate) * cycles_per_second);
+                    let phase = if sync {
+                        clock.beat_at(i, sample_rate) / beats
+                    } else {
+                        clock.at(i, sample_rate) * rate
+                    };
+                    let lfo = shape.at(phase);
                     if pan {
                         // Right at the top of the LFO, left at the bottom.
                         let p = depth * lfo;
@@ -1277,8 +1289,9 @@ mod tests {
                 pan: false,
             },
         }];
-        let clock = |seconds| Clock {
+        let clock = |seconds: f64| Clock {
             seconds,
+            beats: seconds * 2.0,
             beats_per_second: 2.0,
         };
         let mut whole = vec![1.0; 9600];

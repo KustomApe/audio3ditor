@@ -361,7 +361,7 @@ fn hz(v: f32) -> String {
 }
 
 fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
-    let bpm = app.session.project.bpm;
+    let tempo = app.session.project.tempo();
     let playhead = app.position_beats();
     let mut action = None;
     {
@@ -424,7 +424,8 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
             if ui.button("Reverse").clicked() {
                 action = Some(1);
             }
-            let can_split = playhead > start && playhead < start + a.length * bpm / 60.0;
+            let can_split =
+                playhead > start && tempo.beats_to_secs(playhead) < tempo.beats_to_secs(start) + a.length;
             if ui
                 .add_enabled(can_split, egui::Button::new("Split at Playhead"))
                 .clicked()
@@ -495,7 +496,7 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
         let line = timeline::fade_line(rect, rect.right() - w, w, a.fade_curve, false);
         painter.add(egui::Shape::line(line, fade));
     }
-    let local = (app.position_beats() - clip.start) * 60.0 / p.bpm;
+    let local = p.beats_to_secs(app.position_beats()) - p.beats_to_secs(clip.start);
     if local >= 0.0 && local <= a.length {
         let x = rect.left() + (local / secs_per_px) as f32;
         painter.line_segment(
@@ -617,8 +618,9 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
         match tool {
             Tool::Humanize => {
                 let t = &app.piano.tools;
-                // Milliseconds to beats at the current tempo.
-                let timing = t.humanize_ms as f64 / 1000.0 * p.bpm / 60.0;
+                // Milliseconds to beats at the clip's tempo.
+                let at = p.clip(clip_id).map_or(0.0, |c| c.start);
+                let timing = t.humanize_ms as f64 / 1000.0 * p.bpm_at(at) / 60.0;
                 let seed = ui.input(|i| i.time.to_bits());
                 edit::humanize_notes(p, clip_id, &only, timing, t.humanize_velocity, seed);
             }

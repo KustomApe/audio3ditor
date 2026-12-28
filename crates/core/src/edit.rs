@@ -84,13 +84,14 @@ pub fn delete_clip(project: &mut Project, clip: Id) -> bool {
 
 /// Splits `clip` at `at` beats on the timeline; returns the right-hand clip.
 pub fn split_clip(project: &mut Project, clip: Id, at: f64) -> Option<Id> {
-    let bpm = project.bpm;
+    let tempo = project.tempo();
     let (t, c) = project.find_clip(clip)?;
     let original = &project.tracks[t].clips[c];
-    if at <= original.start + 1e-9 || at >= original.end(bpm) - 1e-9 {
+    if at <= original.start + 1e-9 || at >= original.end(&tempo) - 1e-9 {
         return None;
     }
     let cut = at - original.start;
+    let secs = tempo.beats_to_secs(at) - tempo.beats_to_secs(original.start);
     let mut right = original.clone();
     let id = project.alloc_id();
     right.id = id;
@@ -98,7 +99,6 @@ pub fn split_clip(project: &mut Project, clip: Id, at: f64) -> Option<Id> {
     let left = &mut project.tracks[t].clips[c];
     match (&mut left.kind, &mut right.kind) {
         (ClipKind::Audio(l), ClipKind::Audio(r)) => {
-            let secs = cut * 60.0 / bpm;
             r.offset = l.offset + secs;
             r.length = l.length - secs;
             l.length = secs;
@@ -130,12 +130,12 @@ pub fn split_clip(project: &mut Project, clip: Id, at: f64) -> Option<Id> {
 
 /// The clips that start before `at` and end after it, on every track.
 fn clips_across(project: &Project, at: f64) -> Vec<Id> {
-    let bpm = project.bpm;
+    let tempo = project.tempo();
     project
         .tracks
         .iter()
         .flat_map(|t| &t.clips)
-        .filter(|c| c.start < at - 1e-9 && c.end(bpm) > at + 1e-9)
+        .filter(|c| c.start < at - 1e-9 && c.end(&tempo) > at + 1e-9)
         .map(|c| c.id)
         .collect()
 }
@@ -190,6 +190,11 @@ pub fn insert_time(project: &mut Project, at: f64, beats: f64) {
     for lane in project.tracks.iter_mut().flat_map(|t| &mut t.automation) {
         insert_automation_time(lane, at, beats);
     }
+    for c in &mut project.tempo_changes {
+        if c.beat >= at - 1e-9 {
+            c.beat += beats;
+        }
+    }
     let l = &mut project.looping;
     if l.start >= at {
         l.start += beats;
@@ -212,13 +217,13 @@ pub fn delete_time(project: &mut Project, start: f64, end: f64) {
             split_clip(project, id, at);
         }
     }
-    let bpm = project.bpm;
+    let tempo = project.tempo();
     let gap = end - start;
     frozen_follow(project, start, end, -gap);
     for track in &mut project.tracks {
         track
             .clips
-            .retain(|c| !(c.start >= start - 1e-9 && c.end(bpm) <= end + 1e-9));
+            .retain(|c| !(c.start >= start - 1e-9 && c.end(&tempo) <= end + 1e-9));
         for clip in &mut track.clips {
             if clip.start >= end - 1e-9 {
                 clip.start -= gap;
@@ -241,6 +246,26 @@ pub fn delete_time(project: &mut Project, start: f64, end: f64) {
     for lane in project.tracks.iter_mut().flat_map(|t| &mut t.automation) {
         delete_automation_time(lane, start, end);
     }
+    // What follows the span keeps its tempo: the one in force at its end starts where it began.
+    let after = project.bpm_at(end);
+    let changed = project
+        .tempo_changes
+        .iter()
+        .any(|c| c.beat >= start - 1e-9 && c.beat < end - 1e-9);
+    project
+        .tempo_changes
+        .retain(|c| c.beat < start - 1e-9 || c.beat >= end - 1e-9);
+    for c in &mut project.tempo_changes {
+        if c.beat >= end - 1e-9 {
+            c.beat -= gap;
+        }
+    }
+    if changed {
+        project.set_tempo(start, after);
+    }
+    project
+        .tempo_changes
+        .dedup_by(|later, earlier| (later.beat - earlier.beat).abs() < 1e-9);
     // A position in the removed span goes to its start; one after it moves earlier.
     let shift = |b: f64| if b >= end { b - gap } else { b.min(start) };
     let l = &mut project.looping;
@@ -401,10 +426,10 @@ pub fn clear_automation(project: &mut Project, track: Id, param: AutomationParam
 
 /// Copies `clip` to the space right after it.
 pub fn duplicate_clip(project: &mut Project, clip: Id) -> Option<Id> {
-    let bpm = project.bpm;
+    let tempo = project.tempo();
     let (t, c) = project.find_clip(clip)?;
     let mut copy = project.tracks[t].clips[c].clone();
-    copy.start = copy.end(bpm);
+    copy.start = copy.end(&tempo);
     let id = project.alloc_id();
     copy.id = id;
     project.tracks[t].clips.push(copy);
@@ -508,13 +533,13 @@ pub fn place_clips(project: &mut Project, origins: &[ClipOrigin], beats: f64, tr
 /// The beats a dragged clip edge can snap to: where every clip other than `moving` starts and ends,
 /// the markers, and the loop region's ends when it has any length.
 pub fn snap_targets(project: &Project, moving: &[Id]) -> Vec<f64> {
-    let bpm = project.bpm;
+    let tempo = project.tempo();
     let mut targets: Vec<f64> = project
         .tracks
         .iter()
         .flat_map(|t| &t.clips)
         .filter(|c| !moving.contains(&c.id))
-        .flat_map(|c| [c.start, c.end(bpm)])
+        .flat_map(|c| [c.start, c.end(&tempo)])
         .chain(project.markers.iter().map(|m| m.beat))
         .collect();
     let l = project.looping;
@@ -536,20 +561,23 @@ pub fn snap_to_targets(edges: &[f64], targets: &[f64], tolerance: f64) -> Option
 
 /// The span from the start of the earliest of `clips` to the end of the latest, in beats.
 pub fn clips_span(project: &Project, clips: &[Id]) -> Option<(f64, f64)> {
-    let bpm = project.bpm;
+    let tempo = project.tempo();
     let found: Vec<&Clip> = clips.iter().filter_map(|&id| project.clip(id)).collect();
     let start = found.iter().map(|c| c.start).reduce(f64::min)?;
-    let end = found.iter().map(|c| c.end(bpm)).reduce(f64::max)?;
+    let end = found.iter().map(|c| c.end(&tempo)).reduce(f64::max)?;
     (end > start).then_some((start, end))
 }
 
 /// Copies `clips` together to the space right after the last of them ends, each on its own track.
 /// Returns the copies.
 pub fn duplicate_clips(project: &mut Project, clips: &[Id]) -> Vec<Id> {
-    let bpm = project.bpm;
+    let tempo = project.tempo();
     let found: Vec<&Clip> = clips.iter().filter_map(|&id| project.clip(id)).collect();
     let start = found.iter().map(|c| c.start).fold(f64::INFINITY, f64::min);
-    let end = found.iter().map(|c| c.end(bpm)).fold(f64::NEG_INFINITY, f64::max);
+    let end = found
+        .iter()
+        .map(|c| c.end(&tempo))
+        .fold(f64::NEG_INFINITY, f64::max);
     if found.is_empty() {
         return Vec::new();
     }
@@ -605,19 +633,19 @@ pub fn paste_clips(project: &mut Project, clips: &[(Clip, Id)], at: f64, onto: O
 
 /// Moves the clip's left edge to `start` beats, keeping its content in place on the timeline.
 pub fn trim_start(project: &mut Project, clip: Id, start: f64) {
-    let bpm = project.bpm;
+    let tempo = project.tempo();
     let Some(clip) = project.clip_mut(clip) else {
         return;
     };
-    let end = clip.end(bpm);
+    let end = clip.end(&tempo);
     let mut start = start.min(end - MIN_CLIP_BEATS).max(0.0);
     let delta = start - clip.start;
     match &mut clip.kind {
         ClipKind::Audio(a) => {
-            let mut secs = delta * 60.0 / bpm;
+            let mut secs = tempo.beats_to_secs(start) - tempo.beats_to_secs(clip.start);
             if a.offset + secs < 0.0 {
                 secs = -a.offset;
-                start = clip.start + secs * bpm / 60.0;
+                start = tempo.secs_to_beats(tempo.beats_to_secs(clip.start) + secs);
             }
             a.offset += secs;
             a.length -= secs;
@@ -641,7 +669,7 @@ pub fn trim_start(project: &mut Project, clip: Id, start: f64) {
 
 /// Moves the clip's right edge to `end` beats. Audio clips stop at the end of their source.
 pub fn trim_end(project: &mut Project, clip: Id, end: f64) {
-    let bpm = project.bpm;
+    let tempo = project.tempo();
     let Some((t, c)) = project.find_clip(clip) else {
         return;
     };
@@ -653,7 +681,7 @@ pub fn trim_end(project: &mut Project, clip: Id, end: f64) {
     let length = (end - clip.start).max(MIN_CLIP_BEATS);
     match &mut clip.kind {
         ClipKind::Audio(a) => {
-            let mut secs = length * 60.0 / bpm;
+            let mut secs = tempo.beats_to_secs(clip.start + length) - tempo.beats_to_secs(clip.start);
             if let Some(max) = source_len {
                 secs = secs.min(max - a.offset);
             }
@@ -1201,6 +1229,33 @@ pub fn move_marker(project: &mut Project, marker: Id, beat: f64) {
     sort_markers(project);
 }
 
+/// The beat where the tempo in force at `beat` began: the last change at or before it, or 0.
+pub fn tempo_segment(project: &Project, beat: f64) -> f64 {
+    project
+        .tempo_changes
+        .iter()
+        .take_while(|c| c.beat <= beat + 1e-9)
+        .last()
+        .map_or(0.0, |c| c.beat)
+}
+
+/// Moves tempo change `index` to `beat`, kept between the changes either side of it and after
+/// the start.
+pub fn move_tempo_change(project: &mut Project, index: usize, beat: f64) {
+    const GAP: f64 = 1.0 / 64.0;
+    let changes = &mut project.tempo_changes;
+    let earliest = index.checked_sub(1).map_or(0.0, |i| changes[i].beat) + GAP;
+    let latest = changes.get(index + 1).map_or(f64::INFINITY, |c| c.beat - GAP);
+    if let Some(c) = changes.get_mut(index) {
+        c.beat = beat.clamp(earliest, latest.max(earliest));
+    }
+}
+
+/// Deletes the tempo change on `beat`, so the tempo before it carries on.
+pub fn delete_tempo_change(project: &mut Project, beat: f64) {
+    project.tempo_changes.retain(|c| (c.beat - beat).abs() > 1e-9);
+}
+
 fn sort_markers(project: &mut Project) {
     project.markers.sort_by(|a, b| a.beat.total_cmp(&b.beat));
 }
@@ -1257,6 +1312,8 @@ pub fn prune_sources(project: &mut Project) {
 #[cfg(test)]
 mod tests {
     use audio3ditor_types::Frozen;
+
+    use audio3ditor_types::TempoChange;
 
     use super::*;
 
@@ -1660,6 +1717,90 @@ mod tests {
         // A span after the last point changes nothing.
         delete_time(&mut p, 10.0, 12.0);
         assert_eq!(points(&p, t, Volume).len(), 4);
+    }
+
+    #[test]
+    fn moves_and_deletes_tempo_changes() {
+        let mut p = Project::default();
+        p.set_tempo(4.0, 90.0);
+        p.set_tempo(8.0, 100.0);
+        assert_eq!(
+            (
+                tempo_segment(&p, 2.0),
+                tempo_segment(&p, 4.0),
+                tempo_segment(&p, 9.0)
+            ),
+            (0.0, 4.0, 8.0)
+        );
+        move_tempo_change(&mut p, 0, 12.0);
+        assert!(p.tempo_changes[0].beat < 8.0, "stays before the next");
+        move_tempo_change(&mut p, 0, -3.0);
+        assert!(p.tempo_changes[0].beat > 0.0, "stays after the start");
+        move_tempo_change(&mut p, 1, 16.0);
+        assert_eq!(p.tempo_changes[1].beat, 16.0);
+        delete_tempo_change(&mut p, 16.0);
+        assert_eq!(p.tempo_changes.len(), 1);
+        assert_eq!(p.bpm_at(20.0), 90.0);
+    }
+
+    #[test]
+    fn tempo_changes_follow_inserted_and_deleted_time() {
+        let mut p = Project::default();
+        p.set_tempo(8.0, 90.0);
+        p.set_tempo(12.0, 150.0);
+        insert_time(&mut p, 8.0, 4.0);
+        let beats: Vec<f64> = p.tempo_changes.iter().map(|c| c.beat).collect();
+        assert_eq!(beats, vec![12.0, 16.0]);
+        // Deleting across a change: what comes after keeps the tempo it had.
+        delete_time(&mut p, 10.0, 14.0);
+        assert_eq!(
+            p.tempo_changes,
+            vec![
+                TempoChange {
+                    beat: 10.0,
+                    bpm: 90.0
+                },
+                TempoChange {
+                    beat: 12.0,
+                    bpm: 150.0
+                }
+            ]
+        );
+        delete_time(&mut p, 0.0, 11.0);
+        assert_eq!(p.bpm, 90.0);
+        assert_eq!(
+            p.tempo_changes,
+            vec![TempoChange {
+                beat: 1.0,
+                bpm: 150.0
+            }]
+        );
+    }
+
+    #[test]
+    fn audio_clips_keep_their_seconds_across_a_tempo_change() {
+        let mut p = Project::default();
+        p.set_tempo(4.0, 60.0);
+        let t = p.add_track(TrackKind::Audio);
+        let data = AudioData {
+            sample_rate: 1000,
+            channels: vec![vec![0.0; 4000]],
+        };
+        let source = add_source(&mut p, "four seconds", data);
+        let clip = add_audio_clip(&mut p, t, source, 2.0).unwrap();
+        // One second (two beats) at 120, then three at 60.
+        assert_eq!(p.clip_end(p.clip(clip).unwrap()), 7.0);
+        let right = split_clip(&mut p, clip, 5.0).unwrap();
+        let len = |p: &Project, id| match &p.clip(id).unwrap().kind {
+            ClipKind::Audio(a) => (a.offset, a.length),
+            ClipKind::Midi(_) => unreachable!(),
+        };
+        assert_eq!(len(&p, clip), (0.0, 2.0));
+        assert_eq!(len(&p, right), (2.0, 2.0));
+        trim_start(&mut p, right, 6.0);
+        assert_eq!(len(&p, right), (3.0, 1.0));
+        trim_end(&mut p, clip, 3.0);
+        assert_eq!(len(&p, clip), (0.0, 0.5));
     }
 
     fn midi_project(notes: Vec<Note>) -> (Project, Id) {

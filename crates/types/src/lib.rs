@@ -16,6 +16,8 @@ pub use instrument::*;
 pub type Id = u64;
 
 pub const DEFAULT_BPM: f64 = 120.0;
+pub const MIN_BPM: f64 = 20.0;
+pub const MAX_BPM: f64 = 300.0;
 
 /// Decoded audio, one `Vec` per channel (mono or stereo), at `sample_rate`.
 #[derive(Debug, Default)]
@@ -763,16 +765,92 @@ pub struct Clip {
 }
 
 impl Clip {
-    pub fn length_beats(&self, bpm: f64) -> f64 {
+    /// How many beats the clip lasts. An audio clip lasts a number of seconds, so its length in
+    /// beats depends on the tempo where it plays.
+    pub fn length_beats(&self, tempo: &Tempo) -> f64 {
+        self.end(tempo) - self.start
+    }
+
+    /// The beat the clip ends on.
+    pub fn end(&self, tempo: &Tempo) -> f64 {
         match &self.kind {
-            ClipKind::Audio(a) => a.length * bpm / 60.0,
-            ClipKind::Midi(m) => m.length,
+            ClipKind::Audio(a) => tempo.secs_to_beats(tempo.beats_to_secs(self.start) + a.length),
+            ClipKind::Midi(m) => self.start + m.length,
+        }
+    }
+}
+
+/// A change of tempo: from `beat` on, the song plays at `bpm`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TempoChange {
+    pub beat: f64,
+    pub bpm: f64,
+}
+
+/// The tempo over the song: `bpm` from the start, then each change in turn. Every conversion
+/// between beats and seconds goes through here.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tempo {
+    pub bpm: f64,
+    /// After beat 0, in order.
+    pub changes: Vec<TempoChange>,
+}
+
+impl Tempo {
+    /// A steady tempo.
+    pub fn steady(bpm: f64) -> Self {
+        Self {
+            bpm,
+            changes: Vec::new(),
         }
     }
 
-    pub fn end(&self, bpm: f64) -> f64 {
-        self.start + self.length_beats(bpm)
+    pub fn beats_to_secs(&self, beats: f64) -> f64 {
+        beats_to_secs(self.bpm, &self.changes, beats)
     }
+
+    pub fn secs_to_beats(&self, secs: f64) -> f64 {
+        secs_to_beats(self.bpm, &self.changes, secs)
+    }
+
+    pub fn bpm_at(&self, beat: f64) -> f64 {
+        bpm_at(self.bpm, &self.changes, beat)
+    }
+}
+
+fn bpm_at(bpm: f64, changes: &[TempoChange], beat: f64) -> f64 {
+    changes
+        .iter()
+        .take_while(|c| c.beat <= beat)
+        .last()
+        .map_or(bpm, |c| c.bpm)
+}
+
+fn beats_to_secs(bpm: f64, changes: &[TempoChange], beats: f64) -> f64 {
+    let (mut secs, mut from, mut bpm) = (0.0, 0.0, bpm);
+    for c in changes {
+        if c.beat >= beats {
+            break;
+        }
+        secs += (c.beat - from) * 60.0 / bpm;
+        from = c.beat;
+        bpm = c.bpm;
+    }
+    secs + (beats - from) * 60.0 / bpm
+}
+
+fn secs_to_beats(bpm: f64, changes: &[TempoChange], secs: f64) -> f64 {
+    let (mut at, mut from, mut bpm) = (0.0, 0.0, bpm);
+    for c in changes {
+        let next = at + (c.beat - from) * 60.0 / bpm;
+        if next >= secs {
+            break;
+        }
+        at = next;
+        from = c.beat;
+        bpm = c.bpm;
+    }
+    from + (secs - at) * bpm / 60.0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1048,6 +1126,9 @@ pub struct Project {
     /// Sorted by position.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub markers: Vec<Marker>,
+    /// Where the tempo changes from `bpm`, after beat 0 and in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tempo_changes: Vec<TempoChange>,
 }
 
 impl Default for Project {
@@ -1069,6 +1150,7 @@ impl Default for Project {
             click: Metronome::default(),
             next_id: 1,
             markers: Vec::new(),
+            tempo_changes: Vec::new(),
         }
     }
 }
@@ -1091,16 +1173,54 @@ impl Project {
         id
     }
 
-    pub fn seconds_per_beat(&self) -> f64 {
-        60.0 / self.bpm
+    /// The tempo over the song.
+    pub fn tempo(&self) -> Tempo {
+        Tempo {
+            bpm: self.bpm,
+            changes: self.tempo_changes.clone(),
+        }
+    }
+
+    /// The tempo at `beat`.
+    pub fn bpm_at(&self, beat: f64) -> f64 {
+        bpm_at(self.bpm, &self.tempo_changes, beat)
     }
 
     pub fn beats_to_secs(&self, beats: f64) -> f64 {
-        beats * 60.0 / self.bpm
+        beats_to_secs(self.bpm, &self.tempo_changes, beats)
     }
 
     pub fn secs_to_beats(&self, secs: f64) -> f64 {
-        secs * self.bpm / 60.0
+        secs_to_beats(self.bpm, &self.tempo_changes, secs)
+    }
+
+    /// The beat clip `clip` ends on.
+    pub fn clip_end(&self, clip: &Clip) -> f64 {
+        match &clip.kind {
+            ClipKind::Audio(a) => self.secs_to_beats(self.beats_to_secs(clip.start) + a.length),
+            ClipKind::Midi(m) => clip.start + m.length,
+        }
+    }
+
+    /// Changes the tempo from `beat` on to `bpm`: the tempo at the start when `beat` is 0 or less,
+    /// replacing a change already on that beat.
+    pub fn set_tempo(&mut self, beat: f64, bpm: f64) {
+        let bpm = bpm.clamp(MIN_BPM, MAX_BPM);
+        if beat <= 1e-9 {
+            self.bpm = bpm;
+            return;
+        }
+        match self
+            .tempo_changes
+            .iter_mut()
+            .find(|c| (c.beat - beat).abs() < 1e-9)
+        {
+            Some(c) => c.bpm = bpm,
+            None => {
+                let i = self.tempo_changes.partition_point(|c| c.beat < beat);
+                self.tempo_changes.insert(i, TempoChange { beat, bpm });
+            }
+        }
     }
 
     pub fn track(&self, id: Id) -> Option<&Track> {
@@ -1132,7 +1252,7 @@ impl Project {
         self.tracks
             .iter()
             .flat_map(|t| t.clips.iter())
-            .map(|c| c.end(self.bpm))
+            .map(|c| self.clip_end(c))
             .fold(0.0, f64::max)
     }
 
@@ -1439,8 +1559,50 @@ mod tests {
                 fade_curve: FadeCurve::Linear,
             }),
         };
-        assert_eq!(clip.length_beats(120.0), 4.0);
-        assert_eq!(clip.end(60.0), 6.0);
+        assert_eq!(clip.length_beats(&Tempo::steady(120.0)), 4.0);
+        assert_eq!(clip.end(&Tempo::steady(60.0)), 6.0);
+        // Two seconds from beat 4: one second (two beats) at 120, then one at 60.
+        let tempo = Tempo {
+            bpm: 120.0,
+            changes: vec![TempoChange { beat: 6.0, bpm: 60.0 }],
+        };
+        assert_eq!(clip.end(&tempo), 7.0);
+    }
+
+    #[test]
+    fn a_tempo_map_converts_beats_and_seconds_both_ways() {
+        let mut p = Project {
+            bpm: 120.0,
+            ..Default::default()
+        };
+        p.set_tempo(8.0, 60.0);
+        p.set_tempo(12.0, 240.0);
+        p.set_tempo(8.0, 90.0);
+        assert_eq!(p.tempo_changes.len(), 2, "the same beat changes in place");
+        p.set_tempo(8.0, 60.0);
+        for (beats, secs) in [
+            (0.0, 0.0),
+            (4.0, 2.0),
+            (8.0, 4.0),
+            (10.0, 6.0),
+            (12.0, 8.0),
+            (16.0, 9.0),
+            (-2.0, -1.0),
+        ] {
+            assert_eq!(p.beats_to_secs(beats), secs, "{beats} beats");
+            assert_eq!(p.secs_to_beats(secs), beats, "{secs} s");
+        }
+        assert_eq!(
+            (p.bpm_at(7.9), p.bpm_at(8.0), p.bpm_at(20.0)),
+            (120.0, 60.0, 240.0)
+        );
+        p.set_tempo(0.0, 1000.0);
+        assert_eq!(p.bpm, MAX_BPM);
+        // A project saved before tempo changes loads with none.
+        let mut json = serde_json::to_value(Project::default()).unwrap();
+        json.as_object_mut().unwrap().remove("tempo_changes");
+        let old: Project = serde_json::from_value(json).unwrap();
+        assert!(old.tempo_changes.is_empty());
     }
 
     #[test]

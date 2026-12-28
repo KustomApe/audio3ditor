@@ -3,7 +3,7 @@
 use audio3ditor_core::edit;
 use audio3ditor_core::io::MidiScope;
 use audio3ditor_types::{
-    AutomationParam, ClipKind, FadeCurve, Id, Project, TRACK_COLORS, TrackKind, db_to_gain,
+    AutomationParam, ClipKind, FadeCurve, Id, MAX_BPM, MIN_BPM, Project, TRACK_COLORS, TrackKind, db_to_gain,
 };
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
@@ -13,10 +13,12 @@ use egui::{
 use crate::{App, BottomTab, automation, theme, waveform, widgets};
 
 const HEADER_W: f32 = 226.0;
-const RULER_H: f32 = 40.0;
+const RULER_H: f32 = 54.0;
 /// The band of the ruler that holds the markers, below the loop range.
 const MARKER_TOP: f32 = 12.0;
 const MARKER_H: f32 = 14.0;
+const TEMPO_TOP: f32 = 28.0;
+const TEMPO_H: f32 = 12.0;
 const EDGE: f32 = 7.0;
 const CLIP_HEADER: f32 = 15.0;
 
@@ -42,6 +44,11 @@ pub enum Drag {
     /// `grab` is how far right of the marker, in beats, the pointer took hold of it.
     Marker {
         id: Id,
+        grab: f64,
+    },
+    /// Moving tempo change `index`; `grab` as for a marker.
+    Tempo {
+        index: usize,
         grab: f64,
     },
 }
@@ -144,7 +151,7 @@ fn hit(app: &App, geo: &Geometry, pos: Pos2) -> Option<(Id, Zone)> {
     }
     let lane = geo.lane(i);
     p.tracks[i].clips.iter().rev().find_map(|c| {
-        let r = clip_rect(geo, lane, c.start, c.end(p.bpm));
+        let r = clip_rect(geo, lane, c.start, c.end(&p.tempo()));
         if !r.contains(pos) {
             return None;
         }
@@ -321,13 +328,13 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                     if let Some(grabbed) = app.move_origins.iter().find(|o| o.id == id).copied() {
                         // Where each moving clip's edges would be, to snap any of them.
                         let raw = beat - grab - grabbed.start;
-                        let bpm = app.session.project.bpm;
+                        let tempo = app.session.project.tempo();
                         let mut edges = vec![grabbed.start + raw];
                         let mut moving = Vec::new();
                         for o in &app.move_origins {
                             moving.push(o.id);
                             if let Some(c) = app.session.project.clip(o.id) {
-                                let len = c.length_beats(bpm);
+                                let len = c.length_beats(&tempo);
                                 edges.extend([o.start + raw, o.start + raw + len]);
                             }
                         }
@@ -373,7 +380,7 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                         app.selection.set_all(before.into_iter().chain(hits));
                     }
                 }
-                Drag::Loop { .. } | Drag::Marker { .. } => {}
+                Drag::Loop { .. } | Drag::Marker { .. } | Drag::Tempo { .. } => {}
             }
         }
     }
@@ -462,7 +469,7 @@ fn clips_in(app: &App, geo: &Geometry, rect: Rect) -> Vec<Id> {
     for (i, track) in p.tracks.iter().enumerate().filter(|(_, t)| t.frozen.is_none()) {
         let lane = geo.lane(i);
         for clip in &track.clips {
-            if clip_rect(geo, lane, clip.start, clip.end(p.bpm)).intersects(rect) {
+            if clip_rect(geo, lane, clip.start, clip.end(&p.tempo())).intersects(rect) {
                 ids.push(clip.id);
             }
         }
@@ -558,22 +565,25 @@ fn ruler_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     let modifiers = ui.input(|i| i.modifiers);
     let markers = marker_rects(ui, geo, &app.session.project);
     let marker_at = |p: Pos2| markers.iter().find(|(_, r)| r.contains(p)).map(|(id, _)| *id);
+    let tempos = tempo_rects(ui, geo, &app.session.project);
+    let tempo_at = |p: Pos2| tempos.iter().rev().find(|t| t.2.contains(p)).map(|t| (t.0, t.1));
     if let Some(pos) = response.hover_pos() {
-        ui.ctx()
-            .set_cursor_icon(if matches!(app.drag, Some(Drag::Marker { .. })) {
+        ui.ctx().set_cursor_icon(
+            if matches!(app.drag, Some(Drag::Marker { .. } | Drag::Tempo { .. })) {
                 CursorIcon::Grabbing
             } else if modifiers.shift {
                 CursorIcon::ResizeHorizontal
-            } else if marker_at(pos).is_some() {
+            } else if marker_at(pos).is_some() || tempo_at(pos).is_some_and(|t| t.0.is_some()) {
                 CursorIcon::Grab
             } else {
                 CursorIcon::PointingHand
-            });
+            },
+        );
     }
     if response.secondary_clicked() {
         let pos = response.interact_pointer_pos().unwrap_or_default();
         let beat = app.snap_round(geo.beat(pos.x).max(0.0), modifiers);
-        app.ruler_menu = Some((beat, marker_at(pos)));
+        app.ruler_menu = Some((beat, marker_at(pos), tempo_at(pos).map(|t| t.1)));
     }
     response.context_menu(|ui| ruler_menu(app, ui));
     let Some(pos) = response.interact_pointer_pos() else {
@@ -583,7 +593,15 @@ fn ruler_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     if response.drag_started() || response.clicked() {
         let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
         let marker = marker_at(origin).filter(|_| !modifiers.shift);
-        app.drag = Some(if let Some(id) = marker {
+        let tempo = tempo_at(origin).filter(|_| !modifiers.shift);
+        app.drag = Some(if let Some((Some(index), at)) = tempo {
+            Drag::Tempo {
+                index,
+                grab: geo.beat(origin.x) - at,
+            }
+        } else if let Some((None, _)) = tempo {
+            Drag::Seek
+        } else if let Some(id) = marker {
             let at = app.session.project.markers.iter().find(|m| m.id == id);
             Drag::Marker {
                 id,
@@ -602,6 +620,15 @@ fn ruler_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
             if let Some(m) = app.session.project.markers.iter().find(|m| m.id == id) {
                 app.seek_beats(m.beat);
             }
+        }
+        Some(Drag::Tempo { index, .. }) if response.clicked() => {
+            if let Some(c) = app.session.project.tempo_changes.get(index) {
+                app.seek_beats(c.beat);
+            }
+        }
+        Some(Drag::Tempo { index, grab }) if response.dragged() => {
+            let b = app.snap_round(beat - grab, modifiers);
+            edit::move_tempo_change(&mut app.session.project, index, b);
         }
         Some(Drag::Marker { id, grab }) if response.dragged() => {
             let b = app.snap_round(beat - grab, modifiers);
@@ -642,10 +669,33 @@ pub(crate) fn fade_line(content: Rect, left: f32, width: f32, curve: FadeCurve, 
 }
 
 fn ruler_menu(app: &mut App, ui: &mut Ui) {
-    let Some((beat, marker)) = app.ruler_menu else {
+    let Some((beat, marker, tempo)) = app.ruler_menu else {
         return;
     };
     let p = &mut app.session.project;
+    if let Some(at) = tempo {
+        ui.horizontal(|ui| {
+            ui.label(if at <= 0.0 { "Starting tempo" } else { "Tempo" });
+            let mut bpm = p.bpm_at(at);
+            if ui
+                .add(
+                    egui::DragValue::new(&mut bpm)
+                        .range(MIN_BPM..=MAX_BPM)
+                        .speed(0.2)
+                        .fixed_decimals(1)
+                        .suffix(" BPM"),
+                )
+                .changed()
+            {
+                p.set_tempo(at, bpm);
+            }
+        });
+        if at > 0.0 && ui.button("Delete Tempo Change").clicked() {
+            edit::delete_tempo_change(p, at);
+            ui.close_menu();
+        }
+        ui.separator();
+    }
     if let Some(m) = marker.and_then(|id| p.markers.iter_mut().find(|m| m.id == id)) {
         let id = m.id;
         ui.add(egui::TextEdit::singleline(&mut m.name).desired_width(150.0));
@@ -662,6 +712,43 @@ fn ruler_menu(app: &mut App, ui: &mut Ui) {
     if ui.button("Add Marker Here").clicked() {
         edit::add_marker(p, beat);
         ui.close_menu();
+    }
+    if tempo.is_none() && beat > 0.0 && ui.button("Add Tempo Change Here").clicked() {
+        let bpm = p.bpm_at(beat);
+        p.set_tempo(beat, bpm);
+        ui.close_menu();
+    }
+}
+
+/// The tempo's flags in the ruler: the starting tempo's (`None`) at beat 0, then each change's
+/// by its index, with their beats.
+fn tempo_rects(ui: &Ui, geo: &Geometry, project: &Project) -> Vec<(Option<usize>, f64, Rect)> {
+    let top = geo.ruler.top() + TEMPO_TOP;
+    std::iter::once((None, 0.0, project.bpm))
+        .chain(
+            project
+                .tempo_changes
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (Some(i), c.beat, c.bpm)),
+        )
+        .map(|(index, beat, bpm)| {
+            let w = ui.fonts(|f| {
+                f.layout_no_wrap(tempo_label(bpm), FontId::proportional(10.0), Color32::WHITE)
+                    .size()
+                    .x
+            });
+            let r = Rect::from_min_size(pos2(geo.x(beat), top), vec2(w + 6.0, TEMPO_H));
+            (index, beat, r)
+        })
+        .collect()
+}
+
+fn tempo_label(bpm: f64) -> String {
+    if (bpm - bpm.round()).abs() < 0.05 {
+        format!("♩{bpm:.0}")
+    } else {
+        format!("♩{bpm:.1}")
     }
 }
 
@@ -740,7 +827,7 @@ fn draw_grid(painter: &egui::Painter, geo: &Geometry, rect: Rect, bpb: f64) {
 fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
     let painter = ui.painter_at(geo.lanes);
     let p = &app.session.project;
-    let bpm = p.bpm;
+    let tempo = p.tempo();
     let bpb = p.beats_per_bar.max(1) as f64;
     for (i, track) in p.tracks.iter().enumerate() {
         let lane = geo.lane(i);
@@ -769,7 +856,6 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
         painter.rect_filled(r, CornerRadius::ZERO, theme::LOOP.gamma_multiply(0.05));
     }
 
-    let secs_per_px = 60.0 / bpm / geo.ppb as f64;
     for (i, track) in p.tracks.iter().enumerate() {
         let lane = geo.lane(i);
         if !lane.intersects(geo.lanes) {
@@ -793,7 +879,7 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
             );
         }
         for (index, clip) in track.clips.iter().enumerate() {
-            let r = clip_rect(geo, lane, clip.start, clip.end(bpm));
+            let r = clip_rect(geo, lane, clip.start, clip.end(&tempo));
             if !r.intersects(geo.lanes) {
                 continue;
             }
@@ -827,6 +913,9 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
             let ink = if dim { color.gamma_multiply(0.5) } else { color };
             match &clip.kind {
                 ClipKind::Audio(a) => {
+                    // Seconds across the clip's width; a tempo change inside it evens out.
+                    let px = (geo.x(clip.end(&tempo)) - geo.x(clip.start)).max(1.0);
+                    let secs_per_px = a.length / px as f64;
                     if let Some(source) = p.sources.get(&a.source) {
                         let peaks = app.peaks.get(source.id, &source.data);
                         waveform::draw(
@@ -953,6 +1042,22 @@ fn draw_ruler(app: &App, ui: &Ui, geo: &Geometry) {
         painter.line_segment(
             [pos2(r.left(), r.bottom()), pos2(r.left(), geo.ruler.bottom())],
             Stroke::new(1.0_f32, theme::MARKER),
+        );
+    }
+    let tempos = std::iter::once(p.bpm).chain(p.tempo_changes.iter().map(|c| c.bpm));
+    for (bpm, (index, _, r)) in tempos.zip(tempo_rects(ui, geo, p)) {
+        let tint = theme::ACCENT.gamma_multiply(if index.is_some() { 1.0 } else { 0.6 });
+        painter.rect_filled(r, CornerRadius::same(2), tint.gamma_multiply(0.25));
+        painter.line_segment(
+            [pos2(r.left(), r.top()), pos2(r.left(), r.bottom())],
+            Stroke::new(1.5_f32, tint),
+        );
+        painter.text(
+            pos2(r.left() + 3.0, r.center().y),
+            Align2::LEFT_CENTER,
+            tempo_label(bpm),
+            FontId::proportional(10.0),
+            theme::TEXT,
         );
     }
     let step = bar_step(geo.ppb, bpb);
