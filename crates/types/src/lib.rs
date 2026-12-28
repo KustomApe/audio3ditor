@@ -138,12 +138,67 @@ impl FadeCurve {
     }
 }
 
-/// The built-in polyphonic synthesizer of an instrument track.
+/// The kind of filter after the synth's oscillators.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SynthFilter {
+    #[default]
+    LowPass,
+    HighPass,
+    BandPass,
+}
+
+impl SynthFilter {
+    pub const ALL: [SynthFilter; 3] = [SynthFilter::LowPass, SynthFilter::HighPass, SynthFilter::BandPass];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SynthFilter::LowPass => "Low-pass",
+            SynthFilter::HighPass => "High-pass",
+            SynthFilter::BandPass => "Band-pass",
+        }
+    }
+}
+
+/// What the synth's LFO moves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LfoTarget {
+    /// Vibrato; the depth is in semitones.
+    #[default]
+    Pitch,
+    /// The filter's cutoff; the depth is in octaves.
+    Cutoff,
+    /// Tremolo; the depth is how far the level dips, 0 to 1.
+    Volume,
+}
+
+impl LfoTarget {
+    pub const ALL: [LfoTarget; 3] = [LfoTarget::Pitch, LfoTarget::Cutoff, LfoTarget::Volume];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LfoTarget::Pitch => "Pitch",
+            LfoTarget::Cutoff => "Cutoff",
+            LfoTarget::Volume => "Volume",
+        }
+    }
+
+    /// The deepest the LFO goes on this target.
+    pub fn max_depth(self) -> f32 {
+        match self {
+            LfoTarget::Pitch => 12.0,
+            LfoTarget::Cutoff => 4.0,
+            LfoTarget::Volume => 1.0,
+        }
+    }
+}
+
+/// The built-in polyphonic synthesizer of an instrument track. Every setting added after the
+/// first version is off by default, so older projects sound as they did.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Synth {
     pub waveform: Waveform,
-    /// Second oscillator detune in cents; 0 turns it off.
+    /// A detuned copy of the first oscillator, in cents; 0 turns it off.
     pub detune_cents: f32,
     pub attack: f32,
     pub decay: f32,
@@ -152,6 +207,26 @@ pub struct Synth {
     pub cutoff_hz: f32,
     pub resonance: f32,
     pub gain_db: f32,
+    /// The second oscillator's wave.
+    pub osc2_waveform: Waveform,
+    /// The second oscillator's pitch in octaves from the first, -2 to 2.
+    pub osc2_octave: i8,
+    /// How much of the second oscillator is heard, 0 (only the first) to 1 (only the second).
+    pub osc2_mix: f32,
+    /// The level of white noise mixed in, 0 to 1.
+    pub noise: f32,
+    pub filter: SynthFilter,
+    /// How far the filter envelope opens the cutoff at its peak, in octaves; negative closes it.
+    pub filter_env: f32,
+    pub filter_attack: f32,
+    pub filter_decay: f32,
+    pub filter_sustain: f32,
+    pub filter_release: f32,
+    pub lfo_waveform: Waveform,
+    pub lfo_rate_hz: f32,
+    pub lfo_target: LfoTarget,
+    /// In the target's units (see [`LfoTarget`]); 0 turns the LFO off.
+    pub lfo_depth: f32,
 }
 
 impl Default for Synth {
@@ -166,7 +241,28 @@ impl Default for Synth {
             cutoff_hz: 4000.0,
             resonance: 0.8,
             gain_db: -12.0,
+            osc2_waveform: Waveform::Square,
+            osc2_octave: -1,
+            osc2_mix: 0.0,
+            noise: 0.0,
+            filter: SynthFilter::LowPass,
+            filter_env: 0.0,
+            filter_attack: 0.005,
+            filter_decay: 0.3,
+            filter_sustain: 0.0,
+            filter_release: 0.3,
+            lfo_waveform: Waveform::Sine,
+            lfo_rate_hz: 5.0,
+            lfo_target: LfoTarget::Pitch,
+            lfo_depth: 0.0,
         }
+    }
+}
+
+impl Synth {
+    /// Whether the cutoff moves while a note plays, so each voice needs its own filter.
+    pub fn moving_cutoff(&self) -> bool {
+        self.filter_env.abs() > 1e-3 || (self.lfo_target == LfoTarget::Cutoff && self.lfo_depth > 1e-3)
     }
 }
 
@@ -1098,6 +1194,20 @@ pub fn note_name(pitch: u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_synth_loads_with_the_new_settings_off() {
+        let old = r#"{"waveform":"Square","detune_cents":0.0,"attack":0.01,"decay":0.2,"sustain":0.5,"release":0.4,"cutoff_hz":900.0,"resonance":1.5,"gain_db":-9.0}"#;
+        let s: Synth = serde_json::from_str(old).unwrap();
+        assert_eq!(s.waveform, Waveform::Square);
+        assert_eq!(s.cutoff_hz, 900.0);
+        assert_eq!(
+            (s.osc2_mix, s.noise, s.filter_env, s.lfo_depth),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+        assert_eq!(s.filter, SynthFilter::LowPass);
+        assert!(!s.moving_cutoff());
+    }
 
     #[test]
     fn sidechains_order_the_mix_and_refuse_loops() {

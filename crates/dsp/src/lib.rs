@@ -514,9 +514,20 @@ fn instrument_post(track: &Track, state: &mut TrackState, srf: f32, l: &mut [f32
     match track.plugin.as_ref().map(|p| &p.engine) {
         None => {
             let synth = &track.synth;
+            // A moving cutoff is filtered voice by voice instead.
+            if synth.moving_cutoff() {
+                state.filter = Default::default();
+                return;
+            }
             for (ch, buf) in [l, r].into_iter().enumerate() {
                 let f = &mut state.filter[ch];
-                f.set(FilterType::LowPass, synth.cutoff_hz, synth.resonance, 0.0, srf);
+                f.set(
+                    synth::filter_type(synth),
+                    synth.cutoff_hz,
+                    synth.resonance,
+                    0.0,
+                    srf,
+                );
                 for x in buf.iter_mut() {
                     *x = f.process(*x);
                 }
@@ -602,12 +613,19 @@ fn render_notes(
                     continue;
                 }
                 let level = db_to_gain(synth.gain_db) as f64;
-                for i in frame(on)..frame(off) {
-                    let t = t0 + i as f64 / sr - on;
-                    let v = (synth::voice(synth, note.pitch, velocity, t, gate, sr) * level) as f32;
-                    l[i] += v;
-                    r[i] += v;
-                }
+                let (a, b) = (frame(on), frame(off));
+                let from = t0 + a as f64 / sr - on;
+                synth::render_voice(
+                    synth,
+                    note.pitch,
+                    velocity,
+                    gate,
+                    sr,
+                    from,
+                    level,
+                    &mut l[a..b],
+                    &mut r[a..b],
+                );
             }
             Some(PluginEngine::Guitar(g)) => {
                 let off = on + gate + guitar::release(g);

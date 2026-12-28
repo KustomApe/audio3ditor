@@ -1,7 +1,9 @@
 //! A stateless subtractive voice: each sample is a function of the time since the note started, so
 //! playback can start anywhere on the timeline and render the same as from the beginning.
 
-use audio3ditor_types::{Synth, Waveform, midi_to_hz};
+use audio3ditor_types::{LfoTarget, Synth, SynthFilter, Waveform, midi_to_hz};
+
+use crate::effects::{Biquad, FilterType};
 
 /// PolyBLEP residual that rounds off the discontinuity of a saw or square at phase 0.
 #[inline]
@@ -32,12 +34,12 @@ pub fn oscillator(waveform: Waveform, phase: f64, dt: f64) -> f64 {
     }
 }
 
-/// ADSR level `t` seconds after note-on for a key held `gate` seconds.
+/// The level of an ADSR envelope `t` seconds after note-on for a key held `gate` seconds.
 #[inline]
-pub fn envelope(synth: &Synth, t: f64, gate: f64) -> f64 {
-    let attack = synth.attack.max(0.001) as f64;
-    let decay = synth.decay.max(0.001) as f64;
-    let sustain = synth.sustain.clamp(0.0, 1.0) as f64;
+fn adsr(attack: f32, decay: f32, sustain: f32, release: f32, t: f64, gate: f64) -> f64 {
+    let attack = attack.max(0.001) as f64;
+    let decay = decay.max(0.001) as f64;
+    let sustain = sustain.clamp(0.0, 1.0) as f64;
     let held = |t: f64| {
         if t < attack {
             t / attack
@@ -52,7 +54,7 @@ pub fn envelope(synth: &Synth, t: f64, gate: f64) -> f64 {
     } else if t < gate {
         held(t)
     } else {
-        let release = synth.release.max(0.001) as f64;
+        let release = release.max(0.001) as f64;
         let since = t - gate;
         if since >= release {
             0.0
@@ -62,7 +64,84 @@ pub fn envelope(synth: &Synth, t: f64, gate: f64) -> f64 {
     }
 }
 
-/// The voice of `pitch` at `velocity` (0–1), `t` seconds after note-on.
+/// ADSR level `t` seconds after note-on for a key held `gate` seconds.
+#[inline]
+pub fn envelope(synth: &Synth, t: f64, gate: f64) -> f64 {
+    adsr(synth.attack, synth.decay, synth.sustain, synth.release, t, gate)
+}
+
+/// The filter envelope's level, 0 to 1, `t` seconds after note-on.
+#[inline]
+pub fn filter_envelope(synth: &Synth, t: f64, gate: f64) -> f64 {
+    adsr(
+        synth.filter_attack,
+        synth.filter_decay,
+        synth.filter_sustain,
+        synth.filter_release,
+        t,
+        gate,
+    )
+}
+
+/// The LFO, -1 to 1, `t` seconds after note-on: each note starts it from the beginning.
+#[inline]
+pub fn lfo(synth: &Synth, t: f64) -> f64 {
+    // A sine and a triangle start at their middle, so a note starts in tune.
+    let offset = match synth.lfo_waveform {
+        Waveform::Triangle => 0.25,
+        _ => 0.0,
+    };
+    oscillator(
+        synth.lfo_waveform,
+        synth.lfo_rate_hz.max(0.0) as f64 * t + offset,
+        0.0,
+    )
+}
+
+/// The integral over cycles of the LFO's wave from 0 to `phase`, which is 0 at every whole cycle.
+fn lfo_integral(waveform: Waveform, phase: f64) -> f64 {
+    let u = phase.rem_euclid(1.0);
+    match waveform {
+        Waveform::Sine => (1.0 - (u * std::f64::consts::TAU).cos()) / std::f64::consts::TAU,
+        Waveform::Triangle if u < 0.5 => 2.0 * u * u - u,
+        Waveform::Triangle => -2.0 * u * u + 3.0 * u - 1.0,
+        Waveform::Saw => u * u - u,
+        Waveform::Square => u.min(1.0 - u),
+    }
+}
+
+/// How many cycles a note of `hz` has gone through `t` seconds after note-on, with the LFO's
+/// vibrato. The phase is the vibrato's integral, so it needs no state.
+#[inline]
+fn cycles(synth: &Synth, hz: f64, t: f64) -> f64 {
+    if synth.lfo_target != LfoTarget::Pitch || synth.lfo_depth <= 1e-3 {
+        return hz * t;
+    }
+    let rate = synth.lfo_rate_hz.max(0.01) as f64;
+    let offset = match synth.lfo_waveform {
+        Waveform::Triangle => 0.25,
+        _ => 0.0,
+    };
+    // The frequency swings by `depth` semitones either way, linearly.
+    let swing = synth.lfo_depth as f64 * std::f64::consts::LN_2 / 12.0;
+    let integral =
+        lfo_integral(synth.lfo_waveform, rate * t + offset) - lfo_integral(synth.lfo_waveform, offset);
+    hz * (t + swing * integral / rate)
+}
+
+/// White noise for sample `index` of a note, the same every time it is played.
+#[inline]
+fn noise(seed: u64, index: u64) -> f64 {
+    let mut x = seed ^ index.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    x ^= x >> 33;
+    (x >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+}
+
+/// The voice of `pitch` at `velocity` (0–1), `t` seconds after note-on, before the filter.
 #[inline]
 pub fn voice(synth: &Synth, pitch: u8, velocity: f64, t: f64, gate: f64, sample_rate: f64) -> f64 {
     let env = envelope(synth, t, gate);
@@ -70,12 +149,102 @@ pub fn voice(synth: &Synth, pitch: u8, velocity: f64, t: f64, gate: f64, sample_
         return 0.0;
     }
     let hz = midi_to_hz(pitch as f64);
-    let mut v = oscillator(synth.waveform, hz * t, hz / sample_rate);
+    let phase = cycles(synth, hz, t);
+    let mut v = oscillator(synth.waveform, phase, hz / sample_rate);
     if synth.detune_cents.abs() > 0.01 {
-        let hz2 = hz * 2f64.powf(synth.detune_cents as f64 / 1200.0);
-        v = 0.5 * (v + oscillator(synth.waveform, hz2 * t + 0.25, hz2 / sample_rate));
+        let ratio = 2f64.powf(synth.detune_cents as f64 / 1200.0);
+        v = 0.5 * (v + oscillator(synth.waveform, phase * ratio + 0.25, hz * ratio / sample_rate));
+    }
+    let mix = synth.osc2_mix.clamp(0.0, 1.0) as f64;
+    if mix > 0.0 {
+        let ratio = 2f64.powi(synth.osc2_octave.clamp(-2, 2) as i32);
+        let v2 = oscillator(synth.osc2_waveform, phase * ratio, hz * ratio / sample_rate);
+        v = v * (1.0 - mix) + v2 * mix;
+    }
+    let level = synth.noise.clamp(0.0, 1.0) as f64;
+    if level > 0.0 {
+        let index = (t * sample_rate).round() as u64;
+        v += level * noise(pitch as u64 + 1, index);
+    }
+    if synth.lfo_target == LfoTarget::Volume && synth.lfo_depth > 1e-3 {
+        let depth = synth.lfo_depth.clamp(0.0, 1.0) as f64;
+        v *= 1.0 - depth * (0.5 - 0.5 * lfo(synth, t));
     }
     v * env * velocity
+}
+
+/// The filter's kind for the effects' biquads.
+pub fn filter_type(synth: &Synth) -> FilterType {
+    match synth.filter {
+        SynthFilter::LowPass => FilterType::LowPass,
+        SynthFilter::HighPass => FilterType::HighPass,
+        SynthFilter::BandPass => FilterType::BandPass,
+    }
+}
+
+/// The cutoff `t` seconds after note-on, moved by the filter envelope and the LFO.
+#[inline]
+pub fn cutoff(synth: &Synth, t: f64, gate: f64, sample_rate: f64) -> f32 {
+    let mut octaves = synth.filter_env as f64 * filter_envelope(synth, t, gate);
+    if synth.lfo_target == LfoTarget::Cutoff {
+        octaves += synth.lfo_depth as f64 * lfo(synth, t);
+    }
+    (synth.cutoff_hz as f64 * 2f64.powf(octaves)).clamp(20.0, sample_rate * 0.45) as f32
+}
+
+/// How long a voice's own filter runs before the block it plays in, so it has settled into the
+/// same state it would have reached playing from the note's start.
+pub const FILTER_SETTLE: f64 = 0.03;
+/// How many samples the cutoff of a voice's own filter holds between updates.
+const CUTOFF_EVERY: i64 = 16;
+
+/// Adds one synth voice to `l` and `r`, through its own filter when the cutoff moves. Sample `i`
+/// is `t0 + i / sample_rate` seconds after note-on; the filter starts up to [`FILTER_SETTLE`]
+/// seconds earlier, so playing from anywhere sounds as playing from the start.
+#[allow(clippy::too_many_arguments)]
+pub fn render_voice(
+    synth: &Synth,
+    pitch: u8,
+    velocity: f64,
+    gate: f64,
+    sample_rate: f64,
+    t0: f64,
+    level: f64,
+    l: &mut [f32],
+    r: &mut [f32],
+) {
+    if !synth.moving_cutoff() {
+        for (i, (a, b)) in l.iter_mut().zip(r.iter_mut()).enumerate() {
+            let t = t0 + i as f64 / sample_rate;
+            let v = (voice(synth, pitch, velocity, t, gate, sample_rate) * level) as f32;
+            *a += v;
+            *b += v;
+        }
+        return;
+    }
+    let kind = filter_type(synth);
+    let srf = sample_rate as f32;
+    let settle = (FILTER_SETTLE.min(t0.max(0.0)) * sample_rate).ceil() as i64;
+    let mut f = Biquad::default();
+    for k in -settle..l.len().min(r.len()) as i64 {
+        let t = t0 + k as f64 / sample_rate;
+        // The cutoff changes on the same samples of the note however the blocks fall.
+        let index = (t * sample_rate).round() as i64;
+        if k == -settle || index % CUTOFF_EVERY == 0 {
+            f.set(
+                kind,
+                cutoff(synth, t, gate, sample_rate),
+                synth.resonance,
+                0.0,
+                srf,
+            );
+        }
+        let y = f.process((voice(synth, pitch, velocity, t, gate, sample_rate) * level) as f32);
+        if k >= 0 {
+            l[k as usize] += y;
+            r[k as usize] += y;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -106,5 +275,150 @@ mod tests {
                 assert!(v.abs() <= 1.01, "{w:?} at {i}: {v}");
             }
         }
+    }
+
+    #[test]
+    fn a_default_synth_sounds_as_before() {
+        let s = Synth::default();
+        let (sr, hz) = (48_000.0, midi_to_hz(57.0));
+        let hz2 = hz * 2f64.powf(s.detune_cents as f64 / 1200.0);
+        for i in 0..2000 {
+            let t = i as f64 / sr;
+            let old = 0.5
+                * (oscillator(s.waveform, hz * t, hz / sr)
+                    + oscillator(s.waveform, hz2 * t + 0.25, hz2 / sr))
+                * envelope(&s, t, 1.0)
+                * 0.8;
+            assert!((voice(&s, 57, 0.8, t, 1.0, sr) - old).abs() < 1e-9, "sample {i}");
+        }
+        assert!(!s.moving_cutoff());
+    }
+
+    #[test]
+    fn the_lfo_integral_follows_the_wave() {
+        for w in Waveform::ALL {
+            assert!(
+                lfo_integral(w, 0.0).abs() < 1e-12 && lfo_integral(w, 3.0).abs() < 1e-9,
+                "{w:?}"
+            );
+            for i in 1..99 {
+                let x = i as f64 / 100.0 + 0.003;
+                let slope = (lfo_integral(w, x + 1e-6) - lfo_integral(w, x - 1e-6)) / 2e-6;
+                let want = oscillator(w, x, 0.0);
+                // The square jumps at half a cycle.
+                if (x - 0.5).abs() > 1e-3 {
+                    assert!((slope - want).abs() < 1e-3, "{w:?} at {x}: {slope} vs {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vibrato_swings_the_pitch_and_comes_back() {
+        let s = Synth {
+            lfo_depth: 1.0,
+            lfo_rate_hz: 4.0,
+            ..Synth::default()
+        };
+        let hz = 440.0;
+        // After whole LFO cycles the note has made as many cycles as without vibrato.
+        assert!((cycles(&s, hz, 0.5) - hz * 0.5).abs() < 1e-9);
+        // A quarter of the way through the LFO is at its highest: about a semitone sharp.
+        let dt = 1e-5;
+        let now = (cycles(&s, hz, 0.0625 + dt) - cycles(&s, hz, 0.0625 - dt)) / (2.0 * dt);
+        assert!((now / hz - 2f64.powf(1.0 / 12.0)).abs() < 0.003, "{now}");
+    }
+
+    #[test]
+    fn tremolo_noise_and_the_second_oscillator() {
+        let quiet = Synth {
+            lfo_target: LfoTarget::Volume,
+            lfo_depth: 1.0,
+            lfo_rate_hz: 2.0,
+            sustain: 1.0,
+            ..Synth::default()
+        };
+        // At the LFO's lowest, a quarter-cycle before its start again, the note is silent.
+        assert!(voice(&quiet, 60, 1.0, 0.375, 1.0, 48_000.0).abs() < 1e-9);
+        let noisy = Synth {
+            noise: 1.0,
+            ..Synth::default()
+        };
+        let a = voice(&noisy, 60, 1.0, 0.1, 1.0, 48_000.0);
+        assert_eq!(
+            a,
+            voice(&noisy, 60, 1.0, 0.1, 1.0, 48_000.0),
+            "the same every time"
+        );
+        assert_ne!(a, voice(&Synth::default(), 60, 1.0, 0.1, 1.0, 48_000.0));
+        assert!((0..1000).all(|i| noise(3, i).abs() <= 1.0));
+        let only_osc2 = Synth {
+            osc2_mix: 1.0,
+            osc2_waveform: Waveform::Sine,
+            osc2_octave: 1,
+            detune_cents: 0.0,
+            ..Synth::default()
+        };
+        let t = 0.123;
+        let want = (midi_to_hz(69.0) * 2.0 * t * std::f64::consts::TAU).sin() * envelope(&only_osc2, t, 1.0);
+        assert!((voice(&only_osc2, 69, 1.0, t, 1.0, 48_000.0) - want).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_moving_filter_sounds_the_same_however_the_blocks_fall() {
+        let s = Synth {
+            filter_env: 3.0,
+            cutoff_hz: 300.0,
+            resonance: 2.0,
+            lfo_target: LfoTarget::Cutoff,
+            lfo_depth: 1.0,
+            ..Synth::default()
+        };
+        let sr = 48_000.0;
+        let n = 8192;
+        let (mut whole_l, mut whole_r) = (vec![0.0; n], vec![0.0; n]);
+        render_voice(&s, 48, 1.0, 0.1, sr, 0.0, 1.0, &mut whole_l, &mut whole_r);
+        let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+        for at in (0..n).step_by(300) {
+            let end = (at + 300).min(n);
+            render_voice(
+                &s,
+                48,
+                1.0,
+                0.1,
+                sr,
+                at as f64 / sr,
+                1.0,
+                &mut l[at..end],
+                &mut r[at..end],
+            );
+        }
+        let worst = whole_l
+            .iter()
+            .zip(&l)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(worst < 1e-3, "{worst}");
+        assert_eq!(l, r);
+        assert!(whole_l.iter().any(|v| v.abs() > 0.05), "it sounds");
+    }
+
+    #[test]
+    fn the_filter_envelope_opens_and_closes_the_cutoff() {
+        let s = Synth {
+            filter_env: 2.0,
+            filter_attack: 0.01,
+            filter_decay: 0.1,
+            filter_sustain: 0.5,
+            ..Synth::default()
+        };
+        assert_eq!(cutoff(&s, 0.0, 1.0, 48_000.0), 4000.0);
+        assert!((cutoff(&s, 0.01, 1.0, 48_000.0) - 16_000.0).abs() < 1.0);
+        assert!((cutoff(&s, 0.5, 1.0, 48_000.0) - 8000.0).abs() < 1.0);
+        let shut = Synth {
+            filter_env: -8.0,
+            ..s
+        };
+        assert_eq!(cutoff(&shut, 0.01, 1.0, 48_000.0), 20.0);
     }
 }

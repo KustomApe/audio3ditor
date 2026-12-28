@@ -3,7 +3,7 @@
 
 use audio3ditor_core::edit;
 use audio3ditor_types::{
-    ClipKind, FadeCurve, Id, MidiClip, Note, Synth, TrackKind, Waveform, db_to_gain, note_name,
+    ClipKind, FadeCurve, Id, LfoTarget, MidiClip, Note, Synth, TrackKind, Waveform, db_to_gain, note_name,
 };
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2,
@@ -134,51 +134,222 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     }
 }
 
-pub fn synth_panel(ui: &mut Ui, synth: &mut Synth) {
-    ui.horizontal(|ui| {
-        for w in Waveform::ALL {
-            ui.selectable_value(&mut synth.waveform, w, w.label());
-        }
-    });
-    ui.add_space(4.0);
+/// The built-in synth's settings. Messages about preset files go to `status`.
+pub fn synth_panel(ui: &mut Ui, synth: &mut Synth, status: &mut String) {
     let d = Synth::default();
-    ui.horizontal_wrapped(|ui| {
-        let secs = |v: f32| {
-            if v < 1.0 {
-                format!("{:.0} ms", v * 1000.0)
-            } else {
-                format!("{v:.2} s")
-            }
-        };
-        widgets::knob(ui, &mut synth.attack, 0.001..=2.0, d.attack, "Attack", secs);
-        widgets::knob(ui, &mut synth.decay, 0.01..=2.0, d.decay, "Decay", secs);
-        widgets::knob(ui, &mut synth.sustain, 0.0..=1.0, d.sustain, "Sustain", |v| {
-            format!("{:.0}%", v * 100.0)
-        });
-        widgets::knob(ui, &mut synth.release, 0.01..=4.0, d.release, "Release", secs);
-        let mut cutoff = synth.cutoff_hz.log10();
-        if widgets::knob(ui, &mut cutoff, 1.5..=4.25, d.cutoff_hz.log10(), "Cutoff", |v| {
-            hz(10f32.powf(v))
-        })
-        .changed()
-        {
-            synth.cutoff_hz = 10f32.powf(cutoff);
+    let secs = |v: f32| {
+        if v < 1.0 {
+            format!("{:.0} ms", v * 1000.0)
+        } else {
+            format!("{v:.2} s")
         }
-        widgets::knob(ui, &mut synth.resonance, 0.3..=8.0, d.resonance, "Reso", |v| {
-            format!("{v:.2}")
-        });
-        widgets::knob(
-            ui,
-            &mut synth.detune_cents,
-            0.0..=50.0,
-            d.detune_cents,
-            "Detune",
-            |v| format!("{v:.0} ct"),
-        );
+    };
+    let percent = |v: f32| format!("{:.0}%", v * 100.0);
+    ui.horizontal(|ui| {
+        ui.menu_button("Presets", |ui| presets_menu(ui, synth, status));
         widgets::knob(ui, &mut synth.gain_db, -36.0..=0.0, d.gain_db, "Level", |v| {
             format!("{v:.1} dB")
         });
     });
+    egui::ScrollArea::vertical().id_salt("synth").show(ui, |ui| {
+        section(ui, "Oscillator 1");
+        ui.horizontal(|ui| {
+            for w in Waveform::ALL {
+                ui.selectable_value(&mut synth.waveform, w, w.label());
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            widgets::knob(
+                ui,
+                &mut synth.detune_cents,
+                0.0..=50.0,
+                d.detune_cents,
+                "Detune",
+                |v| format!("{v:.0} ct"),
+            )
+            .on_hover_text("Adds a copy this many cents sharp; 0 turns it off");
+            widgets::knob(ui, &mut synth.noise, 0.0..=1.0, d.noise, "Noise", percent);
+        });
+
+        section(ui, "Oscillator 2");
+        ui.horizontal(|ui| {
+            for w in Waveform::ALL {
+                ui.selectable_value(&mut synth.osc2_waveform, w, w.label());
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            widgets::knob(ui, &mut synth.osc2_mix, 0.0..=1.0, d.osc2_mix, "Mix", percent)
+                .on_hover_text("0% plays only oscillator 1, 100% only oscillator 2");
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Octave").small().color(theme::TEXT_DIM));
+                ui.add(
+                    egui::DragValue::new(&mut synth.osc2_octave)
+                        .range(-2..=2)
+                        .custom_formatter(|v, _| format!("{v:+}")),
+                );
+            });
+        });
+
+        section(ui, "Amp envelope");
+        ui.horizontal_wrapped(|ui| {
+            widgets::knob(ui, &mut synth.attack, 0.001..=2.0, d.attack, "Attack", secs);
+            widgets::knob(ui, &mut synth.decay, 0.01..=2.0, d.decay, "Decay", secs);
+            widgets::knob(ui, &mut synth.sustain, 0.0..=1.0, d.sustain, "Sustain", percent);
+            widgets::knob(ui, &mut synth.release, 0.01..=4.0, d.release, "Release", secs);
+        });
+
+        section(ui, "Filter");
+        ui.horizontal(|ui| {
+            for f in audio3ditor_types::SynthFilter::ALL {
+                ui.selectable_value(&mut synth.filter, f, f.label());
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let mut cutoff = synth.cutoff_hz.log10();
+            if widgets::knob(ui, &mut cutoff, 1.5..=4.25, d.cutoff_hz.log10(), "Cutoff", |v| {
+                hz(10f32.powf(v))
+            })
+            .changed()
+            {
+                synth.cutoff_hz = 10f32.powf(cutoff);
+            }
+            widgets::knob(ui, &mut synth.resonance, 0.3..=8.0, d.resonance, "Reso", |v| {
+                format!("{v:.2}")
+            });
+            widgets::knob(ui, &mut synth.filter_env, -6.0..=6.0, d.filter_env, "Env", |v| {
+                format!("{v:+.1} oct")
+            })
+            .on_hover_text("How far the filter envelope moves the cutoff, in octaves; 0 turns it off");
+        });
+        ui.horizontal_wrapped(|ui| {
+            widgets::knob(
+                ui,
+                &mut synth.filter_attack,
+                0.001..=2.0,
+                d.filter_attack,
+                "Attack",
+                secs,
+            );
+            widgets::knob(
+                ui,
+                &mut synth.filter_decay,
+                0.01..=2.0,
+                d.filter_decay,
+                "Decay",
+                secs,
+            );
+            widgets::knob(
+                ui,
+                &mut synth.filter_sustain,
+                0.0..=1.0,
+                d.filter_sustain,
+                "Sustain",
+                percent,
+            );
+            widgets::knob(
+                ui,
+                &mut synth.filter_release,
+                0.01..=4.0,
+                d.filter_release,
+                "Release",
+                secs,
+            );
+        });
+
+        section(ui, "LFO");
+        ui.horizontal(|ui| {
+            for w in Waveform::ALL {
+                ui.selectable_value(&mut synth.lfo_waveform, w, w.label());
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("To");
+            for target in LfoTarget::ALL {
+                if ui
+                    .selectable_value(&mut synth.lfo_target, target, target.label())
+                    .changed()
+                {
+                    synth.lfo_depth = synth.lfo_depth.min(target.max_depth());
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            widgets::knob(
+                ui,
+                &mut synth.lfo_rate_hz,
+                0.05..=20.0,
+                d.lfo_rate_hz,
+                "Rate",
+                |v| format!("{v:.2} Hz"),
+            );
+            let target = synth.lfo_target;
+            widgets::knob(
+                ui,
+                &mut synth.lfo_depth,
+                0.0..=target.max_depth(),
+                0.0,
+                "Depth",
+                |v| match target {
+                    LfoTarget::Pitch => format!("{v:.2} st"),
+                    LfoTarget::Cutoff => format!("{v:.2} oct"),
+                    LfoTarget::Volume => format!("{:.0}%", v * 100.0),
+                },
+            )
+            .on_hover_text("0 turns the LFO off. Each note starts it from the beginning.");
+        });
+    });
+}
+
+fn section(ui: &mut Ui, title: &str) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(title).strong().small());
+}
+
+/// The factory presets, and saving and loading preset files.
+fn presets_menu(ui: &mut Ui, synth: &mut Synth, status: &mut String) {
+    use audio3ditor_core::presets;
+    for (name, preset) in presets::factory() {
+        if ui.button(name).clicked() {
+            *synth = preset;
+            *status = format!("Loaded the {name} preset");
+            ui.close_menu();
+        }
+    }
+    ui.separator();
+    if ui.button("Load Preset…").clicked() {
+        ui.close_menu();
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Load synth preset")
+            .add_filter("Synth preset", &[presets::PRESET_EXTENSION])
+            .pick_file()
+        {
+            match presets::load_preset(&path) {
+                Ok((name, preset)) => {
+                    *synth = preset;
+                    *status = format!("Loaded the {name} preset");
+                }
+                Err(e) => *status = format!("Couldn't load the preset: {e:#}"),
+            }
+        }
+    }
+    if ui.button("Save Preset…").clicked() {
+        ui.close_menu();
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Save synth preset")
+            .set_file_name(format!("Preset.{}", presets::PRESET_EXTENSION))
+            .add_filter("Synth preset", &[presets::PRESET_EXTENSION])
+            .save_file()
+        {
+            let path = path.with_extension(presets::PRESET_EXTENSION);
+            let name = path
+                .file_stem()
+                .map_or_else(|| "Preset".into(), |s| s.to_string_lossy().into_owned());
+            *status = match presets::save_preset(&path, &name, synth) {
+                Ok(()) => format!("Saved the {name} preset"),
+                Err(e) => format!("Couldn't save the preset: {e:#}"),
+            };
+        }
+    }
 }
 
 fn hz(v: f32) -> String {

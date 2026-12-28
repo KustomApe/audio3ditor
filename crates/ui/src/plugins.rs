@@ -327,7 +327,7 @@ pub fn instrument_panel(app: &mut App, ui: &mut Ui, track_index: usize) {
     ui.add_space(4.0);
     let track: &mut Track = &mut app.session.project.tracks[track_index];
     match track.plugin.as_mut().map(|p| &mut p.engine) {
-        None => crate::editor::synth_panel(ui, &mut track.synth),
+        None => crate::editor::synth_panel(ui, &mut track.synth, &mut app.status),
         Some(PluginEngine::Guitar(g)) => guitar_panel(ui, g),
         Some(PluginEngine::Drums(kit)) => drum_panel(ui, kit),
     }
