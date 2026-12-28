@@ -278,6 +278,10 @@ pub fn manager(app: &mut App, ctx: &Context) {
 /// The instrument picker and the panel of whatever plays `track`.
 pub fn instrument_panel(app: &mut App, ui: &mut Ui, track_index: usize) {
     let track = &app.session.project.tracks[track_index];
+    if track.frozen.is_some() {
+        ui.label("❄ The track is frozen. Unfreeze it (Track ▸ Unfreeze) to change its instrument.");
+        return;
+    }
     let track_id = track.id;
     let current = track.plugin.as_ref().map(|p| (p.id.clone(), p.name.clone()));
     let mut choice: Option<Option<String>> = None;

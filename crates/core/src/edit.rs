@@ -139,6 +139,32 @@ fn clips_across(project: &Project, at: f64) -> Vec<Id> {
         .collect()
 }
 
+/// Moves frozen renders that lie wholly after `end` by `by` beats as time from `start` to `end` is
+/// inserted or deleted. A render the edit cuts through can't follow it, so its track is unfrozen
+/// and plays its clips again.
+fn frozen_follow(project: &mut Project, start: f64, end: f64, by: f64) {
+    let spans: Vec<Option<(f64, f64)>> = project
+        .tracks
+        .iter()
+        .map(|t| {
+            t.frozen
+                .map(|f| (f.start, crate::bounce::frozen_end(project, &f)))
+        })
+        .collect();
+    for (track, span) in project.tracks.iter_mut().zip(spans) {
+        let Some((from, to)) = span else {
+            continue;
+        };
+        if from >= end - 1e-9 {
+            if let Some(f) = &mut track.frozen {
+                f.start += by;
+            }
+        } else if to > start + 1e-9 {
+            track.frozen = None;
+        }
+    }
+}
+
 /// Inserts `beats` of silence at `at` on every track: clips from there on move later, and a clip
 /// across `at` is split there. Markers from there on and the loop region move or grow with them.
 pub fn insert_time(project: &mut Project, at: f64, beats: f64) {
@@ -146,6 +172,7 @@ pub fn insert_time(project: &mut Project, at: f64, beats: f64) {
         return;
     }
     let at = at.max(0.0);
+    frozen_follow(project, at, at, beats);
     for id in clips_across(project, at) {
         split_clip(project, id, at);
     }
@@ -183,6 +210,7 @@ pub fn delete_time(project: &mut Project, start: f64, end: f64) {
     }
     let bpm = project.bpm;
     let gap = end - start;
+    frozen_follow(project, start, end, -gap);
     for track in &mut project.tracks {
         track
             .clips
@@ -314,7 +342,7 @@ pub fn place_clips(project: &mut Project, origins: &[ClipOrigin], beats: f64, tr
             usize::try_from(i)
                 .ok()
                 .and_then(|i| project.tracks.get(i))
-                .filter(|tr| tr.kind == wanted)
+                .filter(|tr| tr.kind == wanted && tr.frozen.is_none())
                 .map(|tr| tr.id)
         };
         let Some(track) = fits(o.track as isize + tracks).or_else(|| fits(o.track as isize)) else {
@@ -398,13 +426,14 @@ pub fn paste_clips(project: &mut Project, clips: &[(Clip, Id)], at: f64, onto: O
     let single_track = clips.windows(2).all(|w| w[0].1 == w[1].1);
     let onto = onto.filter(|&id| {
         single_track
-            && project
-                .track(id)
-                .is_some_and(|t| clips.iter().all(|(c, _)| track_kind_for(&c.kind) == t.kind))
+            && project.track(id).is_some_and(|t| {
+                t.frozen.is_none() && clips.iter().all(|(c, _)| track_kind_for(&c.kind) == t.kind)
+            })
     });
     let mut pasted = Vec::new();
     for (clip, from) in clips {
-        let Some(track) = onto.or_else(|| project.track(*from).map(|t| t.id)) else {
+        let Some(track) = onto.or_else(|| project.track(*from).filter(|t| t.frozen.is_none()).map(|t| t.id))
+        else {
             continue;
         };
         let id = project.alloc_id();
@@ -842,12 +871,15 @@ pub fn prune_sources(project: &mut Project) {
             ClipKind::Audio(a) => Some(a.source),
             ClipKind::Midi(_) => None,
         })
+        .chain(project.tracks.iter().filter_map(|t| t.frozen).map(|f| f.source))
         .collect();
     project.sources.retain(|id, _| used.contains(id));
 }
 
 #[cfg(test)]
 mod tests {
+    use audio3ditor_types::Frozen;
+
     use super::*;
 
     fn project() -> (Project, Id, Id) {
@@ -1006,6 +1038,45 @@ mod tests {
         delete_time(&mut p, 0.0, 4.0);
         assert!(p.tracks[0].clips.is_empty());
         assert!(!p.looping.enabled, "nothing is left of the loop");
+    }
+
+    #[test]
+    fn frozen_renders_follow_time_edits_or_unfreeze() {
+        let mut p = Project::default();
+        let a = p.add_track(TrackKind::Instrument);
+        let b = p.add_track(TrackKind::Instrument);
+        let src = add_source(
+            &mut p,
+            "render",
+            AudioData {
+                sample_rate: 1000,
+                channels: vec![vec![0.1; 2000]],
+            },
+        );
+        // Two seconds at 120 BPM: 4 beats.
+        p.track_mut(a).unwrap().frozen = Some(Frozen {
+            source: src,
+            start: 8.0,
+        });
+        p.track_mut(b).unwrap().frozen = Some(Frozen {
+            source: src,
+            start: 2.0,
+        });
+        insert_time(&mut p, 4.0, 4.0);
+        assert_eq!(
+            p.track(a).unwrap().frozen.unwrap().start,
+            12.0,
+            "after the edit: moves"
+        );
+        assert!(p.track(b).unwrap().frozen.is_none(), "cut through: unfrozen");
+        delete_time(&mut p, 0.0, 2.0);
+        assert_eq!(p.track(a).unwrap().frozen.unwrap().start, 10.0);
+        // The render is kept when saving only while a track is frozen with it.
+        prune_sources(&mut p);
+        assert!(p.sources.contains_key(&src));
+        p.track_mut(a).unwrap().frozen = None;
+        prune_sources(&mut p);
+        assert!(p.sources.is_empty());
     }
 
     #[test]

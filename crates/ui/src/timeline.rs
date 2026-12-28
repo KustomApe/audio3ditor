@@ -119,6 +119,9 @@ fn clip_rect(geo: &Geometry, lane: Rect, start: f64, end: f64) -> Rect {
 fn hit(app: &App, geo: &Geometry, pos: Pos2) -> Option<(Id, Zone)> {
     let p = &app.session.project;
     let i = geo.track_at(pos.y, p.tracks.len())?;
+    if p.tracks[i].frozen.is_some() {
+        return None;
+    }
     let lane = geo.lane(i);
     p.tracks[i].clips.iter().rev().find_map(|c| {
         let r = clip_rect(geo, lane, c.start, c.end(p.bpm));
@@ -392,7 +395,7 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                 None => {
                     let p = &app.session.project;
                     if let Some(i) = geo.track_at(pos.y, p.tracks.len()) {
-                        if p.tracks[i].kind == TrackKind::Instrument {
+                        if p.tracks[i].kind == TrackKind::Instrument && p.tracks[i].frozen.is_none() {
                             let bar = p.beats_per_bar.max(1) as f64;
                             let start = (geo.beat(pos.x) / bar).floor().max(0.0) * bar;
                             let track = p.tracks[i].id;
@@ -420,7 +423,7 @@ fn clips_in(app: &App, geo: &Geometry, rect: Rect) -> Vec<Id> {
     }
     let p = &app.session.project;
     let mut ids = Vec::new();
-    for (i, track) in p.tracks.iter().enumerate() {
+    for (i, track) in p.tracks.iter().enumerate().filter(|(_, t)| t.frozen.is_none()) {
         let lane = geo.lane(i);
         for clip in &track.clips {
             if clip_rect(geo, lane, clip.start, clip.end(p.bpm)).intersects(rect) {
@@ -474,6 +477,14 @@ fn clip_menu(app: &mut App, ui: &mut Ui) {
     }
     if ui.button("Duplicate").clicked() {
         app.duplicate_selection();
+        ui.close_menu();
+    }
+    if ui
+        .button("Bounce in Place")
+        .on_hover_text("Render the clips with their track's instrument and effects onto a new audio track")
+        .clicked()
+    {
+        app.bounce_selection();
         ui.close_menu();
     }
     if ui.button("Export Clip…").clicked() {
@@ -729,7 +740,22 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
             continue;
         }
         let color = theme::track_color(track.color);
-        let dim = track.mute || (p.any_solo() && !track.solo);
+        let dim = track.mute || (p.any_solo() && !track.solo) || track.frozen.is_some();
+        if let Some(f) = &track.frozen {
+            let end = audio3ditor_core::bounce::frozen_end(p, f);
+            let r = Rect::from_min_max(
+                pos2(geo.x(f.start), lane.top() + 1.0),
+                pos2(geo.x(end), lane.bottom() - 1.0),
+            );
+            painter.rect_filled(r, CornerRadius::same(3), theme::ACCENT.gamma_multiply(0.12));
+            painter.text(
+                pos2(r.left().max(geo.lanes.left()) + 5.0, r.bottom() - 9.0),
+                Align2::LEFT_CENTER,
+                "❄ Frozen",
+                FontId::proportional(10.0),
+                theme::ACCENT,
+            );
+        }
         for (index, clip) in track.clips.iter().enumerate() {
             let r = clip_rect(geo, lane, clip.start, clip.end(bpm));
             if !r.intersects(geo.lanes) {
@@ -1015,6 +1041,8 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     let mut resize = None;
     let usual = app.view.track_height;
     let mut export_midi = None;
+    let mut bounce = None;
+    let mut freeze = None;
     let count = app.session.project.tracks.len();
     for i in 0..count {
         let lane = geo.lane(i);
@@ -1068,6 +1096,23 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                 export = Some(track.id);
                 ui.close_menu();
             }
+            ui.separator();
+            if ui.button("Bounce in Place").clicked() {
+                bounce = Some(track.id);
+                ui.close_menu();
+            }
+            if ui
+                .button(if track.frozen.is_some() {
+                    "Unfreeze"
+                } else {
+                    "Freeze"
+                })
+                .on_hover_text("Play a render of the track instead of its instrument and effects")
+                .clicked()
+            {
+                freeze = Some(track.id);
+                ui.close_menu();
+            }
             if track.kind == TrackKind::Instrument && ui.button("Export Track as MIDI…").clicked() {
                 export_midi = Some(track.id);
                 ui.close_menu();
@@ -1116,9 +1161,10 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
             [rect.left_bottom(), rect.right_bottom()],
             Stroke::new(1.0_f32, theme::BG),
         );
-        let kind = match track.kind {
-            TrackKind::Audio => "AUDIO",
-            TrackKind::Instrument => "SYNTH",
+        let kind = match (track.frozen.is_some(), track.kind) {
+            (true, _) => "❄ FROZEN",
+            (_, TrackKind::Audio) => "AUDIO",
+            (_, TrackKind::Instrument) => "SYNTH",
         };
         painter.text(
             rect.right_top() + vec2(-24.0, 12.0),
@@ -1211,6 +1257,12 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     }
     if let Some(id) = export_midi {
         app.export_midi_dialog(MidiScope::Track(id));
+    }
+    if let Some(id) = bounce {
+        app.bounce_track(id);
+    }
+    if let Some(id) = freeze {
+        app.toggle_freeze(id);
     }
     if let Some(id) = export {
         app.selected_track = Some(id);

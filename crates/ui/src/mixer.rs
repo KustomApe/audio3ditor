@@ -82,7 +82,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             }
                         });
                         ui.separator();
-                        effects(ui, &mut track.effects, ("track", id));
+                        if track.frozen.is_some() {
+                            ui.label(RichText::new("❄ Frozen").small().color(theme::ACCENT))
+                                .on_hover_text("Unfreeze the track to change its effects");
+                        } else {
+                            effects(ui, &mut track.effects, ("track", id));
+                        }
                         if !buses.is_empty() {
                             ui.separator();
                             if let Some(bus) = sends(ui, &mut track.sends, &buses) {

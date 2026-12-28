@@ -610,6 +610,17 @@ pub struct Track {
         skip_serializing_if = "Track::is_default_height"
     )]
     pub height: f32,
+    /// The track's sound rendered to audio, played in place of its clips, instrument and effects
+    /// while it is frozen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen: Option<Frozen>,
+}
+
+/// A frozen track's render: `source` plays from `start` beats, before the track's volume and pan.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Frozen {
+    pub source: Id,
+    pub start: f64,
 }
 
 impl Track {
@@ -857,6 +868,7 @@ impl Project {
             plugin: None,
             sends: Vec::new(),
             height: 1.0,
+            frozen: None,
         });
         id
     }
