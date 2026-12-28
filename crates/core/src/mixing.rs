@@ -189,6 +189,11 @@ impl MasteringPreset {
 /// Replaces the master bus's effects with `preset`'s chain.
 pub fn apply_mastering(project: &mut Project, preset: MasteringPreset) {
     project.master.effects = preset.chain();
+    // The old effects' automation would land on the new ones.
+    project
+        .master
+        .automation
+        .retain(|l| l.param.effect_slot().is_none());
 }
 
 #[cfg(test)]

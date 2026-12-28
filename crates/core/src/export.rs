@@ -264,6 +264,7 @@ pub fn export_stems(
             let mut p = offline(project);
             p.master.effects.clear();
             p.master.volume_db = 0.0;
+            p.master.automation.clear();
             solo(&mut p, id);
             let name = p.track(id).map(|t| t.name.as_str()).unwrap_or_default();
             let path = dir.join(stem_file_name(&project.name, i, name, ext));
@@ -392,6 +393,7 @@ pub fn render_track(
     let mut p = offline(project);
     p.master.effects.clear();
     p.master.volume_db = 0.0;
+    p.master.automation.clear();
     for bus in &mut p.buses {
         bus.mute = true;
     }

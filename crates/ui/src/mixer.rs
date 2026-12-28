@@ -1,15 +1,16 @@
 //! Channel strips: volume, pan, mute/solo, meters, insert effects and sends; effect-return buses;
 //! and the master bus with its loudness meter and mastering presets.
 
+use audio3ditor_core::edit;
 use audio3ditor_core::mixing::{self, BusPreset, DEFAULT_SEND_DB, MasteringPreset};
 use audio3ditor_dsp::LoudnessReading;
 use audio3ditor_types::{
-    AmpModel, AutomationParam, Cabinet, Effect, EffectKind, FilterMode, Id, LfoShape, ModulationMode,
-    TrackKind, TrackSend,
+    AmpModel, Automatable, AutomationParam, Cabinet, Effect, EffectKind, FilterMode, Id, LfoShape,
+    ModulationMode, Strip, TrackKind, TrackSend,
 };
 use egui::{Color32, CornerRadius, RichText, Ui, vec2};
 
-use crate::{App, theme, widgets};
+use crate::{App, automation, theme, widgets};
 
 const STRIP_W: f32 = 176.0;
 
@@ -20,6 +21,31 @@ enum Action {
     AddBus(BusPreset),
     RemoveBus(Id),
     Master(MasteringPreset),
+    ShowLane(Strip, AutomationParam, bool),
+}
+
+/// The fader's and pan's values now, where automation moves them.
+fn mix_automated(strip: &dyn Automatable, position: f64) -> [Option<f32>; 2] {
+    AutomationParam::MIX.map(|param| {
+        (strip.control(param).is_some() && strip.is_automated(param))
+            .then(|| strip.automated(param, position))
+    })
+}
+
+/// Which of `strip`'s effects have settings that follow automation.
+fn automated_effects(strip: &dyn Automatable) -> Vec<bool> {
+    (0..strip.chain().len())
+        .map(|slot| strip.automates_effect(slot))
+        .collect()
+}
+
+/// Removes or moves an effect of `strip`, taking its lanes with it.
+fn apply_chain(edit: Option<ChainEdit>, strip: &mut dyn Automatable) {
+    match edit {
+        Some(ChainEdit::Remove(i)) => strip.remove_effect(i),
+        Some(ChainEdit::Swap(a, b)) => strip.swap_effects(a, b),
+        None => {}
+    }
 }
 
 pub fn show(app: &mut App, ui: &mut Ui) {
@@ -76,11 +102,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                 .color(theme::TEXT_DIM),
                             );
                         });
-                        let automated = AutomationParam::MIX.map(|param| {
-                            track
-                                .is_automated(param)
-                                .then(|| track.automated(param, position))
-                        });
+                        let automated = mix_automated(&*track, position);
                         fader(ui, &mut track.volume_db, &mut track.pan, meter, automated);
                         ui.horizontal(|ui| {
                             let on = track.mute;
@@ -109,19 +131,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             ui.label(RichText::new("❄ Frozen").small().color(theme::ACCENT))
                                 .on_hover_text("Unfreeze the track to change its effects");
                         } else {
-                            let automated = (0..track.effects.len())
-                                .map(|slot| {
-                                    track.automation.iter().any(|l| {
-                                        !l.points.is_empty()
-                                            && l.param.effect_slot().is_some_and(|s| s == slot)
-                                    })
-                                })
-                                .collect::<Vec<_>>();
-                            match effects(ui, &mut track.effects, ("track", id), &keys, &automated) {
-                                Some(ChainEdit::Remove(i)) => track.remove_effect(i),
-                                Some(ChainEdit::Swap(a, b)) => track.swap_effects(a, b),
-                                None => {}
-                            }
+                            let automated = automated_effects(&*track);
+                            let edit = effects(ui, &mut track.effects, ("track", id), &keys, &automated);
+                            apply_chain(edit, track);
                         }
                         if !buses.is_empty() {
                             ui.separator();
@@ -152,7 +164,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                 }
                             });
                         });
-                        fader(ui, &mut bus.volume_db, &mut bus.pan, meter, [None; 2]);
+                        let automated = mix_automated(&*bus, position);
+                        fader(ui, &mut bus.volume_db, &mut bus.pan, meter, automated);
                         ui.horizontal(|ui| {
                             let on = bus.mute;
                             ui.toggle_value(
@@ -160,11 +173,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                 RichText::new("M").color(if on { theme::MUTE } else { theme::TEXT }),
                             )
                             .on_hover_text("Mute");
-                            ui.label(RichText::new("return").small().color(theme::TEXT_DIM));
+                            if let Some((param, on)) = automation::menu(ui, &*bus) {
+                                action = Some(Action::ShowLane(Strip::Bus(id), param, on));
+                            }
                         });
                         ui.separator();
-                        let edit = effects(ui, &mut bus.effects, ("bus", id), &all_tracks, &[]);
-                        ChainEdit::apply(edit, &mut bus.effects);
+                        let automated = automated_effects(&*bus);
+                        let edit = effects(ui, &mut bus.effects, ("bus", id), &all_tracks, &automated);
+                        apply_chain(edit, bus);
                     });
                 }
                 ui.vertical(|ui| {
@@ -203,11 +219,16 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         });
                     });
                     let mut pan = 0.0;
-                    fader(ui, &mut m.volume_db, &mut pan, master, [None; 2]);
+                    let automated = mix_automated(&*m, position);
+                    fader(ui, &mut m.volume_db, &mut pan, master, automated);
+                    if let Some((param, on)) = automation::menu(ui, &*m) {
+                        action = Some(Action::ShowLane(Strip::Master, param, on));
+                    }
                     loudness_panel(ui, loudness);
                     ui.separator();
-                    let edit = effects(ui, &mut m.effects, ("master", 0), &all_tracks, &[]);
-                    ChainEdit::apply(edit, &mut m.effects);
+                    let automated = automated_effects(&*m);
+                    let edit = effects(ui, &mut m.effects, ("master", 0), &all_tracks, &automated);
+                    apply_chain(edit, m);
                 });
             });
         });
@@ -226,6 +247,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         }
         Some(Action::RemoveBus(id)) => project.remove_bus(id),
         Some(Action::Master(preset)) => mixing::apply_mastering(project, preset),
+        Some(Action::ShowLane(strip, param, on)) => edit::show_automation(project, strip, param, on),
         None => {}
     }
 }
@@ -408,19 +430,6 @@ fn fader(ui: &mut Ui, volume_db: &mut f32, pan: &mut f32, meter: [f32; 2], autom
 enum ChainEdit {
     Remove(usize),
     Swap(usize, usize),
-}
-
-impl ChainEdit {
-    /// Makes `edit` on a chain without automation.
-    fn apply(edit: Option<ChainEdit>, list: &mut Vec<Effect>) {
-        match edit {
-            Some(ChainEdit::Remove(i)) if i < list.len() => {
-                list.remove(i);
-            }
-            Some(ChainEdit::Swap(a, b)) if a.max(b) < list.len() => list.swap(a, b),
-            _ => {}
-        }
-    }
 }
 
 /// The effect chain `list`. `automated` says which effects have settings that follow automation.
