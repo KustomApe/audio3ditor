@@ -49,6 +49,8 @@ Drag from an empty spot to select notes with a rectangle, Shift-click to add a n
 
 In the **Velocity** lane below, drag a note's bar up or down to change its velocity. Dragging a selected note's bar changes every selected note by as much. The Velocity field in the toolbar shows the selected notes' velocity, or the velocity of new notes when none is selected. The panel on the right adjusts the track's synth: drag a knob up or down, hold Shift for fine steps, and double-click to reset it.
 
+The synth has two oscillators (the second with its own wave, octave and Mix), noise, a low-pass, high-pass or band-pass filter, a filter envelope (Env sets how many octaves it moves the cutoff) and an LFO that moves the pitch, the cutoff or the level, starting again with each note. The **Presets** menu loads the presets that come with the app, and **Save Preset…** and **Load Preset…** keep settings in `.a3dsynth` files. Every newer setting starts off, so older projects sound as they did.
+
 **Quantize** snaps notes to the snap grid. Raise **Swing** next to it above 50% to delay the second of every two grid steps (67% gives a triplet feel). Quantize, the transpose buttons and the **Tools** menu act on the selected notes, or on every note of the clip when none is selected:
 
 - **Humanize**: moves timing (± milliseconds) and velocity (±) a little, at random

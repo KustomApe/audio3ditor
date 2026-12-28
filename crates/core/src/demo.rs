@@ -45,6 +45,7 @@ pub fn demo_project() -> Project {
         cutoff_hz: 1800.0,
         resonance: 0.7,
         gain_db: -14.0,
+        ..Synth::default()
     };
     t.effects.push(Effect {
         enabled: true,
@@ -82,6 +83,7 @@ pub fn demo_project() -> Project {
         cutoff_hz: 700.0,
         resonance: 1.2,
         gain_db: -10.0,
+        ..Synth::default()
     };
     t.effects.push(Effect {
         enabled: true,
@@ -119,6 +121,7 @@ pub fn demo_project() -> Project {
         cutoff_hz: 6000.0,
         resonance: 0.7,
         gain_db: -10.0,
+        ..Synth::default()
     };
     t.effects.push(Effect {
         enabled: true,

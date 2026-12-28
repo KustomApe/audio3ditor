@@ -11,6 +11,7 @@ pub mod io;
 mod m4a;
 pub mod mixing;
 pub mod plugins;
+pub mod presets;
 pub mod tap;
 pub mod update;
 
