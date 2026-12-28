@@ -2,7 +2,7 @@
 //! chain; its settings come from the project on every block, so knobs take effect immediately.
 
 use audio3ditor_types::{
-    BandShape, Effect, EffectKind, EqBand, FilterMode, LfoShape, ModulationMode, db_to_gain, gain_to_db,
+    BandShape, Effect, EffectKind, EqBand, FilterMode, Id, LfoShape, ModulationMode, db_to_gain, gain_to_db,
 };
 
 use crate::amp::{Amp, AmpSettings};
@@ -277,6 +277,21 @@ impl Clock {
     }
 }
 
+/// The sound of the tracks that compressors listen to this block, by track, so a compressor can
+/// duck under another track. A compressor whose track is not here listens to its own input.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Keys<'a>(pub &'a [(Id, Vec<f32>, Vec<f32>)]);
+
+impl Keys<'_> {
+    fn get(&self, track: Option<Id>) -> Option<(&[f32], &[f32])> {
+        let track = track?;
+        self.0
+            .iter()
+            .find(|(id, ..)| *id == track)
+            .map(|(_, l, r)| (l.as_slice(), r.as_slice()))
+    }
+}
+
 /// A noise gate's memory.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Gate {
@@ -400,6 +415,8 @@ impl Bands {
 #[derive(Debug, Clone)]
 pub struct Multiband {
     bands: [Bands; 2],
+    /// Splits the sidechain key into the same bands.
+    key_bands: [Bands; 2],
     env_db: [f32; 3],
 }
 
@@ -515,6 +532,7 @@ impl EffectState {
             EffectKind::Distortion { .. } => EffectState::Distortion,
             EffectKind::Multiband { .. } => EffectState::Multiband(Box::new(Multiband {
                 bands: [Bands::default(); 2],
+                key_bands: [Bands::default(); 2],
                 env_db: [0.0; 3],
             })),
             EffectKind::StereoWidth { .. } => EffectState::StereoWidth,
@@ -557,6 +575,7 @@ impl EffectState {
         r: &mut [f32],
         sample_rate: f32,
         clock: Clock,
+        keys: Keys,
     ) {
         match (self, kind) {
             (
@@ -587,6 +606,7 @@ impl EffectState {
                     attack_ms,
                     release_ms,
                     makeup_db,
+                    sidechain,
                 },
             ) => {
                 let (att, rel) = (
@@ -594,8 +614,13 @@ impl EffectState {
                     one_pole(*release_ms, sample_rate),
                 );
                 let slope = 1.0 - 1.0 / ratio.max(1.0);
-                for (a, b) in l.iter_mut().zip(r.iter_mut()) {
-                    let level = gain_to_db(a.abs().max(b.abs()));
+                let key = keys.get(*sidechain);
+                for (i, (a, b)) in l.iter_mut().zip(r.iter_mut()).enumerate() {
+                    let (ka, kb) = match key {
+                        Some((kl, kr)) => (kl[i], kr[i]),
+                        None => (*a, *b),
+                    };
+                    let level = gain_to_db(ka.abs().max(kb.abs()));
                     let reduction = compress(env_db, level, *threshold_db, slope, att, rel);
                     let g = db_to_gain(makeup_db - reduction);
                     *a *= g;
@@ -650,11 +675,12 @@ impl EffectState {
                     attack_ms,
                     release_ms,
                     makeup_db,
+                    sidechain,
                 },
             ) => {
                 let low = low_hz.clamp(20.0, sample_rate * 0.45);
                 let high = high_hz.clamp(low * 1.5, sample_rate * 0.45);
-                for bands in &mut mb.bands {
+                for bands in mb.bands.iter_mut().chain(&mut mb.key_bands) {
                     bands.lower.set(low, sample_rate);
                     bands.upper.set(high, sample_rate);
                     bands.phase.set(high, sample_rate);
@@ -665,12 +691,17 @@ impl EffectState {
                 );
                 let slope = 1.0 - 1.0 / ratio.max(1.0);
                 let makeup = db_to_gain(*makeup_db);
-                for (a, b) in l.iter_mut().zip(r.iter_mut()) {
+                let key = keys.get(*sidechain);
+                for (i, (a, b)) in l.iter_mut().zip(r.iter_mut()).enumerate() {
                     let left = mb.bands[0].split(*a);
                     let right = mb.bands[1].split(*b);
+                    let (key_l, key_r) = match key {
+                        Some((kl, kr)) => (mb.key_bands[0].split(kl[i]), mb.key_bands[1].split(kr[i])),
+                        None => (left, right),
+                    };
                     let (mut out_l, mut out_r) = (0.0, 0.0);
                     for band in 0..3 {
-                        let level = gain_to_db(left[band].abs().max(right[band].abs()));
+                        let level = gain_to_db(key_l[band].abs().max(key_r[band].abs()));
                         let reduction =
                             compress(&mut mb.env_db[band], level, threshold_db[band], slope, att, rel);
                         let g = db_to_gain(-reduction);
@@ -873,6 +904,7 @@ impl Chain {
         r: &mut [f32],
         sample_rate: f32,
         clock: Clock,
+        keys: Keys,
     ) {
         self.slots.truncate(effects.len());
         for (i, effect) in effects.iter().enumerate() {
@@ -882,7 +914,7 @@ impl Chain {
                 None => self.slots.push(EffectState::new(&effect.kind, sample_rate)),
             }
             if effect.enabled {
-                self.slots[i].process(&effect.kind, l, r, sample_rate, clock);
+                self.slots[i].process(&effect.kind, l, r, sample_rate, clock, keys);
             }
         }
     }
@@ -895,6 +927,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn multiband_listens_to_its_sidechain() {
+        let fx = [Effect {
+            enabled: true,
+            kind: EffectKind::Multiband {
+                low_hz: 200.0,
+                high_hz: 3000.0,
+                threshold_db: [-30.0; 3],
+                ratio: 10.0,
+                attack_ms: 0.1,
+                release_ms: 20.0,
+                makeup_db: 0.0,
+                sidechain: Some(5),
+            },
+        }];
+        let tone = |hz: f32, level: f32| -> Vec<f32> {
+            (0..9600)
+                .map(|i| (i as f32 / 48000.0 * hz * std::f32::consts::TAU).sin() * level)
+                .collect()
+        };
+        let tail_peak = |x: &[f32]| x[4800..].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let run = |key: Vec<f32>| {
+            let (mut l, mut r) = (tone(1000.0, 0.5), tone(1000.0, 0.5));
+            let keys = [(5, key.clone(), key)];
+            Chain::default().process(&fx, &mut l, &mut r, 48000.0, Clock::default(), Keys(&keys));
+            tail_peak(&l)
+        };
+        assert!(
+            run(vec![0.0; 9600]) > 0.45,
+            "a silent key leaves the loud input alone"
+        );
+        assert!(
+            run(tone(60.0, 1.0)) > 0.45,
+            "a key in another band leaves this band alone"
+        );
+        assert!(run(tone(1000.0, 1.0)) < 0.1, "a key in the same band ducks it");
+    }
+
+    #[test]
     fn flat_eq_passes_signal() {
         let mut chain = Chain::default();
         let fx = [Effect {
@@ -904,7 +974,7 @@ mod tests {
         let mut l: Vec<f32> = (0..256).map(|i| (i as f32 * 0.1).sin()).collect();
         let mut r = l.clone();
         let expected = l.clone();
-        chain.process(&fx, &mut l, &mut r, 48000.0, Clock::default());
+        chain.process(&fx, &mut l, &mut r, 48000.0, Clock::default(), Keys::default());
         for (a, b) in l.iter().zip(&expected) {
             assert!((a - b).abs() < 1e-4);
         }
@@ -921,17 +991,18 @@ mod tests {
                 attack_ms: 0.1,
                 release_ms: 50.0,
                 makeup_db: 0.0,
+                sidechain: None,
             },
         }];
         let mut l = vec![1.0f32; 4800];
         let mut r = l.clone();
-        chain.process(&fx, &mut l, &mut r, 48000.0, Clock::default());
+        chain.process(&fx, &mut l, &mut r, 48000.0, Clock::default(), Keys::default());
         assert!(l[4799] < 0.2, "{}", l[4799]);
     }
 
     fn run(kind: EffectKind, l: &mut [f32], r: &mut [f32], sample_rate: f32) {
         let fx = [Effect { enabled: true, kind }];
-        Chain::default().process(&fx, l, r, sample_rate, Clock::default());
+        Chain::default().process(&fx, l, r, sample_rate, Clock::default(), Keys::default());
     }
 
     fn sine(hz: f32, amp: f32, frames: usize) -> Vec<f32> {
@@ -996,6 +1067,7 @@ mod tests {
             attack_ms: 10.0,
             release_ms: 100.0,
             makeup_db: 0.0,
+            sidechain: None,
         };
         for hz in [60.0, 200.0, 1000.0, 3000.0, 9000.0] {
             let input = sine(hz, 0.5, 48000);
@@ -1016,6 +1088,7 @@ mod tests {
             attack_ms: 1.0,
             release_ms: 100.0,
             makeup_db: 0.0,
+            sidechain: None,
         };
         let level = |hz: f32| {
             let mut l = sine(hz, 0.5, 48000);
@@ -1041,7 +1114,7 @@ mod tests {
         let mut l = vec![0.0f32; 100];
         l[0] = 1.0;
         let mut r = l.clone();
-        chain.process(&fx, &mut l, &mut r, 48000.0, Clock::default());
+        chain.process(&fx, &mut l, &mut r, 48000.0, Clock::default(), Keys::default());
         assert_eq!(l[0], 0.0);
         assert_eq!(l[48], 1.0);
     }
@@ -1210,10 +1283,10 @@ mod tests {
         };
         let mut whole = vec![1.0; 9600];
         let mut r = whole.clone();
-        Chain::default().process(&fx, &mut whole, &mut r, 48000.0, clock(1.0));
+        Chain::default().process(&fx, &mut whole, &mut r, 48000.0, clock(1.0), Keys::default());
         let mut late = vec![1.0; 4800];
         let mut r = late.clone();
-        Chain::default().process(&fx, &mut late, &mut r, 48000.0, clock(1.1));
+        Chain::default().process(&fx, &mut late, &mut r, 48000.0, clock(1.1), Keys::default());
         for (a, b) in whole[4800..].iter().zip(&late) {
             assert!((a - b).abs() < 1e-4);
         }

@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use audio3ditor_types::{
-    AudioClip, AudioData, Clip, ClipKind, FadeCurve, Id, LoopRegion, Marker, MidiClip, Note, PluginInstance,
-    Project, Source, Track, TrackKind, gain_to_db,
+    AudioClip, AudioData, Clip, ClipKind, EffectKind, FadeCurve, Id, LoopRegion, Marker, MidiClip, Note,
+    PluginInstance, Project, Source, Track, TrackKind, gain_to_db,
 };
 
 /// The shortest a clip may be trimmed to, in beats.
@@ -878,8 +878,24 @@ pub fn add_plugin_track(project: &mut Project, plugin: PluginInstance) -> Id {
     id
 }
 
+/// Deletes `track`. Compressors that listened to it listen to their own input again.
 pub fn delete_track(project: &mut Project, track: Id) {
     project.tracks.retain(|t| t.id != track);
+    let effects = project
+        .tracks
+        .iter_mut()
+        .flat_map(|t| &mut t.effects)
+        .chain(project.buses.iter_mut().flat_map(|b| &mut b.effects))
+        .chain(&mut project.master.effects);
+    for e in effects {
+        if let EffectKind::Compressor { sidechain, .. } | EffectKind::Multiband { sidechain, .. } =
+            &mut e.kind
+        {
+            if *sidechain == Some(track) {
+                *sidechain = None;
+            }
+        }
+    }
 }
 
 /// Copies `track` with its clips, effects, sends and instrument to just below it, sharing the
@@ -1259,6 +1275,23 @@ mod tests {
 
         assert_eq!(clips_span(&p, &[a, b]), Some((0.0, 10.0)));
         assert_eq!(clips_span(&p, &[]), None);
+    }
+
+    #[test]
+    fn deleting_a_track_unhooks_compressors_listening_to_it() {
+        let mut p = Project::default();
+        let kick = p.add_track(TrackKind::Audio);
+        let bass = p.add_track(TrackKind::Audio);
+        let mut kind = EffectKind::defaults()[1].clone();
+        if let EffectKind::Compressor { sidechain, .. } = &mut kind {
+            *sidechain = Some(kick);
+        }
+        let fx = audio3ditor_types::Effect { enabled: true, kind };
+        p.track_mut(bass).unwrap().effects.push(fx.clone());
+        p.master.effects.push(fx);
+        delete_track(&mut p, kick);
+        assert_eq!(p.track(bass).unwrap().effects[0].kind.sidechain(), None);
+        assert_eq!(p.master.effects[0].kind.sidechain(), None);
     }
 
     #[test]

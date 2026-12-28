@@ -185,6 +185,11 @@ pub enum EffectKind {
         attack_ms: f32,
         release_ms: f32,
         makeup_db: f32,
+        /// The track whose sound drives the compressor instead of its own input, to duck under a
+        /// kick. The key is that track after its effects and before its fader, so it works while
+        /// the track is muted.
+        #[serde(default)]
+        sidechain: Option<Id>,
     },
     Delay {
         time_ms: f32,
@@ -210,6 +215,10 @@ pub enum EffectKind {
         attack_ms: f32,
         release_ms: f32,
         makeup_db: f32,
+        /// The track whose sound drives each band, split into the same bands, as for
+        /// [`EffectKind::Compressor`].
+        #[serde(default)]
+        sidechain: Option<Id>,
     },
     /// Mid/side width: 0 is mono, 1 leaves the image alone, 2 doubles the side signal.
     StereoWidth {
@@ -474,6 +483,14 @@ impl Cabinet {
 }
 
 impl EffectKind {
+    /// The track a compressor listens to instead of its own input.
+    pub fn sidechain(&self) -> Option<Id> {
+        match self {
+            EffectKind::Compressor { sidechain, .. } | EffectKind::Multiband { sidechain, .. } => *sidechain,
+            _ => None,
+        }
+    }
+
     pub fn defaults() -> [EffectKind; 14] {
         [
             EffectKind::Eq {
@@ -489,6 +506,7 @@ impl EffectKind {
                 attack_ms: 10.0,
                 release_ms: 120.0,
                 makeup_db: 0.0,
+                sidechain: None,
             },
             EffectKind::Delay {
                 time_ms: 375.0,
@@ -509,6 +527,7 @@ impl EffectKind {
                 attack_ms: 20.0,
                 release_ms: 200.0,
                 makeup_db: 0.0,
+                sidechain: None,
             },
             EffectKind::StereoWidth { width: 1.0 },
             EffectKind::Limiter {
@@ -922,6 +941,86 @@ impl Project {
         self.tracks.iter().any(|t| t.solo)
     }
 
+    /// The tracks that track `track`'s compressors listen to. A frozen track plays its render and
+    /// listens to none.
+    pub fn sidechain_sources(&self, track: Id) -> Vec<Id> {
+        let Some(t) = self.track(track).filter(|t| t.frozen.is_none()) else {
+            return Vec::new();
+        };
+        let mut sources: Vec<Id> = t
+            .effects
+            .iter()
+            .filter_map(|e| e.kind.sidechain())
+            .filter(|&s| self.track(s).is_some())
+            .collect();
+        sources.sort_unstable();
+        sources.dedup();
+        sources
+    }
+
+    /// Every track that a compressor anywhere listens to: on a track, a bus or the master.
+    pub fn sidechain_keys(&self) -> Vec<Id> {
+        let effects = self
+            .tracks
+            .iter()
+            .filter(|t| t.frozen.is_none())
+            .flat_map(|t| &t.effects)
+            .chain(self.buses.iter().flat_map(|b| &b.effects))
+            .chain(&self.master.effects);
+        let mut keys: Vec<Id> = effects
+            .filter_map(|e| e.kind.sidechain())
+            .filter(|&s| self.track(s).is_some())
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
+    /// Whether track `track` listening to track `source` would make a loop: a track can't listen
+    /// to itself, nor to a track that listens to it, however indirectly.
+    pub fn sidechain_loops(&self, track: Id, source: Id) -> bool {
+        let mut seen = Vec::new();
+        let mut stack = vec![source];
+        while let Some(t) = stack.pop() {
+            if t == track {
+                return true;
+            }
+            if !seen.contains(&t) {
+                seen.push(t);
+                stack.extend(self.sidechain_sources(t));
+            }
+        }
+        false
+    }
+
+    /// The tracks in the order they are mixed: each after the tracks its compressors listen to,
+    /// otherwise in their own order. Tracks caught in a loop come last, in their own order.
+    pub fn mix_order(&self) -> Vec<usize> {
+        let mut order = Vec::with_capacity(self.tracks.len());
+        let mut done = vec![false; self.tracks.len()];
+        loop {
+            let before = order.len();
+            for (i, t) in self.tracks.iter().enumerate() {
+                if done[i] {
+                    continue;
+                }
+                let ready = self
+                    .sidechain_sources(t.id)
+                    .iter()
+                    .all(|&s| self.tracks.iter().position(|x| x.id == s).is_none_or(|j| done[j]));
+                if ready {
+                    done[i] = true;
+                    order.push(i);
+                }
+            }
+            if order.len() == before {
+                break;
+            }
+        }
+        order.extend((0..self.tracks.len()).filter(|&i| !done[i]));
+        order
+    }
+
     pub fn add_track(&mut self, kind: TrackKind) -> Id {
         let id = self.alloc_id();
         let n = self.tracks.len();
@@ -999,6 +1098,37 @@ pub fn note_name(pitch: u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidechains_order_the_mix_and_refuse_loops() {
+        let mut p = Project::default();
+        let [a, b, c] = [(); 3].map(|_| p.add_track(TrackKind::Audio));
+        let listen = |p: &mut Project, track: Id, to: Id| {
+            let mut kind = EffectKind::defaults()[1].clone();
+            if let EffectKind::Compressor { sidechain, .. } = &mut kind {
+                *sidechain = Some(to);
+            }
+            p.track_mut(track)
+                .unwrap()
+                .effects
+                .push(Effect { enabled: true, kind });
+        };
+        assert_eq!(p.mix_order(), vec![0, 1, 2]);
+        // a listens to b, b to c: c, then b, then a.
+        listen(&mut p, a, b);
+        listen(&mut p, b, c);
+        assert_eq!(p.mix_order(), vec![2, 1, 0]);
+        assert_eq!(p.sidechain_keys(), vec![b, c]);
+        assert!(p.sidechain_loops(c, a), "c listening to a would loop through b");
+        assert!(p.sidechain_loops(a, a), "nor to itself");
+        assert!(!p.sidechain_loops(c, c + 100), "a missing track can't loop");
+        assert!(!p.sidechain_loops(a, c));
+        // A loop anyway: every track is still mixed.
+        listen(&mut p, c, a);
+        let mut order = p.mix_order();
+        order.sort_unstable();
+        assert_eq!(order, vec![0, 1, 2]);
+    }
 
     #[test]
     fn lfo_shapes_start_at_the_top() {
