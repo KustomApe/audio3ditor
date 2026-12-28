@@ -81,6 +81,10 @@ A track saves its own copy of the settings, so a song still plays after you remo
 
 Chorus / Flanger and Tremolo take their sway from the playhead, so starting playback part-way in, or exporting, sounds the same.
 
+**Parametric EQ**: an EQ of up to 8 bands, each a Bell, Low shelf, High shelf, High-pass or Low-pass. Its panel draws the frequency response as a curve. Drag a band's point to change its frequency and gain, scroll over the point to change its Q, and double-click empty space to add a bell there. Each band's row has its on/off switch, shape, Freq, Gain and Q knobs and × to remove it; "＋ Band" adds one.
+
+**Spectrum analyser**: **View ▸ Spectrum Analyzer** shows the master's frequency spectrum (an FFT over about 85 ms). With a track selected, the track's own sound (after its volume and pan) is drawn over it in the track's colour.
+
 **Guitar amp**: the **Amp** effect in "＋ Effect" puts a guitar, recorded or from the Guitar plugin, through a valve amp and speaker cabinet: noise gate → input filter → valve preamp stages (4× oversampled) → tone stack → a power amp whose supply sags → cabinet and microphone.
 
 - **Model**: Clean (one stage), Crunch (two), Lead (three) or High Gain (four). More stages distort more and keep the low end tighter.

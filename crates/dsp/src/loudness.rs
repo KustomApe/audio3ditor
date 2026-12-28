@@ -167,7 +167,7 @@ impl Loudness {
             let (count, power) = (from..BINS).fold((0u64, 0.0), |(c, p), i| {
                 (c + self.hist_count[i] as u64, p + self.hist_power[i])
             });
-            (count > 0).then(|| power / count as f64)
+            (count > 0).then_some(power / count as f64)
         };
         let Some(absolute) = gated(0) else {
             return f32::NEG_INFINITY;

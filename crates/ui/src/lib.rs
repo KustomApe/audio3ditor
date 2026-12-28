@@ -1,8 +1,10 @@
 //! The Audio3ditor window: transport, arrangement timeline, piano roll, clip editor and mixer.
 
+mod analyzer;
 mod catalog;
 mod devices;
 mod editor;
+mod eq;
 mod export;
 mod licenses;
 mod mixer;
@@ -167,6 +169,7 @@ pub struct App {
     pub(crate) export: export::Exporter,
     pending: Option<Pending>,
     pub(crate) autosave: recovery::Autosaver,
+    pub(crate) analyzer: analyzer::Analyzer,
     /// Recently opened or saved projects, newest first.
     recent: Vec<PathBuf>,
     allow_close: bool,
@@ -241,6 +244,7 @@ impl App {
             export: export::Exporter::new(device_rate),
             pending: None,
             autosave: recovery::Autosaver::new(),
+            analyzer: Default::default(),
             recent: recovery::load_recent(cc.storage),
             allow_close: false,
             title: String::new(),
@@ -1473,6 +1477,8 @@ impl App {
                     ui.close_menu();
                 }
                 ui.checkbox(&mut self.view.follow, "Follow Playhead");
+                ui.checkbox(&mut self.analyzer.open, "Spectrum Analyzer")
+                    .on_hover_text("The master's spectrum, with the selected track's over it");
                 ui.checkbox(&mut self.snap_to_edges, "Snap to Clip Edges")
                     .on_hover_text("Dragged clips and their edges snap to other clips, markers, the loop and the playhead; hold ⌥ to drag freely");
             });
@@ -1546,6 +1552,7 @@ impl App {
 
         export::window(self, ctx);
         devices::window(self, ctx);
+        analyzer::window(self, ctx);
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {

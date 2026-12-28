@@ -264,6 +264,10 @@ pub enum EffectKind {
         /// The filter's Q, from 0.5 (gentle) to 12 (sharp peak).
         resonance: f32,
     },
+    /// An EQ of up to [`EqBand::MAX`] bands of any shape.
+    ParametricEq {
+        bands: Vec<EqBand>,
+    },
     /// Turns the level (tremolo) or the position (auto-pan) up and down with an LFO.
     Tremolo {
         shape: LfoShape,
@@ -275,6 +279,70 @@ pub enum EffectKind {
         /// Pans from side to side rather than turning the level up and down.
         pan: bool,
     },
+}
+
+/// One band of an `EffectKind::ParametricEq`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EqBand {
+    pub enabled: bool,
+    pub shape: BandShape,
+    pub hz: f32,
+    /// The boost or cut of a bell or shelf; pass filters ignore it.
+    pub gain_db: f32,
+    pub q: f32,
+}
+
+impl EqBand {
+    /// The most bands a parametric EQ has.
+    pub const MAX: usize = 8;
+    pub const MIN_HZ: f32 = 20.0;
+    pub const MAX_HZ: f32 = 20000.0;
+    pub const MAX_DB: f32 = 24.0;
+
+    pub fn new(shape: BandShape, hz: f32) -> Self {
+        Self {
+            enabled: true,
+            shape,
+            hz,
+            gain_db: 0.0,
+            q: 0.707,
+        }
+    }
+
+    /// Whether the band's gain does anything.
+    pub fn has_gain(&self) -> bool {
+        !matches!(self.shape, BandShape::HighPass | BandShape::LowPass)
+    }
+}
+
+/// The response of an `EqBand`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BandShape {
+    Bell,
+    LowShelf,
+    HighShelf,
+    HighPass,
+    LowPass,
+}
+
+impl BandShape {
+    pub const ALL: [BandShape; 5] = [
+        BandShape::Bell,
+        BandShape::LowShelf,
+        BandShape::HighShelf,
+        BandShape::HighPass,
+        BandShape::LowPass,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BandShape::Bell => "Bell",
+            BandShape::LowShelf => "Low shelf",
+            BandShape::HighShelf => "High shelf",
+            BandShape::HighPass => "High-pass",
+            BandShape::LowPass => "Low-pass",
+        }
+    }
 }
 
 /// The sound of an `EffectKind::Modulation`.
@@ -406,7 +474,7 @@ impl Cabinet {
 }
 
 impl EffectKind {
-    pub fn defaults() -> [EffectKind; 13] {
+    pub fn defaults() -> [EffectKind; 14] {
         [
             EffectKind::Eq {
                 low_db: 0.0,
@@ -479,6 +547,14 @@ impl EffectKind {
                 cutoff_hz: 2000.0,
                 resonance: 0.707,
             },
+            EffectKind::ParametricEq {
+                bands: vec![
+                    EqBand::new(BandShape::HighPass, 30.0),
+                    EqBand::new(BandShape::LowShelf, 120.0),
+                    EqBand::new(BandShape::Bell, 1000.0),
+                    EqBand::new(BandShape::HighShelf, 8000.0),
+                ],
+            },
             EffectKind::Tremolo {
                 shape: LfoShape::Sine,
                 sync: true,
@@ -504,6 +580,7 @@ impl EffectKind {
             EffectKind::Gate { .. } => "Gate",
             EffectKind::Modulation { .. } => "Chorus / Flanger",
             EffectKind::Filter { .. } => "Filter",
+            EffectKind::ParametricEq { .. } => "Parametric EQ",
             EffectKind::Tremolo { .. } => "Tremolo / Auto-pan",
         }
     }

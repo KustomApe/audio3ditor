@@ -7,11 +7,12 @@ pub mod drums;
 pub mod effects;
 pub mod guitar;
 pub mod loudness;
+pub mod spectrum;
 pub mod synth;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use audio3ditor_types::{
     ClickSound, ClipKind, Frozen, Id, MidiClip, PluginEngine, Project, Track, TrackKind, db_to_gain,
@@ -29,6 +30,10 @@ pub struct Meters {
     tracks: Mutex<HashMap<Id, [f32; 2]>>,
     master: [AtomicU32; 2],
     loudness: [AtomicU32; 4],
+    /// The last moments of the master and of the watched track, for the spectrum analyser.
+    scopes: Mutex<(spectrum::Ring, spectrum::Ring)>,
+    /// The track whose sound goes to the second scope, or 0 for none.
+    watched: AtomicU64,
 }
 
 impl Default for Meters {
@@ -38,6 +43,8 @@ impl Default for Meters {
             tracks: Mutex::default(),
             master: Default::default(),
             loudness: [0; 4].map(|_| AtomicU32::new(none)),
+            scopes: Mutex::default(),
+            watched: AtomicU64::new(0),
         }
     }
 }
@@ -75,6 +82,37 @@ impl Meters {
         for (slot, peak) in self.master.iter().zip(master) {
             let old = f32::from_bits(slot.load(Ordering::Relaxed));
             slot.store(old.max(peak).to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// Sets the track whose sound the analyser shows next to the master's.
+    pub fn watch(&self, track: Option<Id>) {
+        let id = track.unwrap_or(0);
+        if self.watched.swap(id, Ordering::Relaxed) != id {
+            if let Ok(mut s) = self.scopes.lock() {
+                s.1.clear();
+            }
+        }
+    }
+
+    fn watched(&self) -> Option<Id> {
+        Some(self.watched.load(Ordering::Relaxed)).filter(|&id| id != 0)
+    }
+
+    /// The last [`spectrum::SCOPE_LEN`] samples of the master and of the watched track, in mono.
+    pub fn scopes(&self) -> (Vec<f32>, Vec<f32>) {
+        self.scopes
+            .lock()
+            .map(|s| (s.0.ordered(), s.1.ordered()))
+            .unwrap_or_default()
+    }
+
+    fn post_scopes(&self, master: (&[f32], &[f32]), track: Option<&[f32]>) {
+        if let Ok(mut s) = self.scopes.try_lock() {
+            s.0.push(master.0.iter().zip(master.1).map(|(a, b)| (a + b) * 0.5));
+            if let Some(t) = track {
+                s.1.push(t.iter().copied());
+            }
         }
     }
 
@@ -131,6 +169,8 @@ pub struct Engine {
     track_r: Vec<f32>,
     mix_l: Vec<f32>,
     mix_r: Vec<f32>,
+    /// The watched track's sound this block, in mono.
+    watched: Vec<f32>,
     peaks: Vec<(Id, [f32; 2])>,
     limit: bool,
 }
@@ -147,6 +187,7 @@ impl Engine {
             track_r: vec![0.0; MAX_BLOCK],
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
+            watched: vec![0.0; MAX_BLOCK],
             peaks: Vec::new(),
             limit: true,
         }
@@ -213,6 +254,8 @@ impl Engine {
             state.r[..n].fill(0.0);
         }
         let any_solo = project.any_solo();
+        let watch = meters.and_then(Meters::watched);
+        let mut heard = false;
         let clock = Clock {
             seconds: t0,
             beats_per_second: project.bpm / 60.0,
@@ -254,12 +297,17 @@ impl Engine {
                 }
             }
             let mut peak = [0.0f32; 2];
+            let watched = watch == Some(track.id);
+            heard |= watched;
             for i in 0..n {
                 let (a, b) = (l[i] * gl, r[i] * gr);
                 peak[0] = peak[0].max(a.abs());
                 peak[1] = peak[1].max(b.abs());
                 self.mix_l[i] += a;
                 self.mix_r[i] += b;
+                if watched {
+                    self.watched[i] = (a + b) * 0.5;
+                }
             }
             self.peaks.push((track.id, peak));
         }
@@ -314,6 +362,14 @@ impl Engine {
         if let Some(meters) = meters {
             meters.post(&self.peaks, peak);
             meters.post_loudness(self.loudness.reading());
+            if watch.is_some() && !heard {
+                // A muted track is silent.
+                self.watched[..n].fill(0.0);
+            }
+            meters.post_scopes(
+                (&self.mix_l[..n], &self.mix_r[..n]),
+                watch.map(|_| &self.watched[..n]),
+            );
         }
     }
 }
@@ -956,6 +1012,47 @@ mod tests {
         assert!((reading.peak_db - gain_to_db(0.5)).abs() < 1e-4);
         e.reset();
         assert_eq!(e.loudness(), LoudnessReading::default());
+    }
+
+    #[test]
+    fn meters_capture_the_master_and_the_watched_track() {
+        let mut p = Project::default();
+        let a = p.add_track(TrackKind::Instrument);
+        let b = p.add_track(TrackKind::Instrument);
+        let note = |pitch| Note {
+            pitch,
+            velocity: 100,
+            start: 0.0,
+            length: 4.0,
+        };
+        let clip = |id, pitch| Clip {
+            id,
+            name: String::new(),
+            start: 0.0,
+            kind: ClipKind::Midi(MidiClip {
+                length: 4.0,
+                notes: vec![note(pitch)],
+            }),
+        };
+        p.track_mut(a).unwrap().clips.push(clip(100, 57));
+        p.track_mut(b).unwrap().clips.push(clip(101, 81));
+        let meters = Meters::default();
+        meters.watch(Some(b));
+        let mut e = Engine::new(48000);
+        let (mut l, mut r) = (vec![0.0; 8192], vec![0.0; 8192]);
+        e.render(&p, 0.1, &mut l, &mut r, Some(&meters));
+        let (master, track) = meters.scopes();
+        let (ms, ts) = (spectrum::spectrum_db(&master), spectrum::spectrum_db(&track));
+        // A3 (220 Hz, bin 19) is in the master but not in track b, which plays A5 (880 Hz, bin 75).
+        let level = |s: &[f32], bin: usize| s[bin - 1..=bin + 1].iter().copied().fold(f32::MIN, f32::max);
+        assert!(level(&ms, 19) > -40.0 && level(&ms, 75) > -40.0);
+        assert!(level(&ts, 75) > -40.0);
+        assert!(level(&ts, 19) < level(&ms, 19) - 30.0);
+        meters.watch(None);
+        assert!(
+            meters.scopes().1.iter().all(|&x| x == 0.0),
+            "switching tracks clears the scope"
+        );
     }
 
     #[test]

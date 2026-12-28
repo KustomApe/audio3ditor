@@ -1,7 +1,9 @@
 //! Insert effects. Each `EffectState` keeps the memory (filters, delay lines) of one slot in a
 //! chain; its settings come from the project on every block, so knobs take effect immediately.
 
-use audio3ditor_types::{Effect, EffectKind, FilterMode, LfoShape, ModulationMode, db_to_gain, gain_to_db};
+use audio3ditor_types::{
+    BandShape, Effect, EffectKind, EqBand, FilterMode, LfoShape, ModulationMode, db_to_gain, gain_to_db,
+};
 
 use crate::amp::{Amp, AmpSettings};
 
@@ -103,6 +105,36 @@ impl Biquad {
         self.b2 = b2 / a0;
         self.a1 = a1 / a0;
         self.a2 = a2 / a0;
+    }
+
+    /// The filter's gain at `hz`, in dB.
+    pub fn response_db(&self, hz: f32, sample_rate: f32) -> f32 {
+        let w = std::f64::consts::TAU * hz as f64 / sample_rate as f64;
+        let (s1, c1) = (-w).sin_cos();
+        let (s2, c2) = (-2.0 * w).sin_cos();
+        let [b0, b1, b2, a1, a2] = [self.b0, self.b1, self.b2, self.a1, self.a2].map(f64::from);
+        let num = ((b0 + b1 * c1 + b2 * c2).powi(2) + (b1 * s1 + b2 * s2).powi(2)).sqrt();
+        let den = ((1.0 + a1 * c1 + a2 * c2).powi(2) + (a1 * s1 + a2 * s2).powi(2)).sqrt();
+        (20.0 * (num / den).log10()) as f32
+    }
+
+    /// A filter set to `band`.
+    pub fn for_band(band: &EqBand, sample_rate: f32) -> Self {
+        let mut f = Self::default();
+        let kind = match band.shape {
+            BandShape::Bell => FilterType::Peak,
+            BandShape::LowShelf => FilterType::LowShelf,
+            BandShape::HighShelf => FilterType::HighShelf,
+            BandShape::HighPass => FilterType::HighPass,
+            BandShape::LowPass => FilterType::LowPass,
+        };
+        f.set(kind, band.hz, band.q, band.gain_db, sample_rate);
+        f
+    }
+
+    /// Takes the coefficients of `other` and keeps its own memory.
+    fn retune(&mut self, other: &Biquad) {
+        (self.b0, self.b1, self.b2, self.a1, self.a2) = (other.b0, other.b1, other.b2, other.a1, other.a2);
     }
 
     #[inline]
@@ -208,6 +240,16 @@ impl Reverb {
         }
         (out[0], out[1])
     }
+}
+
+/// The gain of a parametric EQ's `bands` at `hz`, in dB: what its curve shows.
+pub fn eq_response_db(bands: &[EqBand], hz: f32, sample_rate: f32) -> f32 {
+    bands
+        .iter()
+        .take(EqBand::MAX)
+        .filter(|b| b.enabled)
+        .map(|b| Biquad::for_band(b, sample_rate).response_db(hz, sample_rate))
+        .sum()
 }
 
 /// Where a block of audio sits on the timeline, so LFOs take their phase from the playhead and an
@@ -453,6 +495,7 @@ pub enum EffectState {
     Gate(Gate),
     Modulation(Box<Modulator>),
     Filter([Biquad; 2]),
+    ParametricEq(Box<[[Biquad; EqBand::MAX]; 2]>),
     Tremolo,
 }
 
@@ -480,6 +523,9 @@ impl EffectState {
             EffectKind::Gate { .. } => EffectState::Gate(Gate::default()),
             EffectKind::Modulation { .. } => EffectState::Modulation(Box::new(Modulator::new(sample_rate))),
             EffectKind::Filter { .. } => EffectState::Filter([Biquad::default(); 2]),
+            EffectKind::ParametricEq { .. } => {
+                EffectState::ParametricEq(Box::new([[Biquad::default(); EqBand::MAX]; 2]))
+            }
             EffectKind::Tremolo { .. } => EffectState::Tremolo,
         }
     }
@@ -499,6 +545,7 @@ impl EffectState {
                 | (EffectState::Gate(_), EffectKind::Gate { .. })
                 | (EffectState::Modulation(_), EffectKind::Modulation { .. })
                 | (EffectState::Filter(_), EffectKind::Filter { .. })
+                | (EffectState::ParametricEq(_), EffectKind::ParametricEq { .. })
                 | (EffectState::Tremolo, EffectKind::Tremolo { .. })
         )
     }
@@ -765,6 +812,16 @@ impl EffectState {
                     }
                 }
             }
+            (EffectState::ParametricEq(filters), EffectKind::ParametricEq { bands }) => {
+                for (ch, buf) in [l, r].into_iter().enumerate() {
+                    for (f, band) in filters[ch].iter_mut().zip(bands).filter(|(_, b)| b.enabled) {
+                        f.retune(&Biquad::for_band(band, sample_rate));
+                        for x in buf.iter_mut() {
+                            *x = f.process(*x);
+                        }
+                    }
+                }
+            }
             (
                 EffectState::Tremolo,
                 &EffectKind::Tremolo {
@@ -833,7 +890,7 @@ impl Chain {
 
 #[cfg(test)]
 mod tests {
-    use audio3ditor_types::{FilterMode, LfoShape, ModulationMode};
+    use audio3ditor_types::{BandShape, EqBand, FilterMode, LfoShape, ModulationMode};
 
     use super::*;
 
@@ -1170,5 +1227,49 @@ mod tests {
         // At the top of the LFO the sound is on the right, at the bottom on the left.
         assert_eq!((l[100], r[100]), (0.0, 1.0));
         assert_eq!((l[12100], r[12100]), (1.0, 0.0));
+    }
+
+    #[test]
+    fn eq_curve_matches_what_the_eq_does() {
+        let bands = vec![
+            EqBand::new(BandShape::HighPass, 60.0),
+            EqBand {
+                gain_db: 6.0,
+                ..EqBand::new(BandShape::LowShelf, 200.0)
+            },
+            EqBand {
+                gain_db: -9.0,
+                q: 2.0,
+                ..EqBand::new(BandShape::Bell, 1500.0)
+            },
+            EqBand {
+                gain_db: 4.0,
+                ..EqBand::new(BandShape::HighShelf, 6000.0)
+            },
+            EqBand {
+                enabled: false,
+                gain_db: 18.0,
+                ..EqBand::new(BandShape::Bell, 3000.0)
+            },
+        ];
+        for hz in [40.0, 100.0, 300.0, 1500.0, 3000.0, 10000.0] {
+            let mut l = sine(hz, 0.25, 48000);
+            let mut r = l.clone();
+            run(
+                EffectKind::ParametricEq { bands: bands.clone() },
+                &mut l,
+                &mut r,
+                48000.0,
+            );
+            let measured = gain_to_db(peak(&l[24000..]) / 0.25);
+            let curve = eq_response_db(&bands, hz, 48000.0);
+            assert!(
+                (measured - curve).abs() < 0.1,
+                "{hz} Hz: measured {measured}, curve {curve}"
+            );
+        }
+        // The bell cuts by its gain at its centre; flat bands do nothing.
+        assert!((eq_response_db(&bands[2..3], 1500.0, 48000.0) + 9.0).abs() < 0.01);
+        assert!(eq_response_db(&[EqBand::new(BandShape::Bell, 500.0)], 2000.0, 48000.0).abs() < 1e-3);
     }
 }
