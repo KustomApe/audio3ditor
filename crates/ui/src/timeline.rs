@@ -214,6 +214,10 @@ fn scroll_and_zoom(app: &mut App, ui: &Ui, geo: &Geometry, full: Rect) {
 fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     let response = ui.interact(geo.lanes, egui::Id::new("lanes"), Sense::click_and_drag());
     let modifiers = ui.input(|i| i.modifiers);
+    if response.is_pointer_button_down_on() {
+        // The keyboard and the Edit menu work on clips again.
+        app.piano.focused = false;
+    }
 
     if let Some(pos) = response.hover_pos() {
         let cursor = match (app.drag, hit(app, geo, pos)) {
@@ -366,7 +370,7 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                     }
                     let p = &app.session.project;
                     app.selected_track = p.find_clip(id).map(|(t, _)| p.tracks[t].id);
-                    app.piano.selected_note = None;
+                    app.piano.selected.clear();
                 }
                 None => {
                     if !adding {

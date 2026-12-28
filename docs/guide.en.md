@@ -43,9 +43,13 @@ Drop files on the window to import them: audio files, `.mid` files and `.a3d` pr
 
 ## Piano roll
 
-Select a MIDI clip and open the Editor tab. Click an empty spot to add a note (drag to set its length), drag a note to move it, drag its right edge to change its length, and right-click or double-click it to delete it. Delete also removes the selected notes, and the Velocity field changes their velocity. The panel on the right adjusts the track's synth: drag a knob up or down, hold Shift for fine steps, and double-click to reset it.
+Select a MIDI clip and open the Editor tab. Click an empty spot to add a note, drag a note to move it, drag its right edge to change its length, and right-click or double-click it to delete it.
 
-**Quantize** snaps notes to the snap grid. Raise **Swing** next to it above 50% to delay the second of every two grid steps (67% gives a triplet feel). The **Tools** menu acts on every note of the clip:
+Drag from an empty spot to select notes with a rectangle, Shift-click to add a note to the selection or take it out, and press ⌘A to select every note. Dragging one of the selected notes moves or resizes them all; ↑ and ↓ move them a semitone (⇧↑↓ an octave), and ⌘← and ⌘→ a grid step (⇧⌘←→ a bar). Delete removes them, ⌘C and ⌘V copy them and paste them under the pointer (at the playhead when the pointer is outside the piano roll), and ⌘D duplicates them after themselves. Once you click the piano roll, these keys and the Edit menu work on notes; clicking the timeline makes them work on clips again.
+
+In the **Velocity** lane below, drag a note's bar up or down to change its velocity. Dragging a selected note's bar changes every selected note by as much. The Velocity field in the toolbar shows the selected notes' velocity, or the velocity of new notes when none is selected. The panel on the right adjusts the track's synth: drag a knob up or down, hold Shift for fine steps, and double-click to reset it.
+
+**Quantize** snaps notes to the snap grid. Raise **Swing** next to it above 50% to delay the second of every two grid steps (67% gives a triplet feel). Quantize, the transpose buttons and the **Tools** menu act on the selected notes, or on every note of the clip when none is selected:
 
 - **Humanize**: moves timing (± milliseconds) and velocity (±) a little, at random
 - **Set / Scale Velocity**: one velocity for all, or every velocity multiplied

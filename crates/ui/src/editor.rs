@@ -2,7 +2,9 @@
 //! audio clips.
 
 use audio3ditor_core::edit;
-use audio3ditor_types::{ClipKind, FadeCurve, Id, Note, Synth, TrackKind, Waveform, db_to_gain, note_name};
+use audio3ditor_types::{
+    ClipKind, FadeCurve, Id, MidiClip, Note, Synth, TrackKind, Waveform, db_to_gain, note_name,
+};
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2,
     vec2,
@@ -13,24 +15,65 @@ use crate::{App, plugins, theme, timeline, waveform, widgets};
 const KEY_W: f32 = 46.0;
 const KEY_H: f32 = 12.0;
 const EDGE: f32 = 6.0;
+/// The height of the velocity lane under the notes.
+const VELOCITY_H: f32 = 56.0;
+/// How near, in pixels, the pointer must be to a velocity bar to grab it.
+const BAR_GRAB: f32 = 6.0;
 
-#[derive(Debug, Clone, Copy)]
+/// A drag in the piano roll. Edits start again from the clip as it was when the drag began, so
+/// a drag back to where it started changes nothing.
+#[derive(Debug, Clone)]
 pub enum NoteDrag {
-    Move { index: usize, grab: f64 },
-    Resize { index: usize },
+    /// Moving the selected notes with the grabbed one, `grab` beats from its start.
+    Move {
+        anchor: usize,
+        grab: f64,
+        before: MidiClip,
+    },
+    /// Lengthening the selected notes by the grabbed one's end.
+    Resize { anchor: usize, before: MidiClip },
+    /// Selecting the notes in a rectangle from `from`, keeping `kept` selected.
+    Marquee { from: egui::Pos2, kept: Vec<usize> },
+    /// Changing a velocity in the velocity lane: the selected notes' together when the grabbed
+    /// note is one of them.
+    Velocity { anchor: usize, before: MidiClip },
 }
 
-pub fn delete_note(app: &mut App, clip: Id, index: usize) {
+/// Puts a MIDI clip's notes and length back as they were.
+fn restore(app: &mut App, clip: Id, before: &MidiClip) {
     if let Some(audio3ditor_types::Clip {
         kind: ClipKind::Midi(m),
         ..
     }) = app.session.project.clip_mut(clip)
     {
-        if index < m.notes.len() {
-            m.notes.remove(index);
-        }
+        m.clone_from(before);
     }
-    app.piano.selected_note = None;
+}
+
+/// Sets the grabbed note's velocity to `velocity`, and when it is one of several selected notes,
+/// changes theirs by as much.
+fn set_velocity(app: &mut App, clip: Id, anchor: usize, before: &MidiClip, velocity: u8) {
+    let Some(was) = before.notes.get(anchor).map(|n| n.velocity) else {
+        return;
+    };
+    restore(app, clip, before);
+    let p = &mut app.session.project;
+    if app.piano.selected.len() > 1 && app.piano.selected.contains(&anchor) {
+        let change = edit::VelocityChange::Add(velocity as i32 - was as i32);
+        edit::change_velocities(p, clip, &app.piano.selected, change);
+    } else {
+        edit::change_velocities(p, clip, &[anchor], edit::VelocityChange::Set(velocity));
+    }
+}
+
+/// Adds note `i` to the selection, or takes it out.
+fn toggle_note(selected: &mut Vec<usize>, i: usize) {
+    match selected.binary_search(&i) {
+        Ok(at) => {
+            selected.remove(at);
+        }
+        Err(at) => selected.insert(at, i),
+    }
 }
 
 pub fn show(app: &mut App, ui: &mut Ui) {
@@ -293,11 +336,14 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
     let mut quantize = false;
     let mut transpose = 0;
     let mut tool = None;
+    let mut velocity = None;
     {
         let Some(clip) = app.session.project.clip_mut(clip_id) else {
             return;
         };
         let ClipKind::Midi(m) = &mut clip.kind else { return };
+        let count = m.notes.len();
+        app.piano.selected.retain(|&i| i < count);
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut clip.name).desired_width(140.0));
             ui.label("Length");
@@ -318,15 +364,28 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
                     }
                 });
             ui.label("Velocity");
-            let target = match app.piano.selected_note.and_then(|i| m.notes.get_mut(i)) {
-                Some(n) => &mut n.velocity,
-                None => &mut app.piano.velocity,
-            };
-            ui.add(egui::DragValue::new(target).range(1..=127));
+            match app.piano.selected.first().and_then(|&i| m.notes.get(i)) {
+                Some(n) => {
+                    let mut v = n.velocity;
+                    if ui
+                        .add(egui::DragValue::new(&mut v).range(1..=127))
+                        .on_hover_text("The selected notes' velocity")
+                        .changed()
+                    {
+                        velocity = Some(v);
+                    }
+                }
+                None => {
+                    ui.add(egui::DragValue::new(&mut app.piano.velocity).range(1..=127))
+                        .on_hover_text("New notes' velocity");
+                }
+            }
             ui.separator();
             if ui
                 .button("Quantize")
-                .on_hover_text("Snap notes to the grid, with the swing set next to it")
+                .on_hover_text(
+                    "Snap the selected notes (or every note) to the grid, with the swing set next to it",
+                )
                 .clicked()
             {
                 quantize = true;
@@ -350,10 +409,20 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
             ui.menu_button("Tools", |ui| tool = tools_menu(ui, &mut app.piano.tools));
         });
     }
+    // The tools work on the selected notes, or on every note when none is selected.
+    let only = app.piano.selected.clone();
+    if let Some(v) = velocity {
+        edit::change_velocities(
+            &mut app.session.project,
+            clip_id,
+            &only,
+            edit::VelocityChange::Set(v),
+        );
+    }
     if quantize {
         let grid = app.snap_beats().max(0.125);
         let swing = app.piano.tools.swing as f64 / 100.0;
-        edit::swing_quantize_notes(&mut app.session.project, clip_id, grid, swing);
+        edit::swing_quantize_notes(&mut app.session.project, clip_id, &only, grid, swing);
     }
     if let Some(tool) = tool {
         let p = &mut app.session.project;
@@ -363,15 +432,15 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
                 // Milliseconds to beats at the current tempo.
                 let timing = t.humanize_ms as f64 / 1000.0 * p.bpm / 60.0;
                 let seed = ui.input(|i| i.time.to_bits());
-                edit::humanize_notes(p, clip_id, timing, t.humanize_velocity, seed);
+                edit::humanize_notes(p, clip_id, &only, timing, t.humanize_velocity, seed);
             }
-            Tool::Velocity(change) => edit::change_velocities(p, clip_id, change),
-            Tool::Legato => edit::legato_notes(p, clip_id),
-            Tool::Length => edit::set_note_lengths(p, clip_id, app.piano.note_length),
+            Tool::Velocity(change) => edit::change_velocities(p, clip_id, &only, change),
+            Tool::Legato => edit::legato_notes(p, clip_id, &only),
+            Tool::Length => edit::set_note_lengths(p, clip_id, &only, app.piano.note_length),
         }
     }
     if transpose != 0 {
-        edit::transpose_notes(&mut app.session.project, clip_id, transpose);
+        edit::transpose_notes(&mut app.session.project, clip_id, &only, transpose);
     }
 
     // A drum kit names its pads on the keys, which need room for the names.
@@ -386,8 +455,13 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
     let key_w = if drums { KEY_W * 2.0 } else { KEY_W };
     let area = ui.available_rect_before_wrap();
     ui.allocate_rect(area, Sense::hover());
-    let keys = Rect::from_min_max(area.min, pos2(area.left() + key_w, area.bottom()));
-    let grid = Rect::from_min_max(pos2(area.left() + key_w, area.top()), area.max);
+    let notes_bottom = area.bottom() - VELOCITY_H - 4.0;
+    let keys = Rect::from_min_max(area.min, pos2(area.left() + key_w, notes_bottom));
+    let grid = Rect::from_min_max(
+        pos2(area.left() + key_w, area.top()),
+        pos2(area.right(), notes_bottom),
+    );
+    let lane = Rect::from_min_max(pos2(grid.left(), area.bottom() - VELOCITY_H), area.max);
 
     let Some(clip) = app.session.project.clip(clip_id) else {
         return;
@@ -448,14 +522,27 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
 
     // Input.
     let response = ui.interact(grid, egui::Id::new(("piano", clip_id)), Sense::click_and_drag());
+    let lane_response = ui.interact(
+        lane,
+        egui::Id::new(("velocity", clip_id)),
+        Sense::click_and_drag(),
+    );
+    if response.is_pointer_button_down_on() || lane_response.is_pointer_button_down_on() {
+        // The keyboard and the Edit menu work on notes now.
+        app.piano.focused = true;
+    }
     let modifiers = ui.input(|i| i.modifiers);
     let g = if modifiers.alt { 0.0 } else { app.snap_beats() };
     let snap = move |b: f64| if g <= 0.0 { b } else { (b / g).round() * g };
     let floor_snap = move |b: f64| if g <= 0.0 { b } else { (b / g).floor() * g };
+    let before = m.clone();
     let notes_now = m.notes.clone();
+    app.piano.hover_beat = response
+        .hover_pos()
+        .map(|pos| floor_snap(beat_of(pos.x)).max(0.0));
     if let Some(pos) = response.hover_pos() {
         ui.ctx()
-            .set_cursor_icon(match (app.note_drag, hit(&notes_now, pos)) {
+            .set_cursor_icon(match (&app.note_drag, hit(&notes_now, pos)) {
                 (Some(NoteDrag::Resize { .. }), _) | (None, Some((_, true))) => CursorIcon::ResizeHorizontal,
                 (Some(NoteDrag::Move { .. }), _) => CursorIcon::Grabbing,
                 (None, Some((_, false))) => CursorIcon::Grab,
@@ -470,75 +557,97 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
             start,
             length: app.piano.note_length,
         };
-        let clip = app.session.project.clip_mut(clip_id)?;
-        let ClipKind::Midi(m) = &mut clip.kind else {
-            return None;
-        };
-        m.notes.push(note);
-        if note.end() > m.length {
-            m.length = (note.end() / bpb).ceil() * bpb;
-        }
-        Some(m.notes.len() - 1)
+        edit::paste_notes(&mut app.session.project, clip_id, &[note], 0.0)
+            .first()
+            .copied()
     };
     if response.drag_started() {
         let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(grid.center());
-        app.note_drag = match hit(&notes_now, origin) {
-            Some((index, true)) => Some(NoteDrag::Resize { index }),
-            Some((index, false)) => Some(NoteDrag::Move {
-                index,
-                grab: beat_of(origin.x) - notes_now[index].start,
-            }),
-            None => new_note(origin, app).map(|index| NoteDrag::Resize { index }),
-        };
-        app.piano.selected_note = app.note_drag.map(|d| match d {
-            NoteDrag::Move { index, .. } | NoteDrag::Resize { index } => index,
+        let selected = &mut app.piano.selected;
+        app.note_drag = Some(match hit(&notes_now, origin) {
+            Some((anchor, edge)) => {
+                // Shift adds the grabbed note; a note not yet selected is selected alone.
+                if !selected.contains(&anchor) {
+                    if modifiers.shift {
+                        toggle_note(selected, anchor);
+                    } else {
+                        *selected = vec![anchor];
+                    }
+                }
+                let before = before.clone();
+                if edge {
+                    NoteDrag::Resize { anchor, before }
+                } else {
+                    let grab = beat_of(origin.x) - notes_now[anchor].start;
+                    NoteDrag::Move { anchor, grab, before }
+                }
+            }
+            None => NoteDrag::Marquee {
+                from: origin,
+                kept: if modifiers.shift {
+                    selected.clone()
+                } else {
+                    Vec::new()
+                },
+            },
         });
     }
     if response.dragged() {
-        if let (Some(drag), Some(pos)) = (app.note_drag, response.interact_pointer_pos()) {
-            let beat = beat_of(pos.x);
-            let pitch = pitch_of(pos.y);
-            let grid_len = app.snap_beats();
-            if let Some(audio3ditor_types::Clip {
-                kind: ClipKind::Midi(m),
-                ..
-            }) = app.session.project.clip_mut(clip_id)
-            {
-                match drag {
-                    NoteDrag::Move { index, grab } => {
-                        if let Some(n) = m.notes.get_mut(index) {
-                            n.start = snap(beat - grab).max(0.0);
-                            n.pitch = pitch;
-                        }
-                    }
-                    NoteDrag::Resize { index } => {
-                        if let Some(n) = m.notes.get_mut(index) {
-                            let min = if grid_len > 0.0 { grid_len } else { 1.0 / 32.0 };
-                            n.length = (snap(beat) - n.start).max(min);
-                        }
+        if let (Some(drag), Some(pos)) = (app.note_drag.clone(), response.interact_pointer_pos()) {
+            let only = app.piano.selected.clone();
+            match drag {
+                NoteDrag::Move { anchor, grab, before } => {
+                    if let Some(a) = before.notes.get(anchor).copied() {
+                        let beats = snap(beat_of(pos.x) - grab).max(0.0) - a.start;
+                        let semitones = pitch_of(pos.y) as i32 - a.pitch as i32;
+                        restore(app, clip_id, &before);
+                        edit::move_notes(&mut app.session.project, clip_id, &only, beats, semitones);
                     }
                 }
-                let end = m.notes.iter().map(|n| n.end()).fold(0.0, f64::max);
-                if end > m.length {
-                    m.length = (end / bpb).ceil() * bpb;
+                NoteDrag::Resize { anchor, before } => {
+                    if let Some(a) = before.notes.get(anchor).copied() {
+                        let grid_len = app.snap_beats();
+                        let min = if grid_len > 0.0 { grid_len } else { 1.0 / 32.0 };
+                        let length = (snap(beat_of(pos.x)) - a.start).max(min);
+                        restore(app, clip_id, &before);
+                        edit::resize_notes(&mut app.session.project, clip_id, &only, length - a.length);
+                    }
                 }
+                NoteDrag::Marquee { from, kept } => {
+                    let r = Rect::from_two_pos(from, pos);
+                    let mut found = edit::notes_in(
+                        &app.session.project,
+                        clip_id,
+                        (beat_of(r.left()), beat_of(r.right())),
+                        (pitch_of(r.bottom()), pitch_of(r.top())),
+                    );
+                    found.extend(kept);
+                    found.sort_unstable();
+                    found.dedup();
+                    app.piano.selected = found;
+                    app.piano.marquee = Some(r);
+                }
+                NoteDrag::Velocity { .. } => {}
             }
         }
     }
     if response.drag_stopped() {
-        if let Some(NoteDrag::Resize { index }) = app.note_drag {
-            if let Some(n) = notes_now.get(index) {
+        if let Some(NoteDrag::Resize { anchor, .. }) = app.note_drag {
+            if let Some(n) = notes_now.get(anchor) {
                 app.piano.note_length = n.length;
             }
         }
         app.note_drag = None;
+        app.piano.marquee = None;
     }
     if response.clicked() {
         if let Some(pos) = response.interact_pointer_pos() {
-            app.piano.selected_note = match hit(&notes_now, pos) {
-                Some((i, _)) => Some(i),
-                None => new_note(pos, app),
-            };
+            match hit(&notes_now, pos) {
+                Some((i, _)) if modifiers.shift => toggle_note(&mut app.piano.selected, i),
+                Some((i, _)) => app.piano.selected = vec![i],
+                None if modifiers.shift => {}
+                None => app.piano.selected = new_note(pos, app).into_iter().collect(),
+            }
         }
     }
     if response.secondary_clicked() || response.double_clicked() {
@@ -546,7 +655,65 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
             .interact_pointer_pos()
             .and_then(|pos| hit(&notes_now, pos))
         {
-            delete_note(app, clip_id, i);
+            edit::delete_notes(&mut app.session.project, clip_id, &[i]);
+            app.piano.selected.clear();
+        }
+    }
+
+    // The velocity lane: a bar per note, dragged up or down.
+    let velocity_of = |y: f32| {
+        ((lane.bottom() - 2.0 - y) / (lane.height() - 4.0) * 127.0)
+            .round()
+            .clamp(1.0, 127.0) as u8
+    };
+    let bar_y = |v: u8| lane.bottom() - 2.0 - v as f32 / 127.0 * (lane.height() - 4.0);
+    let selected_now = app.piano.selected.clone();
+    // The bar nearest the pointer; of bars at one time, a selected one, then the nearest in height.
+    let bar_at = |pos: egui::Pos2| {
+        notes_now
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (i, (x_of(n.start) - pos.x).abs(), n.velocity))
+            .filter(|&(_, dx, _)| dx <= BAR_GRAB)
+            .min_by(|a, b| {
+                let key = |&(i, dx, v): &(usize, f32, u8)| {
+                    (
+                        !selected_now.contains(&i),
+                        dx.round() as i32,
+                        (bar_y(v) - pos.y).abs().round() as i32,
+                    )
+                };
+                key(a).cmp(&key(b))
+            })
+            .map(|(i, _, _)| i)
+    };
+    if let Some(pos) = lane_response.hover_pos() {
+        if app.note_drag.is_some() || bar_at(pos).is_some() {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+        }
+    }
+    if lane_response.drag_started() {
+        let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(lane.center());
+        app.note_drag = bar_at(origin).map(|anchor| NoteDrag::Velocity {
+            anchor,
+            before: before.clone(),
+        });
+    }
+    if lane_response.dragged() {
+        if let (Some(NoteDrag::Velocity { anchor, before }), Some(pos)) =
+            (app.note_drag.clone(), lane_response.interact_pointer_pos())
+        {
+            set_velocity(app, clip_id, anchor, &before, velocity_of(pos.y));
+        }
+    }
+    if lane_response.drag_stopped() {
+        app.note_drag = None;
+    }
+    if lane_response.clicked() {
+        if let Some(pos) = lane_response.interact_pointer_pos() {
+            if let Some(anchor) = bar_at(pos) {
+                set_velocity(app, clip_id, anchor, &before, velocity_of(pos.y));
+            }
         }
     }
 
@@ -625,7 +792,7 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
         }
         let alpha = 0.45 + 0.55 * n.velocity as f32 / 127.0;
         painter.rect_filled(r, CornerRadius::same(2), color.gamma_multiply(alpha));
-        let selected = app.piano.selected_note == Some(i);
+        let selected = app.piano.selected.contains(&i);
         let stroke = if selected {
             Stroke::new(1.5_f32, theme::TEXT)
         } else {
@@ -643,6 +810,42 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
                 Color32::from_black_alpha(200),
             );
         }
+    }
+    if let Some(r) = app.piano.marquee {
+        painter.rect_filled(r, CornerRadius::ZERO, theme::ACCENT.gamma_multiply(0.12));
+        painter.rect_stroke(
+            r,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, theme::ACCENT),
+            StrokeKind::Inside,
+        );
+    }
+    let lp = ui.painter_at(lane);
+    lp.rect_filled(lane, CornerRadius::ZERO, theme::LANE);
+    ui.painter_at(Rect::from_min_max(
+        pos2(area.left(), lane.top()),
+        lane.left_bottom(),
+    ))
+    .text(
+        pos2(area.left() + 4.0, lane.center().y),
+        Align2::LEFT_CENTER,
+        "Velocity",
+        FontId::proportional(9.0),
+        theme::TEXT_DIM,
+    );
+    for (i, n) in m.notes.iter().enumerate() {
+        let x = x_of(n.start);
+        if x < lane.left() - 2.0 || x > lane.right() {
+            continue;
+        }
+        let selected = app.piano.selected.contains(&i);
+        let top = bar_y(n.velocity);
+        let c = if selected { theme::TEXT } else { color };
+        lp.line_segment(
+            [pos2(x, lane.bottom() - 2.0), pos2(x, top)],
+            Stroke::new(2.0_f32, c),
+        );
+        lp.circle_filled(pos2(x, top), 2.5, c);
     }
     let local = app.position_beats() - clip_start;
     if local >= 0.0 {
@@ -743,7 +946,7 @@ fn tools_menu(ui: &mut Ui, t: &mut NoteTools) -> Option<Tool> {
         }
     };
     ui.label(
-        RichText::new("Applies to every note of the clip")
+        RichText::new("Applies to the selected notes, or to every note when none is selected")
             .small()
             .color(theme::TEXT_DIM),
     );
