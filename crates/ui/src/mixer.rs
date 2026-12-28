@@ -606,6 +606,7 @@ fn params(ui: &mut Ui, kind: &mut EffectKind) {
             log_knob(ui, cutoff_hz, 20.0..=20000.0, 2000.0, "Cutoff");
             widgets::knob(ui, resonance, 0.5..=12.0, 0.707, "Reso", |v| format!("Q {v:.2}"));
         }
+        EffectKind::ParametricEq { bands } => crate::eq::editor(ui, bands),
         EffectKind::Tremolo {
             shape,
             sync,
