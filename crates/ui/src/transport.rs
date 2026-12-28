@@ -1,18 +1,17 @@
 use audio3ditor_core::edit;
-use audio3ditor_types::{ClickSound, MAX_BPM, MIN_BPM, Metronome};
+use audio3ditor_types::{ClickSound, MAX_BEATS_PER_BAR, MAX_BPM, MIN_BPM, Metronome, Project};
 use egui::{Button, RichText, Ui, vec2};
 
 use crate::{App, Snap, theme, widgets};
 
-fn bars_beats(beats: f64, beats_per_bar: u32) -> String {
-    let bpb = beats_per_bar.max(1) as f64;
+fn bars_beats(project: &Project, beats: f64) -> String {
     let beats = beats.max(0.0);
-    let bar = (beats / bpb).floor();
-    let beat = (beats - bar * bpb).floor();
+    let bar = project.bar_at(beats);
+    let beat = (beats - bar.start).floor();
     let sixteenth = ((beats - beats.floor()) * 4.0).floor();
     format!(
         "{:>3}.{}.{}",
-        bar as u64 + 1,
+        bar.index as u64 + 1,
         beat as u64 + 1,
         sixteenth as u64 + 1
     )
@@ -79,7 +78,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.label(
-                        RichText::new(bars_beats(beats, p.beats_per_bar))
+                        RichText::new(bars_beats(p, beats))
                             .monospace()
                             .size(17.0)
                             .color(theme::ACCENT),
@@ -123,9 +122,23 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             let now = ui.input(|i| i.time);
             app.tap_tempo(now);
         }
+        // The time signature in force at the playhead, which a change in the ruler may have set.
+        let beat = app.position_beats();
         let p = &mut app.session.project;
+        let from = p.meter_start(beat);
         ui.label(RichText::new("Beats/bar").color(theme::TEXT_DIM));
-        ui.add(egui::DragValue::new(&mut p.beats_per_bar).range(1..=16));
+        let mut n = p.beats_per_bar_at(beat);
+        if ui
+            .add(egui::DragValue::new(&mut n).range(1..=MAX_BEATS_PER_BAR))
+            .on_hover_text(if from > 0 {
+                "The time signature from the change before the playhead; the ruler shows every change"
+            } else {
+                "The time signature at the start; right-click the ruler to change it later in the song"
+            })
+            .changed()
+        {
+            p.set_meter(from, n);
+        }
         ui.add_space(8.0);
         let loop_on = p.looping.enabled;
         let lp = Button::new(RichText::new("⟲ Loop").color(if loop_on { theme::LOOP } else { theme::TEXT }))
@@ -204,8 +217,13 @@ mod tests {
 
     #[test]
     fn formats_positions() {
-        assert_eq!(bars_beats(0.0, 4), "  1.1.1");
-        assert_eq!(bars_beats(5.75, 4), "  2.2.4");
+        let mut p = Project::default();
+        assert_eq!(bars_beats(&p, 0.0), "  1.1.1");
+        assert_eq!(bars_beats(&p, 5.75), "  2.2.4");
+        // Three beats a bar from bar 2: bar 3 starts on beat 7.
+        p.set_meter(1, 3);
+        assert_eq!(bars_beats(&p, 7.0), "  3.1.1");
+        assert_eq!(bars_beats(&p, 6.5), "  2.3.3");
         assert_eq!(clock(83.5), "01:23.500");
     }
 }

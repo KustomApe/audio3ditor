@@ -83,7 +83,7 @@ pub fn show(app: &mut App, ui: &mut Ui, clip_id: Id) {
     let ClipKind::Midi(m) = &clip.kind else { return };
     let color = theme::track_color(p.tracks[t].color);
     let clip_start = clip.start;
-    let bpb = p.beats_per_bar.max(1) as f64;
+    let bpb = p.beats_per_bar_at(clip_start) as f64;
     // One row per pad, and one for each other pitch the clip plays.
     let mut rows = plugins::pads(&p.tracks[t]);
     let mut others: Vec<u8> = m

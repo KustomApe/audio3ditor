@@ -438,14 +438,19 @@ impl App {
 
     // Editing -----------------------------------------------------------------------------------
 
+    /// The grid in beats; a bar is the one at the playhead.
     pub(crate) fn snap_beats(&self) -> f64 {
-        self.snap.beats(self.session.project.beats_per_bar)
+        let p = &self.session.project;
+        self.snap.beats(p.beats_per_bar_at(self.position_beats()))
     }
 
     pub(crate) fn snap_round(&self, beat: f64, modifiers: Modifiers) -> f64 {
         let grid = self.snap_beats();
         if grid <= 0.0 || modifiers.alt {
             beat
+        } else if self.snap == Snap::Bar {
+            // Bars may differ in length, so to the nearest bar line of the song.
+            self.session.project.nearest_bar_line(beat)
         } else {
             (beat / grid).round() * grid
         }
@@ -636,9 +641,10 @@ impl App {
 
     /// Inserting bars at the playhead, or deleting the loop range, on every track.
     fn time_menu(&mut self, ui: &mut egui::Ui) {
-        let bar = self.session.project.beats_per_bar.max(1) as f64;
+        let here = self.session.project.bar_at(self.position_beats());
+        let bar = here.beats as f64;
         // The bar line at or before the playhead, so the inserted bars stay on the grid.
-        let at = (self.position_beats() / bar + 1e-9).floor() * bar;
+        let at = here.start;
         ui.horizontal(|ui| {
             if ui
                 .button("Insert")
@@ -1157,11 +1163,24 @@ impl App {
                             p.set_tempo(at + c.beat, c.bpm);
                         }
                     }
+                    if let Some(n) = import.beats_per_bar {
+                        // The file's time signature from where it lands: at the start, its first
+                        // is the song's.
+                        let mut meters: Vec<(f64, u32)> =
+                            p.meter_beats().into_iter().filter(|m| m.0 < at).collect();
+                        if at > 0.0 {
+                            meters.push((at, n));
+                        } else {
+                            p.beats_per_bar = n;
+                        }
+                        meters.extend(import.meter_changes.iter().map(|&(b, n)| (at + b, n)));
+                        p.set_meter_beats(&meters);
+                    }
                 }
                 for (name, notes) in import.tracks {
                     let length = notes.iter().map(|n| n.end()).fold(0.0, f64::max);
-                    let bar = p.beats_per_bar.max(1) as f64;
-                    let length = (length / bar).ceil().max(1.0) * bar;
+                    // To the end of the song's bar the last note ends in.
+                    let length = p.bar_at(at + length.max(1e-6) - 1e-9).end() - at;
                     let track = p.add_track(TrackKind::Instrument);
                     p.track_mut(track).unwrap().name = name.clone();
                     if let Some(clip) = edit::add_midi_clip(p, track, at, length, notes) {
@@ -1323,7 +1342,7 @@ impl App {
             self.jump_to_marker(true);
         }
         let step = self.snap_beats().max(0.25);
-        let bar = self.session.project.beats_per_bar as f64;
+        let bar = self.session.project.beats_per_bar_at(self.position_beats()) as f64;
         // Selected notes: arrows transpose (by octaves with Shift), ⌘ arrows move them in time.
         for (m, k, beats, semitones) in [
             (Modifiers::SHIFT, Key::ArrowUp, 0.0, 12),
@@ -1539,7 +1558,7 @@ impl App {
                 }
                 ui.menu_button("Move Clips", |ui| {
                     let step = self.snap_beats().max(0.25);
-                    let bar = self.session.project.beats_per_bar as f64;
+                    let bar = self.session.project.beats_per_bar_at(self.position_beats()) as f64;
                     for (label, beats, tracks) in [
                         ("Earlier by Grid      ⌘←", -step, 0),
                         ("Later by Grid        ⌘→", step, 0),

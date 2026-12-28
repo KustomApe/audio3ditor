@@ -50,6 +50,7 @@ pub fn same_project(a: &Project, b: &Project) -> bool {
         && a.bpm == b.bpm
         && a.tempo_changes == b.tempo_changes
         && a.beats_per_bar == b.beats_per_bar
+        && a.meter_changes == b.meter_changes
         && a.looping == b.looping
         && a.metronome == b.metronome
         && a.click == b.click
