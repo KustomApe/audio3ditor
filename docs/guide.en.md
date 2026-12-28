@@ -10,6 +10,8 @@ English · [日本語](./guide.md)
 
 **Tempo and metronome**: tap the Tap button next to BPM, or the T key, in time with the music, and the tempo follows the gaps between the last eight taps (pause for two seconds to start over). Right-click the Click button to set the metronome's volume and sound (Click, Woodblock or Beep), whether the first beat of each bar is accented, and whether it plays only while recording. The settings are saved with the project.
 
+**Tempo changes**: right-click the ruler and choose **Add Tempo Change Here** to change the tempo from there on. Each tempo shows as a flag such as "♩120" in the ruler: drag a flag to move the change, or right-click it to set its tempo or delete it (**Delete Tempo Change**). The first flag is the song's starting tempo. The BPM field and tap tempo set the tempo in force at the playhead. MIDI notes and the metronome keep to the beat, and so does a tremolo synced to the tempo. Audio clips keep their length in seconds, so one that crosses a tempo change covers a different number of beats. Insert Bars and Delete Loop Range move tempo changes along with everything else, and MIDI files keep them when imported or exported.
+
 ## Timeline
 
 | Action | Result |
@@ -116,7 +118,7 @@ Open the Export window from the File menu, or from the right-click menu of a tra
 
 Files are WAV, AIFF or FLAC, at 16 or 24-bit or 32-bit float (FLAC at 16 or 24-bit only: it is lossless, so it sounds exactly like the same export as WAV, only smaller). MP3 is there too, at 128, 192, 256 or 320 kbps and up to 48 kHz. It drops detail to make files small, so keep a WAV or FLAC of your master as well. **Normalize** measures the export first, then sets its level. **Peak** scales it so its loudest peak reaches the level you set, in dBFS. **Loudness** brings its integrated loudness (EBU R128) to a LUFS target: a preset (Streaming −14, Apple Music −16, broadcast −23, Club −9) or any value. Loudness never lifts the peak over the peak ceiling; when that stops it short, the status bar says so (add a Limiter to the master to go louder). Stems are normalised by peak only, and all get the same gain, so the balance between tracks stays as mixed. After an export, the status bar shows the file's loudness and peak. **Dither** adds a faint noise before rounding to 16 or 24 bits, so quiet fades don't distort. The metronome is never exported.
 
-**MIDI**: **File ▸ Export MIDI…** writes every instrument track that has notes to one `.mid` file (SMF format 1). **Export Track as MIDI…** in a track name's right-click menu writes only that track, and **Export Clip as MIDI…** in a MIDI clip's right-click menu writes only that clip, starting at beat 0. The tempo, time signature and track names are included. Notes after a clip's end are left out and notes that run past it are cut there, as in playback. Tracks playing a drum kit use the General MIDI drum channel (channel 10).
+**MIDI**: **File ▸ Export MIDI…** writes every instrument track that has notes to one `.mid` file (SMF format 1). **Export Track as MIDI…** in a track name's right-click menu writes only that track, and **Export Clip as MIDI…** in a MIDI clip's right-click menu writes only that clip, starting at beat 0. The tempo, with its changes, the time signature and track names are included. Notes after a clip's end are left out and notes that run past it are cut there, as in playback. Tracks playing a drum kit use the General MIDI drum channel (channel 10).
 
 ## Recording
 

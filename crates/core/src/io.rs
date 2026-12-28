@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
-use audio3ditor_types::{AudioData, ClipKind, Id, Note, PluginEngine, Project, TrackKind};
+use audio3ditor_types::{AudioData, ClipKind, Id, Note, PluginEngine, Project, TempoChange, TrackKind};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_AAC, CODEC_TYPE_NULL, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
@@ -124,9 +124,11 @@ pub fn decode_audio(path: &Path) -> Result<AudioData> {
     })
 }
 
-/// The notes of each MIDI track that has any, with the track's name, and the file's first tempo.
+/// The notes of each MIDI track that has any, with the track's name, and the file's tempo: the
+/// first, and where it changes after that.
 pub struct MidiImport {
     pub bpm: Option<f64>,
+    pub tempo_changes: Vec<TempoChange>,
     pub tracks: Vec<(String, Vec<Note>)>,
 }
 
@@ -138,7 +140,7 @@ pub fn import_midi(path: &Path) -> Result<MidiImport> {
         bail!("SMPTE-timed MIDI files are not supported")
     };
     let tpb = tpb.as_int().max(1) as f64;
-    let mut bpm = None;
+    let mut tempos: Vec<TempoChange> = Vec::new();
     let mut tracks = Vec::new();
     for (i, track) in smf.tracks.iter().enumerate() {
         let mut name = format!("MIDI {}", i + 1);
@@ -148,10 +150,14 @@ pub fn import_midi(path: &Path) -> Result<MidiImport> {
         for event in track {
             tick += event.delta.as_int() as u64;
             match event.kind {
-                TrackEventKind::Meta(MetaMessage::Tempo(us)) if bpm.is_none() => {
+                TrackEventKind::Meta(MetaMessage::Tempo(us)) => {
                     // Tempos are whole microseconds per beat: round off the error that leaves.
                     let exact = 60_000_000.0 / us.as_int().max(1) as f64;
-                    bpm = Some((exact * 1000.0).round() / 1000.0);
+                    let bpm = (exact * 1000.0).round() / 1000.0;
+                    tempos.push(TempoChange {
+                        beat: tick as f64 / tpb,
+                        bpm,
+                    });
                 }
                 TrackEventKind::Meta(MetaMessage::TrackName(n)) => {
                     if let Ok(s) = std::str::from_utf8(n) {
@@ -191,7 +197,32 @@ pub fn import_midi(path: &Path) -> Result<MidiImport> {
     if tracks.is_empty() {
         bail!("{} contains no notes", path.display());
     }
-    Ok(MidiImport { bpm, tracks })
+    // In time order, the last of several on one beat winning; one before the first change holds
+    // from the start.
+    tempos.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+    let mut tempo_changes: Vec<TempoChange> = Vec::new();
+    for t in tempos {
+        match tempo_changes.last_mut() {
+            Some(last) if (last.beat - t.beat).abs() < 1e-9 => last.bpm = t.bpm,
+            _ => tempo_changes.push(t),
+        }
+    }
+    let bpm = tempo_changes.first().map(|t| t.bpm);
+    if !tempo_changes.is_empty() {
+        tempo_changes.remove(0);
+    }
+    // A run of changes to the same tempo is one tempo.
+    let mut current = bpm;
+    tempo_changes.retain(|t| {
+        let changes = Some(t.bpm) != current;
+        current = Some(t.bpm);
+        changes
+    });
+    Ok(MidiImport {
+        bpm,
+        tempo_changes,
+        tracks,
+    })
 }
 
 /// Ticks per beat in exported MIDI files.
@@ -281,27 +312,33 @@ pub fn export_midi(project: &Project, scope: MidiScope, path: &Path) -> Result<u
     if count == 0 {
         bail!("there are no notes to export");
     }
-    let bytes = midi_bytes(project, &tracks)?;
+    // A clip is written from its own start.
+    let from = match scope {
+        MidiScope::Clip(id) => project.clip(id).map_or(0.0, |c| c.start),
+        _ => 0.0,
+    };
+    let bytes = midi_bytes(project, &tracks, from)?;
     fs::write(path, bytes).with_context(|| format!("couldn't write {}", path.display()))?;
     Ok(count)
 }
 
-fn midi_bytes(project: &Project, tracks: &[MidiTrack]) -> Result<Vec<u8>> {
+/// The file of `tracks`, whose beat 0 is beat `from` of the song.
+fn midi_bytes(project: &Project, tracks: &[MidiTrack], from: f64) -> Result<Vec<u8>> {
     use midly::num::{u4, u7, u15, u24};
     use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
 
     let tpb = MIDI_TICKS_PER_BEAT as f64;
     let tick = |beats: f64| (beats.max(0.0) * tpb).round() as u64;
-    let tempo = (60_000_000.0 / project.bpm.max(1.0)).round() as u32;
-    let conductor = vec![
+    let tempo = |bpm: f64| {
+        let us = (60_000_000.0 / bpm.max(1.0)).round() as u32;
+        TrackEventKind::Meta(MetaMessage::Tempo(u24::new(us.min(0xFF_FFFF))))
+    };
+    let mut conductor = vec![
         (
             0,
             TrackEventKind::Meta(MetaMessage::TrackName(project.name.as_bytes())),
         ),
-        (
-            0,
-            TrackEventKind::Meta(MetaMessage::Tempo(u24::new(tempo.min(0xFF_FFFF)))),
-        ),
+        (0, tempo(project.bpm_at(from))),
         (
             0,
             TrackEventKind::Meta(MetaMessage::TimeSignature(
@@ -312,6 +349,9 @@ fn midi_bytes(project: &Project, tracks: &[MidiTrack]) -> Result<Vec<u8>> {
             )),
         ),
     ];
+    for change in project.tempo_changes.iter().filter(|c| c.beat > from) {
+        conductor.push((tick(change.beat - from), tempo(change.bpm)));
+    }
     let mut smf = Smf {
         header: Header::new(Format::Parallel, Timing::Metrical(u15::new(MIDI_TICKS_PER_BEAT))),
         tracks: vec![midi_track(conductor, 0)],
@@ -564,6 +604,35 @@ mod tests {
                 length: 0.5
             }]
         );
+    }
+
+    #[test]
+    fn midi_files_keep_tempo_changes() {
+        let mut p = Project {
+            bpm: 100.0,
+            ..Project::default()
+        };
+        p.set_tempo(8.0, 140.0);
+        p.set_tempo(16.0, 70.0);
+        let t = p.add_track(TrackKind::Instrument);
+        let note = Note {
+            pitch: 60,
+            velocity: 90,
+            start: 0.0,
+            length: 1.0,
+        };
+        let clip = edit::add_midi_clip(&mut p, t, 12.0, 8.0, vec![note]).unwrap();
+        let dir = temp_dir("midi-tempo");
+        let file = dir.join("song.mid");
+        export_midi(&p, MidiScope::All, &file).unwrap();
+        let import = import_midi(&file).unwrap();
+        assert_eq!(import.bpm, Some(100.0));
+        assert_eq!(import.tempo_changes, p.tempo_changes);
+        // A clip starts from its own beat, at the tempo there.
+        export_midi(&p, MidiScope::Clip(clip), &file).unwrap();
+        let import = import_midi(&file).unwrap();
+        assert_eq!(import.bpm, Some(140.0));
+        assert_eq!(import.tempo_changes, vec![TempoChange { beat: 4.0, bpm: 70.0 }]);
     }
 
     #[test]

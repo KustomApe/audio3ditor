@@ -1,4 +1,5 @@
-use audio3ditor_types::{ClickSound, Metronome};
+use audio3ditor_core::edit;
+use audio3ditor_types::{ClickSound, MAX_BPM, MIN_BPM, Metronome};
 use egui::{Button, RichText, Ui, vec2};
 
 use crate::{App, Snap, theme, widgets};
@@ -93,14 +94,27 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             });
         ui.add_space(8.0);
 
+        // The tempo in force at the playhead, which a change in the ruler may have set.
+        let at = edit::tempo_segment(&app.session.project, beats);
         let p = &mut app.session.project;
         ui.label(RichText::new("BPM").color(theme::TEXT_DIM));
-        ui.add(
-            egui::DragValue::new(&mut p.bpm)
-                .range(20.0..=300.0)
-                .speed(0.2)
-                .fixed_decimals(1),
-        );
+        let mut bpm = p.bpm_at(at);
+        if ui
+            .add(
+                egui::DragValue::new(&mut bpm)
+                    .range(MIN_BPM..=MAX_BPM)
+                    .speed(0.2)
+                    .fixed_decimals(1),
+            )
+            .on_hover_text(if at > 0.0 {
+                "The tempo from the change before the playhead; the ruler shows every change"
+            } else {
+                "The tempo at the start; right-click the ruler to change it later in the song"
+            })
+            .changed()
+        {
+            p.set_tempo(at, bpm);
+        }
         if ui
             .button("Tap")
             .on_hover_text("Tap tempo (T): tap in time and the tempo follows")

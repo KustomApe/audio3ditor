@@ -207,7 +207,7 @@ pub fn export(
             track.clips.retain(|c| c.id == id);
             let track = track.id;
             solo(&mut p, track);
-            (clip.start, clip.end(p.bpm))
+            (clip.start, clip.end(&p.tempo()))
         }
     };
     if end <= start {
@@ -395,7 +395,7 @@ pub fn render_track(
     for bus in &mut p.buses {
         bus.mute = true;
     }
-    let bpm = p.bpm;
+    let tempo = p.tempo();
     let t = p.track_mut(track).context("the track no longer exists")?;
     t.frozen = None;
     t.volume_db = 0.0;
@@ -406,7 +406,7 @@ pub fn render_track(
         t.clips.retain(|c| keep.contains(&c.id));
     }
     let start = t.clips.iter().map(|c| c.start).reduce(f64::min);
-    let end = t.clips.iter().map(|c| c.end(bpm)).reduce(f64::max);
+    let end = t.clips.iter().map(|c| c.end(&tempo)).reduce(f64::max);
     let (Some(start), Some(end)) = (start, end) else {
         return Ok(None);
     };
@@ -1016,6 +1016,67 @@ mod tests {
 
     fn peak_of(samples: &[f32]) -> f32 {
         samples.iter().fold(0.0, |m, v| m.max(v.abs()))
+    }
+
+    #[test]
+    fn exports_a_tempo_change_as_it_plays() {
+        let (mut p, ids) = song();
+        p.track_mut(ids[1]).unwrap().mute = true;
+        p.set_tempo(1.0, 60.0);
+        // A note after the change, and a tremolo that keeps to the beat.
+        let synth = p.add_track(TrackKind::Instrument);
+        let note = audio3ditor_types::Note {
+            pitch: 64,
+            velocity: 100,
+            start: 0.5,
+            length: 0.5,
+        };
+        edit::add_midi_clip(&mut p, synth, 1.0, 1.0, vec![note]).unwrap();
+        let mut tremolo = EffectKind::defaults()
+            .into_iter()
+            .find(|k| k.name() == "Tremolo / Auto-pan")
+            .unwrap();
+        if let EffectKind::Tremolo { beats, .. } = &mut tremolo {
+            *beats = 0.25;
+        }
+        p.track_mut(ids[0])
+            .unwrap()
+            .effects
+            .push(audio3ditor_types::Effect {
+                enabled: true,
+                kind: tremolo,
+            });
+        let file = temp_dir("tempo").join("mix.wav");
+        let o = options(&p, FileType::Wav, SampleFormat::Float32);
+        export(&p, Target::Mix, &file, &o, |_| {}).unwrap();
+        let exported: Vec<f32> = hound::WavReader::open(&file)
+            .unwrap()
+            .into_samples::<f32>()
+            .map(Result::unwrap)
+            .collect();
+        // Half a second at 120, then the second beat takes a second at 60.
+        assert_eq!(exported.len(), 2 * (RATE as usize * 3 / 2));
+
+        let mut engine = Engine::new(RATE);
+        let frames = exported.len() / 2;
+        let (mut l, mut r) = (vec![0.0; frames], vec![0.0; frames]);
+        for at in (0..frames).step_by(256) {
+            let end = (at + 256).min(frames);
+            engine.render(
+                &p,
+                at as f64 / RATE as f64,
+                &mut l[at..end],
+                &mut r[at..end],
+                None,
+            );
+        }
+        let played: Vec<f32> = l.iter().zip(&r).flat_map(|(a, b)| [*a, *b]).collect();
+        let worst = exported
+            .iter()
+            .zip(&played)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(worst < 1e-6, "{worst}");
     }
 
     #[test]

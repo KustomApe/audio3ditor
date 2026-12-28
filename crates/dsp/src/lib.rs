@@ -267,9 +267,11 @@ impl Engine {
         let any_solo = project.any_solo();
         let watch = meters.and_then(Meters::watched);
         let mut heard = false;
+        let beat = project.secs_to_beats(t0);
         let clock = Clock {
             seconds: t0,
-            beats_per_second: project.bpm / 60.0,
+            beats: beat,
+            beats_per_second: project.bpm_at(beat) / 60.0,
         };
         // Silence until their tracks play this block, which is also what a loop hears.
         let sources = project.sidechain_keys();
@@ -491,7 +493,7 @@ fn render_clips(project: &Project, track: &Track, t0: f64, sr: f64, l: &mut [f32
             }
             ClipKind::Midi(m) => {
                 if track.kind == TrackKind::Instrument {
-                    render_notes(project, track, m, start, t0, sr, l, r);
+                    render_notes(project, track, m, clip.start, t0, sr, l, r);
                 }
             }
         }
@@ -600,23 +602,24 @@ fn tail_secs(track: &Track) -> f64 {
     }
 }
 
-/// Plays the notes of MIDI clip `m`, which starts `start` seconds into the timeline, through the
-/// track's synth or plugin.
+/// Plays the notes of MIDI clip `m`, which starts on beat `clip_start`, through the track's synth
+/// or plugin.
 #[allow(clippy::too_many_arguments)]
 fn render_notes(
     project: &Project,
     track: &Track,
     m: &MidiClip,
-    start: f64,
+    clip_start: f64,
     t0: f64,
     sr: f64,
     l: &mut [f32],
     r: &mut [f32],
 ) {
+    let start = project.beats_to_secs(clip_start);
     let n = l.len();
     let t1 = t0 + n as f64 / sr;
     let frame = |t: f64| (((t - t0) * sr - 1e-6).ceil().max(0.0) as usize).min(n);
-    let clip_end = start + project.beats_to_secs(m.length);
+    let clip_end = project.beats_to_secs(clip_start + m.length);
     if clip_end + tail_secs(track) <= t0 || start >= t1 {
         return;
     }
@@ -625,11 +628,12 @@ fn render_notes(
         if note.start >= m.length || note.length <= 0.0 {
             continue;
         }
-        let on = start + project.beats_to_secs(note.start);
+        let on = project.beats_to_secs(clip_start + note.start);
         if on >= t1 {
             continue;
         }
-        let gate = project.beats_to_secs(note.length.min(m.length - note.start));
+        let gate =
+            project.beats_to_secs(clip_start + note.start + note.length.min(m.length - note.start)) - on;
         let velocity = note.velocity as f64 / 127.0;
         match engine {
             None => {
@@ -679,7 +683,7 @@ fn render_notes(
                             .iter()
                             .filter(|o| o.start > note.start && o.start < m.length)
                             .filter(|o| kit.pad(o.pitch).is_some_and(|p| p.choke == pad.choke))
-                            .map(|o| start + project.beats_to_secs(o.start))
+                            .map(|o| project.beats_to_secs(clip_start + o.start))
                             .fold(f64::INFINITY, f64::min)
                     })
                     .filter(|at| at.is_finite());
@@ -734,13 +738,17 @@ const CLICK: f64 = 0.05;
 fn add_metronome(project: &Project, t0: f64, sr: f64, level: f32, l: &mut [f32], r: &mut [f32]) {
     let settings = project.click;
     let level = level * db_to_gain(settings.volume_db);
-    let spb = project.seconds_per_beat();
     let n = l.len();
     let t1 = t0 + n as f64 / sr;
-    let first = ((t0 - CLICK) / spb).ceil().max(0.0) as i64;
+    // Each beat clicks when the tempo map puts it, so a click still sounding from the last block
+    // is finished.
+    let first = project.secs_to_beats(t0 - CLICK).ceil().max(0.0) as i64;
     let mut beat = first;
-    while (beat as f64) * spb < t1 {
-        let at = beat as f64 * spb;
+    loop {
+        let at = project.beats_to_secs(beat as f64);
+        if at >= t1 {
+            break;
+        }
         let downbeat = settings.accent && beat % project.beats_per_bar.max(1) as i64 == 0;
         let from = (((at - t0) * sr).ceil().max(0.0) as usize).min(n);
         let to = (((at + CLICK - t0) * sr).ceil().max(0.0) as usize).min(n);
@@ -939,6 +947,91 @@ mod tests {
             at = end;
         }
         assert_eq!((l, r), (l2, r2));
+    }
+
+    /// The frames where sound starts after at least `gap` silent frames.
+    fn onsets(x: &[f32], gap: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut quiet = gap;
+        for (i, v) in x.iter().enumerate() {
+            if v.abs() > 1e-4 {
+                if quiet >= gap {
+                    out.push(i);
+                }
+                quiet = 0;
+            } else {
+                quiet += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_metronome_and_notes_follow_tempo_changes() {
+        let mut p = Project::default();
+        // 120 bpm for four beats (two seconds), then 60.
+        p.set_tempo(4.0, 60.0);
+        p.metronome = true;
+        // Fast enough a rate that the click's tones don't fold onto silence.
+        const SR: usize = 8000;
+        let play = |p: &Project, from: usize, block: usize| {
+            let mut e = Engine::new(SR as u32);
+            let (mut l, mut r) = (vec![0.0; 8 * SR], vec![0.0; 8 * SR]);
+            for at in (from..8 * SR).step_by(block) {
+                let end = (at + block).min(8 * SR);
+                e.render(p, at as f64 / SR as f64, &mut l[at..end], &mut r[at..end], None);
+            }
+            l
+        };
+        let l = play(&p, 0, 512);
+        let clicks: Vec<usize> = onsets(&l, 800);
+        let want = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+        assert_eq!(clicks.len(), want.len(), "{clicks:?}");
+        for (got, want) in clicks.iter().zip(want) {
+            let want = (want * SR as f64) as usize;
+            assert!(got.abs_diff(want) <= 2, "a click at {got}, not {want}");
+        }
+        // Started in the middle, in odd blocks, it clicks in the same places.
+        let l2 = play(&p, 20_000, 333);
+        let worst = l[20_000..]
+            .iter()
+            .zip(&l2[20_000..])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(worst < 1e-4, "{worst}");
+
+        // A note on beat 6 starts four seconds in and lasts a beat: a second.
+        p.metronome = false;
+        let t = p.add_track(TrackKind::Instrument);
+        let note = Note {
+            pitch: 60,
+            velocity: 100,
+            start: 2.0,
+            length: 1.0,
+        };
+        let clip = p.alloc_id();
+        p.track_mut(t).unwrap().clips.push(Clip {
+            id: clip,
+            name: "n".into(),
+            start: 4.0,
+            kind: ClipKind::Midi(MidiClip {
+                length: 4.0,
+                notes: vec![note],
+            }),
+        });
+        p.track_mut(t).unwrap().synth.release = 0.01;
+        let (l, _) = render(&p, 0.0, 8000);
+        assert!(l[..3999].iter().all(|v| *v == 0.0), "silent before");
+        assert!(l[4002..4100].iter().any(|v| v.abs() > 1e-3), "playing");
+        // The filter after the synth rings on a little.
+        assert!(
+            l[5100..].iter().all(|v| v.abs() < 1e-4),
+            "over after a second and the release"
+        );
+        assert!(
+            l[4900..4990].iter().any(|v| v.abs() > 1e-3),
+            "still held at the end of the second"
+        );
     }
 
     #[test]

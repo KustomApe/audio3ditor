@@ -27,7 +27,7 @@ use std::sync::mpsc;
 use audio3ditor_audio::{Output, Recorder};
 use audio3ditor_core::io::{self, AUDIO_EXTENSIONS, MIDI_EXTENSIONS, MidiScope, PROJECT_EXTENSION};
 use audio3ditor_core::{APP_NAME, Session, bounce, demo, edit};
-use audio3ditor_types::{AudioData, Clip, ClipKind, Id, Note, Project, TrackKind};
+use audio3ditor_types::{AudioData, Clip, ClipKind, Id, MAX_BPM, MIN_BPM, Note, Project, TrackKind};
 use egui::{Context, Key, KeyboardShortcut, Modifiers};
 
 pub use audio3ditor_core::APP_NAME as NAME;
@@ -164,7 +164,9 @@ pub struct App {
     pub(crate) automation_drag: Option<automation::PointDrag>,
     tap: audio3ditor_core::tap::TapTempo,
     /// The beat and the marker, if any, under the ruler's open context menu.
-    pub(crate) ruler_menu: Option<(f64, Option<Id>)>,
+    /// While the ruler's menu is open: the beat it was opened on, and the marker and the tempo
+    /// flag (by its beat) it was opened on.
+    pub(crate) ruler_menu: Option<(f64, Option<Id>, Option<f64>)>,
     /// How many bars Edit ▸ Time ▸ Insert adds.
     insert_bars: u32,
     pub(crate) note_drag: Option<editor::NoteDrag>,
@@ -600,13 +602,17 @@ impl App {
     pub(crate) fn split_at_playhead(&mut self) {
         let at = self.position_beats();
         let project = &mut self.session.project;
-        let bpm = project.bpm;
+        let tempo = project.tempo();
         let selected: Vec<Id> = self
             .selection
             .ids()
             .iter()
             .copied()
-            .filter(|&id| project.clip(id).is_some_and(|c| c.start < at && c.end(bpm) > at))
+            .filter(|&id| {
+                project
+                    .clip(id)
+                    .is_some_and(|c| c.start < at && c.end(&tempo) > at)
+            })
             .collect();
         let targets: Vec<Id> = match self.selection.is_empty() {
             false => selected,
@@ -615,7 +621,7 @@ impl App {
                 .iter()
                 .filter(|t| Some(t.id) == self.selected_track)
                 .flat_map(|t| &t.clips)
-                .filter(|c| c.start < at && c.end(bpm) > at)
+                .filter(|c| c.start < at && c.end(&tempo) > at)
                 .map(|c| c.id)
                 .collect(),
         };
@@ -668,7 +674,9 @@ impl App {
     /// Counts a tap of the tempo at `now` seconds and sets the tempo once there are two.
     pub(crate) fn tap_tempo(&mut self, now: f64) {
         if let Some(bpm) = self.tap.tap(now) {
-            self.session.project.bpm = bpm;
+            // The tempo in force at the playhead.
+            let at = edit::tempo_segment(&self.session.project, self.position_beats());
+            self.session.project.set_tempo(at, bpm);
             self.status = format!("Tempo {bpm:.1} BPM from {} taps", self.tap.count());
         } else {
             self.status = "Tap again to set the tempo".into();
@@ -1143,7 +1151,11 @@ impl App {
                 let p = &mut self.session.project;
                 if p.end_beats() == 0.0 {
                     if let Some(bpm) = import.bpm {
-                        p.bpm = bpm.clamp(20.0, 300.0);
+                        p.bpm = bpm.clamp(MIN_BPM, MAX_BPM);
+                        p.tempo_changes.clear();
+                        for c in &import.tempo_changes {
+                            p.set_tempo(at + c.beat, c.bpm);
+                        }
                     }
                 }
                 for (name, notes) in import.tracks {
