@@ -70,6 +70,8 @@ A track saves its own copy of the settings, so a song still plays after you remo
 
 ## Mixing and mastering
 
+**Automation**: tick Volume or Pan under **Automation** in a track name's right-click menu to open a lane under the track. Click the lane to add a point (it snaps to the grid; hold ⌥ not to), drag a point to move it, and ⌥-click or right-click it to delete it. Points are joined by straight lines; before the first point the lane holds the first value, and after the last it holds the last. While a lane has points, the track's fader and pan in the mixer and the track header show the automation's value now and can't be moved by hand (the mixer marks the dB reading with "A"). **Clear … Automation** in the menu of an empty spot of the lane deletes every point, so the fader sets the level again. The × beside a lane only closes it; its points stay. Playback and export compute it the same way, sample by sample, and Insert Bars and Delete Loop Range move the points along with the clips.
+
 **Buses (sends and returns)**: add a Reverb, Delay or empty bus with "＋ Bus" in the mixer. With a track selected, it also gets a send to the new bus. Set how much each track sends with the knobs under "Sends"; "Pre" makes a send pre-fader, so the track's volume and pan don't change it. A bus has its own effects, volume, pan and mute, and stays audible while tracks are soloed, so a soloed track keeps its reverb. The bus's × deletes it along with every send to it.
 
 **Mastering effects**: "＋ Effect" has three more effects, for any track, bus or the master:

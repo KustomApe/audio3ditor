@@ -2,13 +2,15 @@
 
 use audio3ditor_core::edit;
 use audio3ditor_core::io::MidiScope;
-use audio3ditor_types::{ClipKind, FadeCurve, Id, Project, TRACK_COLORS, TrackKind, db_to_gain};
+use audio3ditor_types::{
+    AutomationParam, ClipKind, FadeCurve, Id, Project, TRACK_COLORS, TrackKind, db_to_gain,
+};
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
     pos2, vec2,
 };
 
-use crate::{App, BottomTab, theme, waveform, widgets};
+use crate::{App, BottomTab, automation, theme, waveform, widgets};
 
 const HEADER_W: f32 = 226.0;
 const RULER_H: f32 = 40.0;
@@ -51,43 +53,61 @@ enum Zone {
     Right,
 }
 
-struct Geometry {
+pub(crate) struct Geometry {
     ruler: Rect,
-    headers: Rect,
-    lanes: Rect,
+    pub(crate) headers: Rect,
+    pub(crate) lanes: Rect,
     ppb: f32,
     scroll_beats: f64,
     scroll_y: f32,
     /// The usual height of a track.
     track_h: f32,
     /// Where each track begins, from the top of the first, with where the last one ends at the end.
+    /// A track's automation lanes are part of it, under its clips.
     tops: Vec<f32>,
+    /// The height of each track's open automation lanes.
+    automation: Vec<f32>,
 }
 
-/// Where each track of `app`'s project begins on the timeline, and where the last one ends.
-fn track_tops(app: &App) -> Vec<f32> {
+/// Where each track of `app`'s project begins on the timeline, and where the last one ends, and
+/// how tall each one's automation lanes are.
+fn track_tops(app: &App) -> (Vec<f32>, Vec<f32>) {
     let h = app.view.track_height;
     let mut tops = vec![0.0];
+    let mut automation = Vec::new();
     for t in &app.session.project.tracks {
-        tops.push(tops[tops.len() - 1] + h * t.height);
+        let lanes = automation::shown(t).count() as f32 * automation::LANE_H;
+        tops.push(tops[tops.len() - 1] + h * t.height + lanes);
+        automation.push(lanes);
     }
-    tops
+    (tops, automation)
 }
 
 impl Geometry {
-    fn x(&self, beat: f64) -> f32 {
+    pub(crate) fn x(&self, beat: f64) -> f32 {
         self.lanes.left() + ((beat - self.scroll_beats) * self.ppb as f64) as f32
     }
 
-    fn beat(&self, x: f32) -> f64 {
+    pub(crate) fn beat(&self, x: f32) -> f64 {
         self.scroll_beats + (x - self.lanes.left()) as f64 / self.ppb as f64
     }
 
-    /// The lane of track `i`. Tracks added since the heights were measured get the usual height.
-    fn lane(&self, i: usize) -> Rect {
+    /// Where track `i`'s automation lanes are: under its clips, to the bottom of the track.
+    pub(crate) fn automation_area(&self, i: usize) -> Rect {
+        let lane = self.lane(i);
+        let h = self.automation.get(i).copied().unwrap_or(0.0);
+        Rect::from_min_max(lane.left_bottom(), pos2(lane.right(), lane.bottom() + h))
+    }
+
+    /// The lane of track `i`'s clips. Tracks added since the heights were measured get the usual
+    /// height.
+    pub(crate) fn lane(&self, i: usize) -> Rect {
         let known = self.tops.len() - 1;
         let (top, bottom) = if i < known {
-            (self.tops[i], self.tops[i + 1])
+            (
+                self.tops[i],
+                self.tops[i + 1] - self.automation.get(i).copied().unwrap_or(0.0),
+            )
         } else {
             let top = self.tops[known] + (i - known) as f32 * self.track_h;
             (top, top + self.track_h)
@@ -157,24 +177,36 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         scroll_beats: app.view.scroll_beats,
         scroll_y: app.view.scroll_y,
         track_h: app.view.track_height,
-        tops: track_tops(app),
+        tops: Vec::new(),
+        automation: Vec::new(),
+    };
+    let (tops, automation) = track_tops(app);
+    let geo = Geometry {
+        tops,
+        automation,
+        ..geo
     };
 
     scroll_and_zoom(app, ui, &geo, full);
     lane_input(app, ui, &geo);
+    automation::input(app, ui, &geo);
     ruler_input(app, ui, &geo);
 
+    let (tops, automation) = track_tops(app);
     let geo = Geometry {
         ppb: app.view.px_per_beat,
         scroll_beats: app.view.scroll_beats,
         scroll_y: app.view.scroll_y,
-        tops: track_tops(app),
+        tops,
+        automation,
         ..geo
     };
     draw_lanes(app, ui, &geo);
+    automation::draw(app, ui, &geo);
     draw_marker_lines(app, ui, &geo);
     draw_ruler(app, ui, &geo);
     headers(app, ui, &geo);
+    automation::headers(app, ui, &geo);
     corner(
         app,
         ui,
@@ -1047,6 +1079,8 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     let mut export_midi = None;
     let mut bounce = None;
     let mut freeze = None;
+    let mut show_lane = None;
+    let position = app.position_beats();
     let count = app.session.project.tracks.len();
     for i in 0..count {
         let lane = geo.lane(i);
@@ -1116,6 +1150,9 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
             {
                 freeze = Some(track.id);
                 ui.close_menu();
+            }
+            if let Some(toggle) = automation::track_menu(ui, track) {
+                show_lane = Some((track.id, toggle));
             }
             if track.kind == TrackKind::Instrument && ui.button("Export Track as MIDI…").clicked() {
                 export_midi = Some(track.id);
@@ -1216,16 +1253,24 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
             );
         }
         if rect.height() >= 66.0 {
-            let slider = egui::Slider::new(&mut track.volume_db, -60.0..=6.0).show_value(false);
-            ui.put(
-                Rect::from_min_size(pos2(x, row + 24.0), vec2(118.0, 16.0)),
-                slider,
-            )
-            .on_hover_text(format!("Volume {:.1} dB", track.volume_db));
+            // An automated volume follows its lane; the fader shows where it is now.
+            let automated = track.is_automated(AutomationParam::Volume);
+            let mut now = track.automated(AutomationParam::Volume, position);
+            let value = if automated { &mut now } else { &mut track.volume_db };
+            let shown = *value;
+            let slider = egui::Slider::new(value, -60.0..=6.0).show_value(false);
+            ui.add_enabled_ui(!automated, |ui| {
+                ui.put(
+                    Rect::from_min_size(pos2(x, row + 24.0), vec2(118.0, 16.0)),
+                    slider,
+                )
+                .on_hover_text(format!("Volume {shown:.1} dB"))
+                .on_disabled_hover_text("The volume follows its automation");
+            });
             ui.painter().text(
                 pos2(x + 124.0, row + 32.0),
                 Align2::LEFT_CENTER,
-                format!("{:.1} dB", track.volume_db),
+                format!("{shown:.1} dB"),
                 FontId::proportional(10.0),
                 theme::TEXT_DIM,
             );
@@ -1268,6 +1313,9 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     if let Some(id) = freeze {
         app.toggle_freeze(id);
     }
+    if let Some((id, (param, shown))) = show_lane {
+        edit::show_automation(&mut app.session.project, id, param, shown);
+    }
     if let Some(id) = export {
         app.selected_track = Some(id);
         crate::export::open(app, crate::export::What::Track(id));
@@ -1291,6 +1339,7 @@ mod tests {
             track_h: 50.0,
             // Heights 50, 100 and 25.
             tops: vec![0.0, 50.0, 150.0, 175.0],
+            automation: Vec::new(),
         };
         assert_eq!((geo.lane(1).top(), geo.lane(1).height()), (130.0, 100.0));
         // A track added since: the usual height after the last.
@@ -1302,5 +1351,16 @@ mod tests {
         assert_eq!(geo.track_at(255.0, 3), None, "below the last track");
         assert_eq!(geo.track_at(70.0, 3), None, "above the first");
         assert_eq!(geo.track_at(240.0, 2), None, "a track no longer there");
+
+        // The second track's 100 includes 30 of automation under its clips.
+        let geo = Geometry {
+            automation: vec![0.0, 30.0, 0.0],
+            ..geo
+        };
+        assert_eq!((geo.lane(1).top(), geo.lane(1).height()), (130.0, 70.0));
+        let area = geo.automation_area(1);
+        assert_eq!((area.top(), area.height()), (200.0, 30.0));
+        assert_eq!(geo.track_at(220.0, 3), Some(1), "its automation is part of it");
+        assert_eq!(geo.automation_area(0).height(), 0.0);
     }
 }

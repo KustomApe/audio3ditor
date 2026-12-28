@@ -167,6 +167,10 @@ pub struct Engine {
     loudness: Loudness,
     track_l: Vec<f32>,
     track_r: Vec<f32>,
+    /// The left and right gains of the track being mixed, sample by sample, from its fader and
+    /// pan or their automation.
+    gain_l: Vec<f32>,
+    gain_r: Vec<f32>,
     mix_l: Vec<f32>,
     mix_r: Vec<f32>,
     /// The watched track's sound this block, in mono.
@@ -188,6 +192,8 @@ impl Engine {
             loudness: Loudness::new(sample_rate),
             track_l: vec![0.0; MAX_BLOCK],
             track_r: vec![0.0; MAX_BLOCK],
+            gain_l: vec![0.0; MAX_BLOCK],
+            gain_r: vec![0.0; MAX_BLOCK],
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
             watched: vec![0.0; MAX_BLOCK],
@@ -313,18 +319,19 @@ impl Engine {
                 self.peaks.push((track.id, [0.0; 2]));
                 continue;
             }
-            let (gl, gr) = pan_gains(db_to_gain(track.volume_db), track.pan);
+            let (gl, gr) = (&mut self.gain_l[..n], &mut self.gain_r[..n]);
+            track_gains(project, track, t0, sr, gl, gr);
             for send in &track.sends {
                 let Some(bus) = self.buses.get_mut(&send.bus) else {
                     continue;
                 };
                 let level = db_to_gain(send.level_db);
-                let (sl, sr) = if send.pre_fader {
-                    (level, level)
-                } else {
-                    (level * gl, level * gr)
-                };
                 for i in 0..n {
+                    let (sl, sr) = if send.pre_fader {
+                        (level, level)
+                    } else {
+                        (level * gl[i], level * gr[i])
+                    };
                     bus.l[i] += l[i] * sl;
                     bus.r[i] += r[i] * sr;
                 }
@@ -333,7 +340,7 @@ impl Engine {
             let watched = watch == Some(track.id);
             heard |= watched;
             for i in 0..n {
-                let (a, b) = (l[i] * gl, r[i] * gr);
+                let (a, b) = (l[i] * gl[i], r[i] * gr[i]);
                 peak[0] = peak[0].max(a.abs());
                 peak[1] = peak[1].max(b.abs());
                 self.mix_l[i] += a;
@@ -488,6 +495,25 @@ fn render_clips(project: &Project, track: &Track, t0: f64, sr: f64, l: &mut [f32
                 }
             }
         }
+    }
+}
+
+/// The left and right gains of `track` for each sample of the block starting `t0` seconds into
+/// the timeline: its fader and pan, or their automation where it has some.
+fn track_gains(project: &Project, track: &Track, t0: f64, sr: f64, gl: &mut [f32], gr: &mut [f32]) {
+    use audio3ditor_types::AutomationParam::{Pan, Volume};
+    if !track.is_automated(Volume) && !track.is_automated(Pan) {
+        let (a, b) = pan_gains(db_to_gain(track.volume_db), track.pan);
+        gl.fill(a);
+        gr.fill(b);
+        return;
+    }
+    for (i, (a, b)) in gl.iter_mut().zip(gr.iter_mut()).enumerate() {
+        let beat = project.secs_to_beats(t0 + i as f64 / sr);
+        (*a, *b) = pan_gains(
+            db_to_gain(track.automated(Volume, beat)),
+            track.automated(Pan, beat),
+        );
     }
 }
 
@@ -862,6 +888,57 @@ mod tests {
                 sidechain,
             },
         }
+    }
+
+    #[test]
+    fn automation_moves_volume_and_pan_the_same_however_it_is_rendered() {
+        use audio3ditor_types::{AutomationLane, AutomationParam, AutomationPoint};
+        let mut p = Project::default();
+        // 120 bpm: two beats a second.
+        let t = dc_track(&mut p, 0.5, 0.0, 4.0);
+        let track = p.track_mut(t).unwrap();
+        track.volume_db = 6.0;
+        let mut volume = AutomationLane::new(AutomationParam::Volume);
+        volume.points = vec![
+            AutomationPoint {
+                beat: 0.0,
+                value: 0.0,
+            },
+            AutomationPoint {
+                beat: 4.0,
+                value: -40.0,
+            },
+        ];
+        let mut pan = AutomationLane::new(AutomationParam::Pan);
+        pan.points = vec![AutomationPoint {
+            beat: 6.0,
+            value: 1.0,
+        }];
+        track.automation = vec![volume, pan];
+        let (l, r) = render(&p, 0.0, 4000);
+        // Panned hard right all along: before its only point, the lane holds its value.
+        assert!(l.iter().all(|&x| x == 0.0));
+        // The volume follows the automation, not the fader.
+        assert!((r[0] - 0.5).abs() < 1e-4, "{}", r[0]);
+        assert!((r[1000] - 0.05).abs() < 1e-4, "-20 dB halfway: {}", r[1000]);
+        assert!(
+            (r[3000] - 0.005).abs() < 1e-5,
+            "held after the last point: {}",
+            r[3000]
+        );
+        // Started anywhere and in blocks of any size, the result is the same.
+        let mut e = Engine::new(1000);
+        let (mut l2, mut r2) = (vec![0.0; 4000], vec![0.0; 4000]);
+        let mut at = 0;
+        for size in [7, 300, 1, 999].into_iter().cycle() {
+            if at >= 4000 {
+                break;
+            }
+            let end = (at + size).min(4000);
+            e.render(&p, at as f64 / 1000.0, &mut l2[at..end], &mut r2[at..end], None);
+            at = end;
+        }
+        assert_eq!((l, r), (l2, r2));
     }
 
     #[test]

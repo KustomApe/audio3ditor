@@ -4,8 +4,9 @@
 use std::sync::Arc;
 
 use audio3ditor_types::{
-    AudioClip, AudioData, Clip, ClipKind, EffectKind, FadeCurve, Id, LoopRegion, Marker, MidiClip, Note,
-    PluginInstance, Project, Source, Track, TrackKind, gain_to_db,
+    AudioClip, AudioData, AutomationLane, AutomationParam, AutomationPoint, Clip, ClipKind, EffectKind,
+    FadeCurve, Id, LoopRegion, Marker, MidiClip, Note, PluginInstance, Project, Source, Track, TrackKind,
+    gain_to_db,
 };
 
 /// The shortest a clip may be trimmed to, in beats.
@@ -186,6 +187,9 @@ pub fn insert_time(project: &mut Project, at: f64, beats: f64) {
             m.beat += beats;
         }
     }
+    for lane in project.tracks.iter_mut().flat_map(|t| &mut t.automation) {
+        insert_automation_time(lane, at, beats);
+    }
     let l = &mut project.looping;
     if l.start >= at {
         l.start += beats;
@@ -234,6 +238,9 @@ pub fn delete_time(project: &mut Project, start: f64, end: f64) {
     project
         .markers
         .dedup_by(|later, earlier| (later.beat - earlier.beat).abs() < SAME_BEAT);
+    for lane in project.tracks.iter_mut().flat_map(|t| &mut t.automation) {
+        delete_automation_time(lane, start, end);
+    }
     // A position in the removed span goes to its start; one after it moves earlier.
     let shift = |b: f64| if b >= end { b - gap } else { b.min(start) };
     let l = &mut project.looping;
@@ -243,6 +250,152 @@ pub fn delete_time(project: &mut Project, start: f64, end: f64) {
         l.end = b;
     } else {
         l.enabled = false;
+    }
+}
+
+/// Moves the points from `at` on `beats` later, holding the value at `at` over the gap.
+fn insert_automation_time(lane: &mut AutomationLane, at: f64, beats: f64) {
+    let across =
+        lane.points.first().is_some_and(|p| p.beat < at) && lane.points.last().is_some_and(|p| p.beat >= at);
+    let held = lane.value_at(at);
+    for p in &mut lane.points {
+        if p.beat >= at {
+            p.beat += beats;
+        }
+    }
+    if let (true, Some(value)) = (across, held) {
+        let i = lane.points.partition_point(|p| p.beat < at);
+        lane.points.insert(
+            i,
+            AutomationPoint {
+                beat: at + beats,
+                value,
+            },
+        );
+        lane.points.insert(i, AutomationPoint { beat: at, value });
+    }
+}
+
+/// Removes the points from `start` to `end` and moves later ones earlier. The values at both
+/// edges are kept at `start`, so the lane jumps there as the audio does.
+fn delete_automation_time(lane: &mut AutomationLane, start: f64, end: f64) {
+    let (Some(at_start), Some(at_end)) = (lane.value_at(start), lane.value_at(end)) else {
+        return;
+    };
+    let changes_after = |beat: f64| lane.points.last().is_some_and(|p| p.beat > beat);
+    let (keep_start, keep_end) = (changes_after(start), changes_after(end));
+    let gap = end - start;
+    lane.points.retain(|p| p.beat < start || p.beat > end);
+    for p in &mut lane.points {
+        if p.beat > end {
+            p.beat -= gap;
+        }
+    }
+    let i = lane.points.partition_point(|p| p.beat < start);
+    if keep_end {
+        lane.points.insert(
+            i,
+            AutomationPoint {
+                beat: start,
+                value: at_end,
+            },
+        );
+    }
+    if keep_start {
+        lane.points.insert(
+            i,
+            AutomationPoint {
+                beat: start,
+                value: at_start,
+            },
+        );
+    }
+}
+
+/// The automation lane of `param` on `track`, made (hidden) if the track has none.
+fn lane_mut(project: &mut Project, track: Id, param: AutomationParam) -> Option<&mut AutomationLane> {
+    let t = project.track_mut(track)?;
+    let i = match t.automation.iter().position(|l| l.param == param) {
+        Some(i) => i,
+        None => {
+            t.automation.push(AutomationLane {
+                shown: false,
+                ..AutomationLane::new(param)
+            });
+            t.automation.len() - 1
+        }
+    };
+    Some(&mut t.automation[i])
+}
+
+/// Opens or closes the lane of `param` under `track`.
+pub fn show_automation(project: &mut Project, track: Id, param: AutomationParam, shown: bool) {
+    if let Some(lane) = lane_mut(project, track, param) {
+        lane.shown = shown;
+    }
+}
+
+/// Adds a point of `value` at `beat` to `track`'s `param` lane, after any on the same beat, and
+/// returns its index.
+pub fn add_automation_point(
+    project: &mut Project,
+    track: Id,
+    param: AutomationParam,
+    beat: f64,
+    value: f32,
+) -> Option<usize> {
+    let (lo, hi) = param.range();
+    let lane = lane_mut(project, track, param)?;
+    let beat = beat.max(0.0);
+    let i = lane.points.partition_point(|p| p.beat <= beat);
+    lane.points.insert(
+        i,
+        AutomationPoint {
+            beat,
+            value: value.clamp(lo, hi),
+        },
+    );
+    Some(i)
+}
+
+/// Moves point `index` of `track`'s `param` lane to `value` at `beat`, kept between the points
+/// either side so the order stays.
+pub fn move_automation_point(
+    project: &mut Project,
+    track: Id,
+    param: AutomationParam,
+    index: usize,
+    beat: f64,
+    value: f32,
+) {
+    let (lo, hi) = param.range();
+    let Some(lane) = lane_mut(project, track, param) else {
+        return;
+    };
+    let earliest = index
+        .checked_sub(1)
+        .and_then(|i| lane.points.get(i))
+        .map_or(0.0, |p| p.beat);
+    let latest = lane.points.get(index + 1).map_or(f64::INFINITY, |p| p.beat);
+    if let Some(p) = lane.points.get_mut(index) {
+        p.beat = beat.clamp(earliest, latest);
+        p.value = value.clamp(lo, hi);
+    }
+}
+
+/// Deletes point `index` of `track`'s `param` lane.
+pub fn delete_automation_point(project: &mut Project, track: Id, param: AutomationParam, index: usize) {
+    if let Some(lane) = lane_mut(project, track, param) {
+        if index < lane.points.len() {
+            lane.points.remove(index);
+        }
+    }
+}
+
+/// Deletes every point of `track`'s `param` lane, so its control sets it again.
+pub fn clear_automation(project: &mut Project, track: Id, param: AutomationParam) {
+    if let Some(lane) = lane_mut(project, track, param) {
+        lane.points.clear();
     }
 }
 
@@ -1441,6 +1594,72 @@ mod tests {
             ClipKind::Midi(m) => assert_eq!(m.length, 12.0),
             ClipKind::Audio(_) => unreachable!(),
         }
+    }
+
+    fn points(p: &Project, t: Id, param: AutomationParam) -> Vec<(f64, f32)> {
+        p.track(t)
+            .and_then(|t| t.lane(param))
+            .map_or_else(Vec::new, |l| l.points.iter().map(|p| (p.beat, p.value)).collect())
+    }
+
+    #[test]
+    fn edits_automation_points() {
+        let mut p = Project::default();
+        let t = p.add_track(TrackKind::Audio);
+        use AutomationParam::{Pan, Volume};
+        assert_eq!(add_automation_point(&mut p, t, Volume, 4.0, -6.0), Some(0));
+        assert_eq!(
+            add_automation_point(&mut p, t, Volume, 2.0, 99.0),
+            Some(0),
+            "in time order"
+        );
+        assert_eq!(add_automation_point(&mut p, t, Volume, 8.0, -100.0), Some(2));
+        assert_eq!(
+            points(&p, t, Volume),
+            vec![(2.0, 6.0), (4.0, -6.0), (8.0, -60.0)],
+            "clamped"
+        );
+        assert!(!p.track(t).unwrap().lane(Volume).unwrap().shown, "made closed");
+
+        // A point stays between its neighbours.
+        move_automation_point(&mut p, t, Volume, 1, 20.0, -3.0);
+        assert_eq!(points(&p, t, Volume)[1], (8.0, -3.0));
+        move_automation_point(&mut p, t, Volume, 0, -5.0, 0.0);
+        assert_eq!(points(&p, t, Volume)[0], (0.0, 0.0));
+        delete_automation_point(&mut p, t, Volume, 2);
+        assert_eq!(points(&p, t, Volume), vec![(0.0, 0.0), (8.0, -3.0)]);
+
+        show_automation(&mut p, t, Pan, true);
+        assert!(p.track(t).unwrap().lane(Pan).unwrap().shown);
+        assert!(!p.track(t).unwrap().is_automated(Pan));
+        clear_automation(&mut p, t, Volume);
+        assert!(!p.track(t).unwrap().is_automated(Volume));
+        assert_eq!(add_automation_point(&mut p, 999, Volume, 0.0, 0.0), None);
+    }
+
+    #[test]
+    fn automation_follows_inserted_and_deleted_time() {
+        use AutomationParam::Volume;
+        let mut p = Project::default();
+        let t = p.add_track(TrackKind::Audio);
+        for (beat, value) in [(0.0, 0.0), (8.0, -16.0)] {
+            add_automation_point(&mut p, t, Volume, beat, value);
+        }
+        // The value where the gap opens is held across it.
+        insert_time(&mut p, 4.0, 4.0);
+        assert_eq!(
+            points(&p, t, Volume),
+            vec![(0.0, 0.0), (4.0, -8.0), (8.0, -8.0), (12.0, -16.0)]
+        );
+        // Deleting the gap again joins the edges at its start.
+        delete_time(&mut p, 4.0, 8.0);
+        assert_eq!(
+            points(&p, t, Volume),
+            vec![(0.0, 0.0), (4.0, -8.0), (4.0, -8.0), (8.0, -16.0)]
+        );
+        // A span after the last point changes nothing.
+        delete_time(&mut p, 10.0, 12.0);
+        assert_eq!(points(&p, t, Volume).len(), 4);
     }
 
     fn midi_project(notes: Vec<Note>) -> (Project, Id) {

@@ -31,6 +31,7 @@ pub fn bounce_in_place(
     new.color = original.color;
     new.volume_db = original.volume_db;
     new.pan = original.pan;
+    new.automation = original.automation.clone();
     new.sends = original.sends.clone();
     new.height = original.height;
     project.tracks.insert(index + 1, new);

@@ -806,6 +806,109 @@ pub struct Track {
     /// while it is frozen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen: Option<Frozen>,
+    /// Lanes that move the track's settings over time, at most one per parameter.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automation: Vec<AutomationLane>,
+}
+
+/// A setting automation can move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AutomationParam {
+    /// The fader, in dB.
+    Volume,
+    /// -1 (left) to 1 (right).
+    Pan,
+}
+
+impl AutomationParam {
+    pub const ALL: [AutomationParam; 2] = [AutomationParam::Volume, AutomationParam::Pan];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AutomationParam::Volume => "Volume",
+            AutomationParam::Pan => "Pan",
+        }
+    }
+
+    /// The lowest and highest value.
+    pub fn range(self) -> (f32, f32) {
+        match self {
+            AutomationParam::Volume => (-60.0, 6.0),
+            AutomationParam::Pan => (-1.0, 1.0),
+        }
+    }
+}
+
+/// A point of an automation lane: `value` at `beat`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AutomationPoint {
+    pub beat: f64,
+    pub value: f32,
+}
+
+/// How a parameter changes over time: in straight lines from point to point, holding the first
+/// point's value before it and the last's after it. A lane without points leaves the setting as it
+/// is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutomationLane {
+    pub param: AutomationParam,
+    /// In time order.
+    pub points: Vec<AutomationPoint>,
+    /// Whether the lane is open under the track on the timeline.
+    #[serde(default)]
+    pub shown: bool,
+}
+
+impl AutomationLane {
+    pub fn new(param: AutomationParam) -> Self {
+        Self {
+            param,
+            points: Vec::new(),
+            shown: true,
+        }
+    }
+
+    /// The value at `beat`, or `None` when the lane has no points.
+    pub fn value_at(&self, beat: f64) -> Option<f32> {
+        let after = self.points.partition_point(|p| p.beat <= beat);
+        let next = self.points.get(after);
+        let Some(prev) = after.checked_sub(1).map(|i| self.points[i]) else {
+            return next.map(|p| p.value);
+        };
+        let Some(next) = next else {
+            return Some(prev.value);
+        };
+        let span = next.beat - prev.beat;
+        let x = if span > 0.0 {
+            ((beat - prev.beat) / span) as f32
+        } else {
+            1.0
+        };
+        Some(prev.value + (next.value - prev.value) * x)
+    }
+}
+
+impl Track {
+    /// The lane of `param`, if the track has one.
+    pub fn lane(&self, param: AutomationParam) -> Option<&AutomationLane> {
+        self.automation.iter().find(|l| l.param == param)
+    }
+
+    /// The value of `param` at `beat`: the automation's when its lane has points, otherwise the
+    /// fader's or pan knob's.
+    pub fn automated(&self, param: AutomationParam, beat: f64) -> f32 {
+        self.lane(param)
+            .and_then(|l| l.value_at(beat))
+            .unwrap_or(match param {
+                AutomationParam::Volume => self.volume_db,
+                AutomationParam::Pan => self.pan,
+            })
+    }
+
+    /// Whether `param` follows automation rather than its control.
+    pub fn is_automated(&self, param: AutomationParam) -> bool {
+        self.lane(param).is_some_and(|l| !l.points.is_empty())
+    }
 }
 
 /// A frozen track's render: `source` plays from `start` beats, before the track's volume and pan.
@@ -1141,6 +1244,7 @@ impl Project {
             sends: Vec::new(),
             height: 1.0,
             frozen: None,
+            automation: Vec::new(),
         });
         id
     }
@@ -1194,6 +1298,42 @@ pub fn note_name(pitch: u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automation_ramps_between_points_and_holds_outside() {
+        let mut lane = AutomationLane::new(AutomationParam::Volume);
+        assert_eq!(lane.value_at(3.0), None);
+        lane.points = vec![
+            AutomationPoint {
+                beat: 4.0,
+                value: -12.0,
+            },
+            AutomationPoint {
+                beat: 8.0,
+                value: 0.0,
+            },
+            AutomationPoint {
+                beat: 8.0,
+                value: -60.0,
+            },
+        ];
+        assert_eq!(lane.value_at(0.0), Some(-12.0));
+        assert_eq!(lane.value_at(6.0), Some(-6.0));
+        // Two points on one beat jump from the first to the second.
+        assert!((lane.value_at(7.999).unwrap() + 0.003).abs() < 1e-4);
+        assert_eq!(lane.value_at(8.0), Some(-60.0));
+        assert_eq!(lane.value_at(100.0), Some(-60.0));
+
+        let mut p = Project::default();
+        let t = p.add_track(TrackKind::Audio);
+        let track = p.track_mut(t).unwrap();
+        track.volume_db = -3.0;
+        assert_eq!(track.automated(AutomationParam::Volume, 6.0), -3.0);
+        track.automation.push(lane);
+        assert!(track.is_automated(AutomationParam::Volume));
+        assert_eq!(track.automated(AutomationParam::Volume, 6.0), -6.0);
+        assert_eq!(track.automated(AutomationParam::Pan, 6.0), 0.0);
+    }
 
     #[test]
     fn an_older_synth_loads_with_the_new_settings_off() {
