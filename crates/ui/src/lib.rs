@@ -1,6 +1,7 @@
 //! The Audio3ditor window: transport, arrangement timeline, piano roll, clip editor and mixer.
 
 mod analyzer;
+mod automation;
 mod catalog;
 mod devices;
 mod editor;
@@ -160,6 +161,7 @@ pub struct App {
     /// The beat a drag snapped to this frame, drawn as a guide line.
     pub(crate) snap_guide: Option<f64>,
     pub(crate) drag: Option<timeline::Drag>,
+    pub(crate) automation_drag: Option<automation::PointDrag>,
     tap: audio3ditor_core::tap::TapTempo,
     /// The beat and the marker, if any, under the ruler's open context menu.
     pub(crate) ruler_menu: Option<(f64, Option<Id>)>,
@@ -247,6 +249,7 @@ impl App {
                 .is_none_or(|v| v != "false"),
             snap_guide: None,
             drag: None,
+            automation_drag: None,
             note_drag: None,
             bottom: BottomTab::Mixer,
             show_bottom: true,

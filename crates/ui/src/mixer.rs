@@ -4,7 +4,8 @@
 use audio3ditor_core::mixing::{self, BusPreset, DEFAULT_SEND_DB, MasteringPreset};
 use audio3ditor_dsp::LoudnessReading;
 use audio3ditor_types::{
-    AmpModel, Cabinet, Effect, EffectKind, FilterMode, Id, LfoShape, ModulationMode, TrackKind, TrackSend,
+    AmpModel, AutomationParam, Cabinet, Effect, EffectKind, FilterMode, Id, LfoShape, ModulationMode,
+    TrackKind, TrackSend,
 };
 use egui::{Color32, CornerRadius, RichText, Ui, vec2};
 
@@ -23,6 +24,7 @@ enum Action {
 
 pub fn show(app: &mut App, ui: &mut Ui) {
     let mut action = None;
+    let position = app.position_beats();
     egui::ScrollArea::horizontal()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -74,7 +76,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                 .color(theme::TEXT_DIM),
                             );
                         });
-                        fader(ui, &mut track.volume_db, &mut track.pan, meter);
+                        let automated = AutomationParam::ALL.map(|param| {
+                            track
+                                .is_automated(param)
+                                .then(|| track.automated(param, position))
+                        });
+                        fader(ui, &mut track.volume_db, &mut track.pan, meter, automated);
                         ui.horizontal(|ui| {
                             let on = track.mute;
                             ui.toggle_value(
@@ -133,7 +140,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                 }
                             });
                         });
-                        fader(ui, &mut bus.volume_db, &mut bus.pan, meter);
+                        fader(ui, &mut bus.volume_db, &mut bus.pan, meter, [None; 2]);
                         ui.horizontal(|ui| {
                             let on = bus.mute;
                             ui.toggle_value(
@@ -183,7 +190,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         });
                     });
                     let mut pan = 0.0;
-                    fader(ui, &mut m.volume_db, &mut pan, master);
+                    fader(ui, &mut m.volume_db, &mut pan, master, [None; 2]);
                     loudness_panel(ui, loudness);
                     ui.separator();
                     effects(ui, &mut m.effects, ("master", 0), &all_tracks);
@@ -338,29 +345,46 @@ fn strip(ui: &mut Ui, selected: bool, add: impl FnOnce(&mut Ui)) -> egui::Respon
     .response
 }
 
-fn fader(ui: &mut Ui, volume_db: &mut f32, pan: &mut f32, meter: [f32; 2]) {
+/// A volume fader, meter and pan knob. `automated` holds the volume and pan where their
+/// automation has them now, for a track whose lanes have points: those controls then show it and
+/// can't be moved.
+fn fader(ui: &mut Ui, volume_db: &mut f32, pan: &mut f32, meter: [f32; 2], automated: [Option<f32>; 2]) {
+    let [mut auto_volume, mut auto_pan] = automated;
     ui.horizontal(|ui| {
-        let slider = egui::Slider::new(volume_db, -60.0..=6.0)
-            .vertical()
-            .show_value(false);
-        ui.spacing_mut().slider_width = 110.0;
-        ui.add(slider)
-            .on_hover_text("Volume · double-click the knob for 0 dB");
+        let volume_db = auto_volume.as_mut().unwrap_or(volume_db);
+        ui.add_enabled_ui(automated[0].is_none(), |ui| {
+            let slider = egui::Slider::new(&mut *volume_db, -60.0..=6.0)
+                .vertical()
+                .show_value(false);
+            ui.spacing_mut().slider_width = 110.0;
+            ui.add(slider)
+                .on_hover_text("Volume · double-click the knob for 0 dB")
+                .on_disabled_hover_text("The volume follows its automation");
+        });
         widgets::meter(ui, vec2(14.0, 110.0), meter);
         ui.vertical(|ui| {
-            ui.label(RichText::new(format!("{volume_db:.1} dB")).small());
-            if ui.small_button("Reset").clicked() {
+            let auto = if automated[0].is_some() { "A " } else { "" };
+            ui.label(RichText::new(format!("{auto}{volume_db:.1} dB")).small());
+            if ui
+                .add_enabled(automated[0].is_none(), egui::Button::new("Reset").small())
+                .clicked()
+            {
                 *volume_db = 0.0;
             }
-            widgets::knob(ui, pan, -1.0..=1.0, 0.0, "Pan", |v| {
-                if v.abs() < 0.01 {
-                    "C".into()
-                } else if v < 0.0 {
-                    format!("L{:.0}", -v * 100.0)
-                } else {
-                    format!("R{:.0}", v * 100.0)
-                }
-            });
+            let pan = auto_pan.as_mut().unwrap_or(pan);
+            ui.add_enabled_ui(automated[1].is_none(), |ui| {
+                widgets::knob(ui, pan, -1.0..=1.0, 0.0, "Pan", |v| {
+                    if v.abs() < 0.01 {
+                        "C".into()
+                    } else if v < 0.0 {
+                        format!("L{:.0}", -v * 100.0)
+                    } else {
+                        format!("R{:.0}", v * 100.0)
+                    }
+                });
+            })
+            .response
+            .on_disabled_hover_text("The pan follows its automation");
         });
     });
 }

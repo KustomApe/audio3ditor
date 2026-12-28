@@ -400,6 +400,7 @@ pub fn render_track(
     t.frozen = None;
     t.volume_db = 0.0;
     t.pan = 0.0;
+    t.automation.clear();
     t.sends.clear();
     if let Some(keep) = clips {
         t.clips.retain(|c| keep.contains(&c.id));
@@ -936,6 +937,85 @@ mod tests {
         let reader = hound::WavReader::open(&file).unwrap();
         assert_eq!(reader.spec().channels, 2);
         assert_eq!(reader.duration(), RATE);
+    }
+
+    #[test]
+    fn exports_automation_as_it_plays() {
+        use audio3ditor_types::{AutomationLane, AutomationParam, AutomationPoint};
+        let (mut p, ids) = song();
+        let mut volume = AutomationLane::new(AutomationParam::Volume);
+        volume.points = vec![
+            AutomationPoint {
+                beat: 0.0,
+                value: -30.0,
+            },
+            AutomationPoint {
+                beat: 2.0,
+                value: 3.0,
+            },
+        ];
+        let mut pan = AutomationLane::new(AutomationParam::Pan);
+        pan.points = vec![
+            AutomationPoint {
+                beat: 0.0,
+                value: -1.0,
+            },
+            AutomationPoint {
+                beat: 1.5,
+                value: 0.6,
+            },
+        ];
+        p.track_mut(ids[0]).unwrap().automation = vec![volume, pan];
+        p.track_mut(ids[1]).unwrap().mute = true;
+        let file = temp_dir("automation").join("mix.wav");
+        let o = options(&p, FileType::Wav, SampleFormat::Float32);
+        export(&p, Target::Mix, &file, &o, |_| {}).unwrap();
+        let exported: Vec<f32> = hound::WavReader::open(&file)
+            .unwrap()
+            .into_samples::<f32>()
+            .map(Result::unwrap)
+            .collect();
+
+        let mut engine = Engine::new(RATE);
+        let frames = RATE as usize;
+        let (mut l, mut r) = (vec![0.0; frames], vec![0.0; frames]);
+        // Played in small blocks, as the audio device asks for it.
+        for at in (0..frames).step_by(256) {
+            let end = (at + 256).min(frames);
+            engine.render(
+                &p,
+                at as f64 / RATE as f64,
+                &mut l[at..end],
+                &mut r[at..end],
+                None,
+            );
+        }
+        let played: Vec<f32> = l.iter().zip(&r).flat_map(|(a, b)| [*a, *b]).collect();
+        assert_eq!(exported.len(), played.len());
+        let worst = exported
+            .iter()
+            .zip(&played)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(worst < 1e-6, "{worst}");
+        // It moved: quiet and left at the start, louder and to the right later.
+        let side = |from: usize, ch: usize| {
+            peak_of(
+                &played[from..from + 400]
+                    .iter()
+                    .skip(ch)
+                    .step_by(2)
+                    .copied()
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert!(side(0, 0) > 10.0 * side(0, 1), "on the left at first");
+        assert!(side(12_000, 1) > side(12_000, 0), "on the right later");
+        assert!(peak_of(&played[12_000..12_400]) > 10.0 * peak_of(&played[0..400]));
+    }
+
+    fn peak_of(samples: &[f32]) -> f32 {
+        samples.iter().fold(0.0, |m, v| m.max(v.abs()))
     }
 
     #[test]
