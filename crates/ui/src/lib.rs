@@ -25,7 +25,7 @@ use std::sync::mpsc;
 use audio3ditor_audio::{Output, Recorder};
 use audio3ditor_core::io::{self, AUDIO_EXTENSIONS, MIDI_EXTENSIONS, MidiScope, PROJECT_EXTENSION};
 use audio3ditor_core::{APP_NAME, Session, bounce, demo, edit};
-use audio3ditor_types::{AudioData, Clip, Id, Project, TrackKind};
+use audio3ditor_types::{AudioData, Clip, ClipKind, Id, Note, Project, TrackKind};
 use egui::{Context, Key, KeyboardShortcut, Modifiers};
 
 pub use audio3ditor_core::APP_NAME as NAME;
@@ -118,10 +118,19 @@ pub struct PianoView {
     pub scroll_y: f32,
     pub note_length: f64,
     pub velocity: u8,
-    pub selected_note: Option<usize>,
-    /// The primary clip when the note selection was last checked: `selected_note` is a note of
-    /// it, and is forgotten once another clip becomes primary.
+    /// Indices of the selected notes, in order.
+    pub selected: Vec<usize>,
+    /// The primary clip when the note selection was last checked: `selected` are notes of it,
+    /// forgotten once another clip becomes primary.
     pub note_clip: Option<Id>,
+    /// Whether the piano roll was clicked more recently than the arrangement: the keyboard and the
+    /// Edit menu then work on notes.
+    pub focused: bool,
+    /// The beat of the clip under the pointer, snapped, while it is over the piano roll: pasted
+    /// notes go there.
+    pub hover_beat: Option<f64>,
+    /// While a rectangle selects notes: the rectangle.
+    pub marquee: Option<egui::Rect>,
     pub centered_on: Option<Id>,
     pub tools: editor::NoteTools,
 }
@@ -164,6 +173,8 @@ pub struct App {
     pub(crate) status: String,
     /// Copied clips, each with the track it was copied from.
     clipboard: Vec<(Clip, Id)>,
+    /// Copied notes, the earliest at beat 0.
+    note_clipboard: Vec<Note>,
     loads: (mpsc::Sender<Loaded>, mpsc::Receiver<Loaded>),
     loading: usize,
     pub(crate) export: export::Exporter,
@@ -218,7 +229,10 @@ impl App {
                 scroll_y: 0.0,
                 note_length: 1.0,
                 velocity: 100,
-                selected_note: None,
+                selected: Vec::new(),
+                focused: false,
+                hover_beat: None,
+                marquee: None,
                 note_clip: None,
                 centered_on: None,
                 tools: Default::default(),
@@ -239,6 +253,7 @@ impl App {
             loudness: Default::default(),
             status,
             clipboard: Vec::new(),
+            note_clipboard: Vec::new(),
             loads: mpsc::channel(),
             loading: 0,
             export: export::Exporter::new(device_rate),
@@ -674,12 +689,12 @@ impl App {
         }
     }
 
-    /// Forgets the selected note once another clip is primary, however the selection changed: the
-    /// note's index means nothing in another clip.
+    /// Forgets the selected notes once another clip is primary, however the selection changed:
+    /// their indices mean nothing in another clip.
     pub(crate) fn forget_stale_note(&mut self) {
         let primary = self.selection.primary();
         if self.piano.note_clip != primary {
-            self.piano.selected_note = None;
+            self.piano.selected.clear();
             self.piano.note_clip = primary;
         }
     }
@@ -742,6 +757,143 @@ impl App {
         }
     }
 
+    /// The MIDI clip whose notes the keyboard and the Edit menu work on: the piano roll's clip,
+    /// once the piano roll was clicked more recently than the arrangement.
+    pub(crate) fn note_clip(&self) -> Option<Id> {
+        if !(self.piano.focused && self.show_bottom && self.bottom == BottomTab::Editor) {
+            return None;
+        }
+        let id = self.selection.primary()?;
+        matches!(self.session.project.clip(id)?.kind, ClipKind::Midi(_)).then_some(id)
+    }
+
+    fn select_all_notes(&mut self, clip: Id) {
+        if let Some(Clip {
+            kind: ClipKind::Midi(m),
+            ..
+        }) = self.session.project.clip(clip)
+        {
+            self.piano.selected = (0..m.notes.len()).collect();
+        }
+    }
+
+    fn copy_notes(&mut self, clip: Id) {
+        let notes = edit::copy_notes(&self.session.project, clip, &self.piano.selected);
+        if !notes.is_empty() {
+            self.status = match notes.len() {
+                1 => "Copied a note".to_owned(),
+                n => format!("Copied {n} notes"),
+            };
+            self.note_clipboard = notes;
+        }
+    }
+
+    /// Pastes the copied notes under the pointer, else at the playhead when it is in the clip,
+    /// else at the clip's start.
+    fn paste_notes(&mut self, clip: Id) {
+        let Some(Clip {
+            start,
+            kind: ClipKind::Midi(m),
+            ..
+        }) = self.session.project.clip(clip)
+        else {
+            return;
+        };
+        let local = self.position_beats() - start;
+        let at = self
+            .piano
+            .hover_beat
+            .unwrap_or(if (0.0..m.length).contains(&local) {
+                local
+            } else {
+                0.0
+            });
+        let notes = std::mem::take(&mut self.note_clipboard);
+        self.piano.selected = edit::paste_notes(&mut self.session.project, clip, &notes, at);
+        self.note_clipboard = notes;
+    }
+
+    /// Copies the selected notes to just after them.
+    fn duplicate_notes(&mut self, clip: Id) {
+        let Some(Clip {
+            kind: ClipKind::Midi(m),
+            ..
+        }) = self.session.project.clip(clip)
+        else {
+            return;
+        };
+        let chosen = || self.piano.selected.iter().filter_map(|&i| m.notes.get(i));
+        let (Some(first), Some(last)) = (
+            chosen().map(|n| n.start).reduce(f64::min),
+            chosen().map(Note::end).reduce(f64::max),
+        ) else {
+            return;
+        };
+        let notes = edit::copy_notes(&self.session.project, clip, &self.piano.selected);
+        self.piano.selected = edit::paste_notes(&mut self.session.project, clip, &notes, last.max(first));
+    }
+
+    fn delete_notes(&mut self, clip: Id) {
+        edit::delete_notes(&mut self.session.project, clip, &self.piano.selected);
+        self.piano.selected.clear();
+    }
+
+    // Edit menu and shortcuts: on notes when the piano roll has the keyboard, else on clips.
+
+    fn edit_copy(&mut self) {
+        match self.note_clip() {
+            Some(c) if !self.piano.selected.is_empty() => self.copy_notes(c),
+            _ => self.copy_selection(),
+        }
+    }
+
+    fn edit_paste(&mut self) {
+        match self.note_clip() {
+            Some(c) if !self.note_clipboard.is_empty() => self.paste_notes(c),
+            _ => self.paste(),
+        }
+    }
+
+    fn edit_duplicate(&mut self) {
+        match self.note_clip() {
+            Some(c) if !self.piano.selected.is_empty() => self.duplicate_notes(c),
+            _ => self.duplicate_selection(),
+        }
+    }
+
+    fn edit_delete(&mut self) {
+        self.forget_stale_note();
+        match self.note_clip() {
+            Some(c) if !self.piano.selected.is_empty() => self.delete_notes(c),
+            _ => self.delete_selection(),
+        }
+    }
+
+    fn edit_select_all(&mut self) {
+        match self.note_clip() {
+            Some(c) => self.select_all_notes(c),
+            None => self.select_all_clips(),
+        }
+    }
+
+    /// Moves the selected notes by `beats` and `semitones`; true when the piano roll has the
+    /// keyboard and notes are selected.
+    fn nudge_notes(&mut self, beats: f64, semitones: i32) -> bool {
+        match self.note_clip() {
+            Some(c) if !self.piano.selected.is_empty() => {
+                edit::move_notes(
+                    &mut self.session.project,
+                    c,
+                    &self.piano.selected,
+                    beats,
+                    semitones,
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn undo(&mut self) {
         if self.session.undo() {
             self.after_history();
@@ -760,7 +912,7 @@ impl App {
         if self.selected_track.is_some_and(|t| p.track(t).is_none()) {
             self.selected_track = p.tracks.first().map(|t| t.id);
         }
-        self.piano.selected_note = None;
+        self.piano.selected.clear();
     }
 
     // Files -------------------------------------------------------------------------------------
@@ -772,7 +924,7 @@ impl App {
         self.session = session;
         self.selection.clear();
         self.selected_track = self.session.project.tracks.first().map(|t| t.id);
-        self.piano.selected_note = None;
+        self.piano.selected.clear();
         self.seek_beats(0.0);
         self.view.scroll_beats = 0.0;
         self.view.scroll_y = 0.0;
@@ -1083,14 +1235,17 @@ impl App {
             return;
         }
         if consume(cmd, Key::D) {
-            self.duplicate_selection();
+            self.edit_duplicate();
         }
         if consume(cmd, Key::A) {
-            self.select_all_clips();
+            self.edit_select_all();
         }
         if consume(Modifiers::NONE, Key::Escape) {
-            self.selection.clear();
-            self.piano.selected_note = None;
+            // Selected notes first, then the clips.
+            if self.note_clip().is_none() || self.piano.selected.is_empty() {
+                self.selection.clear();
+            }
+            self.piano.selected.clear();
         }
         let (copy, paste) = ctx.input(|i| {
             (
@@ -1099,10 +1254,10 @@ impl App {
             )
         });
         if copy {
-            self.copy_selection();
+            self.edit_copy();
         }
         if paste {
-            self.paste();
+            self.edit_paste();
         }
         let none = Modifiers::NONE;
         if consume(none, Key::Space) {
@@ -1130,14 +1285,7 @@ impl App {
             self.split_at_playhead();
         }
         if consume(none, Key::Delete) || consume(none, Key::Backspace) {
-            self.forget_stale_note();
-            if let (Some(i), BottomTab::Editor, Some(clip)) =
-                (self.piano.selected_note, self.bottom, self.selection.primary())
-            {
-                editor::delete_note(self, clip, i);
-            } else {
-                self.delete_selection();
-            }
+            self.edit_delete();
         }
         if consume(none, Key::Tab) {
             self.show_bottom = true;
@@ -1158,6 +1306,22 @@ impl App {
         }
         let step = self.snap_beats().max(0.25);
         let bar = self.session.project.beats_per_bar as f64;
+        // Selected notes: arrows transpose (by octaves with Shift), ⌘ arrows move them in time.
+        for (m, k, beats, semitones) in [
+            (Modifiers::SHIFT, Key::ArrowUp, 0.0, 12),
+            (Modifiers::SHIFT, Key::ArrowDown, 0.0, -12),
+            (none, Key::ArrowUp, 0.0, 1),
+            (none, Key::ArrowDown, 0.0, -1),
+            (shift_cmd, Key::ArrowLeft, -bar, 0),
+            (shift_cmd, Key::ArrowRight, bar, 0),
+            (cmd, Key::ArrowLeft, -step, 0),
+            (cmd, Key::ArrowRight, step, 0),
+        ] {
+            let held = ctx.input(|i| i.key_pressed(k) && i.modifiers.matches_exact(m));
+            if held && self.nudge_notes(beats, semitones) {
+                consume(m, k);
+            }
+        }
         if consume(shift_cmd, Key::ArrowLeft) {
             self.nudge_selection(-bar, 0);
         }
@@ -1318,28 +1482,30 @@ impl App {
                 }
                 ui.separator();
                 let has_clip = self.selection.primary().is_some();
+                let notes = self.note_clip().is_some();
+                let has_notes = notes && !self.piano.selected.is_empty();
                 if ui
                     .add_enabled(has_clip, egui::Button::new("Copy                ⌘C"))
                     .clicked()
                 {
-                    self.copy_selection();
+                    self.edit_copy();
                     ui.close_menu();
                 }
                 if ui
                     .add_enabled(
-                        !self.clipboard.is_empty(),
+                        !self.clipboard.is_empty() || (notes && !self.note_clipboard.is_empty()),
                         egui::Button::new("Paste               ⌘V"),
                     )
                     .clicked()
                 {
-                    self.paste();
+                    self.edit_paste();
                     ui.close_menu();
                 }
                 if ui
                     .add_enabled(has_clip, egui::Button::new("Duplicate         ⌘D"))
                     .clicked()
                 {
-                    self.duplicate_selection();
+                    self.edit_duplicate();
                     ui.close_menu();
                 }
                 if ui.button("Split at Playhead  S").clicked() {
@@ -1396,19 +1562,28 @@ impl App {
                     .add_enabled(has_clip, egui::Button::new("Delete               ⌫"))
                     .clicked()
                 {
-                    self.delete_selection();
+                    self.edit_delete();
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button("Select All Clips   ⌘A").clicked() {
-                    self.select_all_clips();
+                let all = if notes {
+                    "Select All Notes  ⌘A"
+                } else {
+                    "Select All Clips   ⌘A"
+                };
+                if ui.button(all).clicked() {
+                    self.edit_select_all();
                     ui.close_menu();
                 }
                 if ui
                     .add_enabled(has_clip, egui::Button::new("Deselect             Esc"))
                     .clicked()
                 {
-                    self.selection.clear();
+                    if has_notes {
+                        self.piano.selected.clear();
+                    } else {
+                        self.selection.clear();
+                    }
                     ui.close_menu();
                 }
             });
