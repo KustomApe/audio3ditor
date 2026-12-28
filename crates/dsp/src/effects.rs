@@ -289,7 +289,7 @@ impl Clock {
 /// The sound of the tracks that compressors listen to this block, by track, so a compressor can
 /// duck under another track. A compressor whose track is not here listens to its own input.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Keys<'a>(pub &'a [(Id, Vec<f32>, Vec<f32>)]);
+pub struct Keys<'a>(pub &'a [(Id, Vec<f32>, Vec<f32>)], pub usize);
 
 impl Keys<'_> {
     fn get(&self, track: Option<Id>) -> Option<(&[f32], &[f32])> {
@@ -297,7 +297,7 @@ impl Keys<'_> {
         self.0
             .iter()
             .find(|(id, ..)| *id == track)
-            .map(|(_, l, r)| (l.as_slice(), r.as_slice()))
+            .map(|(_, l, r)| (&l[self.1..], &r[self.1..]))
     }
 }
 
@@ -962,7 +962,7 @@ mod tests {
         let run = |key: Vec<f32>| {
             let (mut l, mut r) = (tone(1000.0, 0.5), tone(1000.0, 0.5));
             let keys = [(5, key.clone(), key)];
-            Chain::default().process(&fx, &mut l, &mut r, 48000.0, Clock::default(), Keys(&keys));
+            Chain::default().process(&fx, &mut l, &mut r, 48000.0, Clock::default(), Keys(&keys, 0));
             tail_peak(&l)
         };
         assert!(

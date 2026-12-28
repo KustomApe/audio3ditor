@@ -2,7 +2,7 @@
 //! a new audio track or played in place of the track until it is unfrozen.
 
 use anyhow::{Context, Result};
-use audio3ditor_types::{Frozen, Id, Project, TrackKind};
+use audio3ditor_types::{AutomationParam, Frozen, Id, Project, TrackKind};
 
 use crate::{edit, export};
 
@@ -31,7 +31,13 @@ pub fn bounce_in_place(
     new.color = original.color;
     new.volume_db = original.volume_db;
     new.pan = original.pan;
-    new.automation = original.automation.clone();
+    // The effects are in the audio, so only the fader's and pan's automation still applies.
+    new.automation = original
+        .automation
+        .iter()
+        .filter(|l| AutomationParam::MIX.contains(&l.param))
+        .cloned()
+        .collect();
     new.sends = original.sends.clone();
     new.height = original.height;
     project.tracks.insert(index + 1, new);
@@ -146,6 +152,36 @@ mod tests {
         assert_eq!((b.volume_db, b.pan), (-4.0, 0.3));
         assert_eq!(p.tracks[1].id, bounced, "the bounce goes right below");
         assert_eq!(b.clips[0].start, 1.0);
+        assert_same(&before, &mix(&p, 6.0));
+    }
+
+    #[test]
+    fn a_bounce_keeps_the_effects_automation_in_its_sound() {
+        use audio3ditor_types::{AutomationLane, AutomationPoint};
+        let (mut p, t) = song();
+        let lane = |param, points: &[(f64, f32)]| AutomationLane {
+            points: points
+                .iter()
+                .map(|&(beat, value)| AutomationPoint { beat, value })
+                .collect(),
+            ..AutomationLane::new(param)
+        };
+        // The delay's mix fades in while the fader comes down.
+        p.track_mut(t).unwrap().automation = vec![
+            lane(
+                AutomationParam::Effect { slot: 0, param: 2 },
+                &[(1.0, 0.0), (5.0, 1.0)],
+            ),
+            lane(AutomationParam::Volume, &[(2.0, 0.0), (6.0, -12.0)]),
+        ];
+        let before = mix(&p, 6.0);
+        let bounced = bounce_in_place(&mut p, t, None, RATE).unwrap().unwrap();
+        let b = p.track(bounced).unwrap();
+        assert_eq!(
+            b.automation.iter().map(|l| l.param).collect::<Vec<_>>(),
+            vec![AutomationParam::Volume],
+            "the effects are in the audio"
+        );
         assert_same(&before, &mix(&p, 6.0));
     }
 

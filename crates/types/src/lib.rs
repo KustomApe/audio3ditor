@@ -581,6 +581,176 @@ impl Cabinet {
 }
 
 impl EffectKind {
+    /// The settings automation can move, in the order of [`EffectKind::param`].
+    pub fn params(&self) -> &'static [EffectParam] {
+        use Unit::*;
+        match self {
+            EffectKind::Eq { .. } => {
+                const {
+                    &[
+                        param("Low", -18.0, 18.0, Db),
+                        param("Mid Hz", 100.0, 10000.0, Hz),
+                        param("Mid", -18.0, 18.0, Db),
+                        param("Q", 0.2, 6.0, Plain),
+                        param("High", -18.0, 18.0, Db),
+                    ]
+                }
+            }
+            EffectKind::Compressor { .. } => {
+                const {
+                    &[
+                        param("Threshold", -60.0, 0.0, Db),
+                        param("Ratio", 1.0, 20.0, Ratio),
+                        param("Attack", 0.1, 100.0, Ms),
+                        param("Release", 10.0, 1000.0, Ms),
+                        param("Makeup", 0.0, 24.0, Db),
+                    ]
+                }
+            }
+            EffectKind::Delay { .. } => {
+                const {
+                    &[
+                        param("Time", 10.0, 2000.0, Ms),
+                        param("Feedback", 0.0, 0.95, Percent),
+                        param("Mix", 0.0, 1.0, Percent),
+                    ]
+                }
+            }
+            EffectKind::Reverb { .. } => {
+                const {
+                    &[
+                        param("Room", 0.0, 1.0, Percent),
+                        param("Damping", 0.0, 1.0, Percent),
+                        param("Mix", 0.0, 1.0, Percent),
+                    ]
+                }
+            }
+            EffectKind::Distortion { .. } => {
+                const { &[param("Drive", 1.0, 30.0, Times), param("Mix", 0.0, 1.0, Percent)] }
+            }
+            EffectKind::Multiband { .. } => {
+                const {
+                    &[
+                        param("Low/Mid", 40.0, 1000.0, Hz),
+                        param("Mid/High", 500.0, 16000.0, Hz),
+                        param("Low threshold", -60.0, 0.0, Db),
+                        param("Mid threshold", -60.0, 0.0, Db),
+                        param("High threshold", -60.0, 0.0, Db),
+                        param("Makeup", 0.0, 12.0, Db),
+                    ]
+                }
+            }
+            EffectKind::StereoWidth { .. } => const { &[param("Width", 0.0, 2.0, Percent)] },
+            EffectKind::Limiter { .. } => {
+                const { &[param("Gain", 0.0, 24.0, Db), param("Ceiling", -12.0, 0.0, Db)] }
+            }
+            EffectKind::Amp { .. } => {
+                const {
+                    &[
+                        param("Gain", 0.0, 1.0, Percent),
+                        param("Bass", -12.0, 12.0, Db),
+                        param("Mid", -12.0, 12.0, Db),
+                        param("Treble", -12.0, 12.0, Db),
+                        param("Presence", -12.0, 12.0, Db),
+                        param("Level", -24.0, 12.0, Db),
+                    ]
+                }
+            }
+            EffectKind::Gate { .. } => {
+                const { &[param("Threshold", -80.0, 0.0, Db), param("Range", 0.0, 90.0, Db)] }
+            }
+            EffectKind::Modulation { .. } => {
+                const {
+                    &[
+                        param("Rate", 0.05, 10.0, Hz),
+                        param("Depth", 0.0, 1.0, Percent),
+                        param("Feedback", -0.95, 0.95, Percent),
+                        param("Mix", 0.0, 1.0, Percent),
+                    ]
+                }
+            }
+            EffectKind::Filter { .. } => {
+                const {
+                    &[
+                        param("Cutoff", 20.0, 20000.0, Hz),
+                        param("Resonance", 0.5, 12.0, Plain),
+                    ]
+                }
+            }
+            EffectKind::ParametricEq { .. } => &[],
+            EffectKind::Tremolo { .. } => {
+                const { &[param("Rate", 0.1, 20.0, Hz), param("Depth", 0.0, 1.0, Percent)] }
+            }
+        }
+    }
+
+    fn param_ref(&mut self, i: usize) -> Option<&mut f32> {
+        Some(match (self, i) {
+            (EffectKind::Eq { low_db, .. }, 0) => low_db,
+            (EffectKind::Eq { mid_hz, .. }, 1) => mid_hz,
+            (EffectKind::Eq { mid_db, .. }, 2) => mid_db,
+            (EffectKind::Eq { mid_q, .. }, 3) => mid_q,
+            (EffectKind::Eq { high_db, .. }, 4) => high_db,
+            (EffectKind::Compressor { threshold_db, .. }, 0) => threshold_db,
+            (EffectKind::Compressor { ratio, .. }, 1) => ratio,
+            (EffectKind::Compressor { attack_ms, .. }, 2) => attack_ms,
+            (EffectKind::Compressor { release_ms, .. }, 3) => release_ms,
+            (EffectKind::Compressor { makeup_db, .. }, 4) => makeup_db,
+            (EffectKind::Delay { time_ms, .. }, 0) => time_ms,
+            (EffectKind::Delay { feedback, .. }, 1) => feedback,
+            (EffectKind::Delay { mix, .. }, 2) => mix,
+            (EffectKind::Reverb { room, .. }, 0) => room,
+            (EffectKind::Reverb { damping, .. }, 1) => damping,
+            (EffectKind::Reverb { mix, .. }, 2) => mix,
+            (EffectKind::Distortion { drive, .. }, 0) => drive,
+            (EffectKind::Distortion { mix, .. }, 1) => mix,
+            (EffectKind::Multiband { low_hz, .. }, 0) => low_hz,
+            (EffectKind::Multiband { high_hz, .. }, 1) => high_hz,
+            (EffectKind::Multiband { threshold_db, .. }, i @ 2..=4) => &mut threshold_db[i - 2],
+            (EffectKind::Multiband { makeup_db, .. }, 5) => makeup_db,
+            (EffectKind::StereoWidth { width }, 0) => width,
+            (EffectKind::Limiter { gain_db, .. }, 0) => gain_db,
+            (EffectKind::Limiter { ceiling_db, .. }, 1) => ceiling_db,
+            (EffectKind::Amp { gain, .. }, 0) => gain,
+            (EffectKind::Amp { bass_db, .. }, 1) => bass_db,
+            (EffectKind::Amp { mid_db, .. }, 2) => mid_db,
+            (EffectKind::Amp { treble_db, .. }, 3) => treble_db,
+            (EffectKind::Amp { presence_db, .. }, 4) => presence_db,
+            (EffectKind::Amp { level_db, .. }, 5) => level_db,
+            (EffectKind::Gate { threshold_db, .. }, 0) => threshold_db,
+            (EffectKind::Gate { range_db, .. }, 1) => range_db,
+            (EffectKind::Modulation { rate_hz, .. }, 0) => rate_hz,
+            (EffectKind::Modulation { depth, .. }, 1) => depth,
+            (EffectKind::Modulation { feedback, .. }, 2) => feedback,
+            (EffectKind::Modulation { mix, .. }, 3) => mix,
+            (EffectKind::Filter { cutoff_hz, .. }, 0) => cutoff_hz,
+            (EffectKind::Filter { resonance, .. }, 1) => resonance,
+            (EffectKind::Tremolo { rate_hz, .. }, 0) => rate_hz,
+            (EffectKind::Tremolo { depth, .. }, 1) => depth,
+            _ => return None,
+        })
+    }
+
+    /// The value of setting `i` of [`EffectKind::params`].
+    pub fn param(&self, i: usize) -> Option<f32> {
+        if i >= self.params().len() {
+            return None;
+        }
+        // Only effects without a list of settings would allocate, and they have no settings.
+        let mut copy = self.clone();
+        copy.param_ref(i).map(|v| *v)
+    }
+
+    /// Sets setting `i` of [`EffectKind::params`], kept in its range.
+    pub fn set_param(&mut self, i: usize, value: f32) {
+        let Some(def) = self.params().get(i).copied() else {
+            return;
+        };
+        if let Some(v) = self.param_ref(i) {
+            *v = value.clamp(def.min, def.max);
+        }
+    }
+
     /// The track a compressor listens to instead of its own input.
     pub fn sidechain(&self) -> Option<Id> {
         match self {
@@ -896,25 +1066,140 @@ pub enum AutomationParam {
     Volume,
     /// -1 (left) to 1 (right).
     Pan,
+    /// Setting `param` (an index into [`EffectKind::params`]) of the effect in `slot` of the
+    /// chain.
+    Effect { slot: u16, param: u16 },
 }
 
 impl AutomationParam {
-    pub const ALL: [AutomationParam; 2] = [AutomationParam::Volume, AutomationParam::Pan];
+    /// The fader and the pan knob.
+    pub const MIX: [AutomationParam; 2] = [AutomationParam::Volume, AutomationParam::Pan];
 
-    pub fn label(self) -> &'static str {
+    /// The slot of the effect whose setting it is.
+    pub fn effect_slot(self) -> Option<usize> {
         match self {
-            AutomationParam::Volume => "Volume",
-            AutomationParam::Pan => "Pan",
+            AutomationParam::Effect { slot, .. } => Some(slot as usize),
+            _ => None,
         }
     }
 
-    /// The lowest and highest value.
-    pub fn range(self) -> (f32, f32) {
+    /// What it is, how far it goes and how it reads, for a chain of `effects`; `None` for an
+    /// effect setting the chain doesn't have.
+    pub fn spec(self, effects: &[Effect]) -> Option<ParamSpec> {
         match self {
-            AutomationParam::Volume => (-60.0, 6.0),
-            AutomationParam::Pan => (-1.0, 1.0),
+            AutomationParam::Volume => Some(ParamSpec {
+                name: "Volume".into(),
+                min: -60.0,
+                max: 6.0,
+                unit: Unit::Db,
+            }),
+            AutomationParam::Pan => Some(ParamSpec {
+                name: "Pan".into(),
+                min: -1.0,
+                max: 1.0,
+                unit: Unit::Pan,
+            }),
+            AutomationParam::Effect { slot, param } => {
+                let kind = &effects.get(slot as usize)?.kind;
+                let def = kind.params().get(param as usize)?;
+                Some(ParamSpec {
+                    name: format!("{} · {}", kind.name(), def.name),
+                    min: def.min,
+                    max: def.max,
+                    unit: def.unit,
+                })
+            }
         }
     }
+}
+
+/// How a setting's value reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
+    Db,
+    /// Moves on a log scale, as the ear hears pitch.
+    Hz,
+    Ms,
+    /// 0–1, shown as a percentage.
+    Percent,
+    /// A compressor's ratio, shown as "4.0:1".
+    Ratio,
+    /// A multiple, shown as "4.0×".
+    Times,
+    /// -1 (left) to 1 (right).
+    Pan,
+    Plain,
+}
+
+impl Unit {
+    pub fn format(self, v: f32) -> String {
+        match self {
+            Unit::Db => format!("{v:.1} dB"),
+            Unit::Hz if v >= 1000.0 => format!("{:.2} kHz", v / 1000.0),
+            Unit::Hz => format!("{v:.0} Hz"),
+            Unit::Ms => format!("{v:.0} ms"),
+            Unit::Percent => format!("{:.0}%", v * 100.0),
+            Unit::Ratio => format!("{v:.1}:1"),
+            Unit::Times => format!("{v:.1}×"),
+            Unit::Pan if v.abs() < 0.01 => "C".into(),
+            Unit::Pan if v < 0.0 => format!("L{:.0}", -v * 100.0),
+            Unit::Pan => format!("R{:.0}", v * 100.0),
+            Unit::Plain => format!("{v:.2}"),
+        }
+    }
+}
+
+/// A setting automation can move, as a lane shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParamSpec {
+    pub name: String,
+    pub min: f32,
+    pub max: f32,
+    pub unit: Unit,
+}
+
+impl ParamSpec {
+    /// Where `v` lies from the bottom (0) to the top (1) of the range: on a log scale for
+    /// frequencies.
+    pub fn to_unit(&self, v: f32) -> f32 {
+        let x = if self.unit == Unit::Hz {
+            (v.max(1e-3) / self.min).ln() / (self.max / self.min).ln()
+        } else {
+            (v - self.min) / (self.max - self.min)
+        };
+        x.clamp(0.0, 1.0)
+    }
+
+    /// The value `x` of the way from the bottom of the range to the top.
+    pub fn from_unit(&self, x: f32) -> f32 {
+        let x = x.clamp(0.0, 1.0);
+        if self.unit == Unit::Hz {
+            self.min * (self.max / self.min).powf(x)
+        } else {
+            self.min + x * (self.max - self.min)
+        }
+    }
+
+    pub fn clamp(&self, v: f32) -> f32 {
+        v.clamp(self.min, self.max)
+    }
+
+    pub fn format(&self, v: f32) -> String {
+        self.unit.format(v)
+    }
+}
+
+/// A setting of an effect that automation can move.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EffectParam {
+    pub name: &'static str,
+    pub min: f32,
+    pub max: f32,
+    pub unit: Unit,
+}
+
+const fn param(name: &'static str, min: f32, max: f32, unit: Unit) -> EffectParam {
+    EffectParam { name, min, max, unit }
 }
 
 /// A point of an automation lane: `value` at `beat`.
@@ -946,6 +1231,27 @@ impl AutomationLane {
         }
     }
 
+    /// The value at `beat` moving on a log scale between points, as a frequency sweeps; `None`
+    /// when the lane has no points.
+    pub fn value_at_log(&self, beat: f64) -> Option<f32> {
+        let after = self.points.partition_point(|p| p.beat <= beat);
+        let next = self.points.get(after);
+        let Some(prev) = after.checked_sub(1).map(|i| self.points[i]) else {
+            return next.map(|p| p.value);
+        };
+        let Some(next) = next else {
+            return Some(prev.value);
+        };
+        let span = next.beat - prev.beat;
+        let x = if span > 0.0 {
+            ((beat - prev.beat) / span) as f32
+        } else {
+            1.0
+        };
+        let (a, b) = (prev.value.max(1e-3), next.value.max(1e-3));
+        Some(a * (b / a).powf(x))
+    }
+
     /// The value at `beat`, or `None` when the lane has no points.
     pub fn value_at(&self, beat: f64) -> Option<f32> {
         let after = self.points.partition_point(|p| p.beat <= beat);
@@ -972,15 +1278,91 @@ impl Track {
         self.automation.iter().find(|l| l.param == param)
     }
 
+    /// What `param` is on this track; `None` for an effect setting it doesn't have.
+    pub fn spec(&self, param: AutomationParam) -> Option<ParamSpec> {
+        param.spec(&self.effects)
+    }
+
     /// The value of `param` at `beat`: the automation's when its lane has points, otherwise the
-    /// fader's or pan knob's.
+    /// fader's, pan knob's or effect's own.
     pub fn automated(&self, param: AutomationParam, beat: f64) -> f32 {
-        self.lane(param)
-            .and_then(|l| l.value_at(beat))
-            .unwrap_or(match param {
-                AutomationParam::Volume => self.volume_db,
-                AutomationParam::Pan => self.pan,
-            })
+        let lane = self.lane(param).filter(|l| !l.points.is_empty());
+        if let Some(lane) = lane {
+            let log = matches!(param, AutomationParam::Effect { .. })
+                && self.spec(param).is_some_and(|s| s.unit == Unit::Hz);
+            if let Some(v) = if log {
+                lane.value_at_log(beat)
+            } else {
+                lane.value_at(beat)
+            } {
+                return v;
+            }
+        }
+        match param {
+            AutomationParam::Volume => self.volume_db,
+            AutomationParam::Pan => self.pan,
+            AutomationParam::Effect { slot, param } => self
+                .effects
+                .get(slot as usize)
+                .and_then(|e| e.kind.param(param as usize))
+                .unwrap_or(0.0),
+        }
+    }
+
+    /// Writes the effects' settings at `beat` into `out`, a copy of the chain, where automation
+    /// moves them.
+    pub fn automate_effects(&self, beat: f64, out: &mut [Effect]) {
+        for lane in self.automation.iter().filter(|l| !l.points.is_empty()) {
+            if let AutomationParam::Effect { slot, param } = lane.param {
+                let v = self.automated(lane.param, beat);
+                if let Some(e) = out.get_mut(slot as usize) {
+                    e.kind.set_param(param as usize, v);
+                }
+            }
+        }
+    }
+
+    /// Removes effect `slot`, with the automation of its settings; later effects' lanes move up.
+    pub fn remove_effect(&mut self, slot: usize) {
+        if slot >= self.effects.len() {
+            return;
+        }
+        self.effects.remove(slot);
+        let slot = slot as u16;
+        self.automation
+            .retain(|l| !matches!(l.param, AutomationParam::Effect { slot: s, .. } if s == slot));
+        for lane in &mut self.automation {
+            if let AutomationParam::Effect { slot: s, .. } = &mut lane.param {
+                if *s > slot {
+                    *s -= 1;
+                }
+            }
+        }
+    }
+
+    /// Swaps effects `a` and `b`, and their settings' automation with them.
+    pub fn swap_effects(&mut self, a: usize, b: usize) {
+        if a >= self.effects.len() || b >= self.effects.len() {
+            return;
+        }
+        self.effects.swap(a, b);
+        let (a, b) = (a as u16, b as u16);
+        for lane in &mut self.automation {
+            if let AutomationParam::Effect { slot, .. } = &mut lane.param {
+                if *slot == a {
+                    *slot = b;
+                } else if *slot == b {
+                    *slot = a;
+                }
+            }
+        }
+    }
+
+    /// Whether any effect setting follows automation.
+    pub fn automates_effects(&self) -> bool {
+        self.automation
+            .iter()
+            .any(|l| matches!(l.param, AutomationParam::Effect { .. }) && !l.points.is_empty())
     }
 
     /// Whether `param` follows automation rather than its control.
@@ -1567,6 +1949,101 @@ mod tests {
             changes: vec![TempoChange { beat: 6.0, bpm: 60.0 }],
         };
         assert_eq!(clip.end(&tempo), 7.0);
+    }
+
+    #[test]
+    fn every_effect_setting_reads_and_writes_within_its_range() {
+        for kind in EffectKind::defaults() {
+            let params = kind.params();
+            assert!(kind.param(params.len()).is_none(), "{}", kind.name());
+            for (i, def) in params.iter().enumerate() {
+                let v = kind
+                    .param(i)
+                    .unwrap_or_else(|| panic!("{} {}", kind.name(), def.name));
+                assert!(
+                    (def.min..=def.max).contains(&v),
+                    "{} {}: {v} is outside its range",
+                    kind.name(),
+                    def.name
+                );
+                // Each setting is a field of its own, and writing it is kept in range.
+                let mut k = kind.clone();
+                k.set_param(i, def.max + 100.0);
+                assert_eq!(k.param(i), Some(def.max), "{} {}", kind.name(), def.name);
+                for (j, _) in params.iter().enumerate().filter(|(j, _)| *j != i) {
+                    assert_eq!(k.param(j), kind.param(j), "{} {}", kind.name(), def.name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn effect_automation_follows_its_effect_and_sweeps_frequencies_by_octaves() {
+        let mut p = Project::default();
+        let id = p.add_track(TrackKind::Audio);
+        let mut t = p.track(id).unwrap().clone();
+        let reverb = EffectKind::defaults()
+            .into_iter()
+            .find(|k| k.name() == "Reverb")
+            .unwrap();
+        let filter = EffectKind::defaults()
+            .into_iter()
+            .find(|k| k.name() == "Filter")
+            .unwrap();
+        t.effects = vec![
+            Effect {
+                enabled: true,
+                kind: reverb,
+            },
+            Effect {
+                enabled: true,
+                kind: filter,
+            },
+        ];
+        let cutoff = AutomationParam::Effect { slot: 1, param: 0 };
+        let mix = AutomationParam::Effect { slot: 0, param: 2 };
+        assert_eq!(t.spec(cutoff).unwrap().name, "Filter · Cutoff");
+        assert!(t.spec(AutomationParam::Effect { slot: 2, param: 0 }).is_none());
+        let mut lane = AutomationLane::new(cutoff);
+        lane.points = vec![
+            AutomationPoint {
+                beat: 0.0,
+                value: 100.0,
+            },
+            AutomationPoint {
+                beat: 4.0,
+                value: 1600.0,
+            },
+        ];
+        t.automation = vec![lane, AutomationLane::new(mix)];
+        // Halfway is two octaves up, not halfway in hertz.
+        assert!((t.automated(cutoff, 2.0) - 400.0).abs() < 0.01);
+        let spec = t.spec(cutoff).unwrap();
+        assert!((spec.from_unit(spec.to_unit(400.0)) - 400.0).abs() < 0.01);
+        // A lane without points leaves the knob as it is.
+        assert_eq!(t.automated(mix, 2.0), t.effects[0].kind.param(2).unwrap());
+        let mut out = t.effects.clone();
+        t.automate_effects(4.0, &mut out);
+        assert_eq!(out[1].kind.param(0), Some(1600.0));
+        assert_eq!(out[0], t.effects[0]);
+
+        // Moving and removing effects take their lanes with them.
+        t.swap_effects(0, 1);
+        assert_eq!(
+            t.automation[0].param,
+            AutomationParam::Effect { slot: 0, param: 0 }
+        );
+        assert_eq!(
+            t.automation[1].param,
+            AutomationParam::Effect { slot: 1, param: 2 }
+        );
+        t.remove_effect(0);
+        assert_eq!(t.automation.len(), 1);
+        assert_eq!(
+            t.automation[0].param,
+            AutomationParam::Effect { slot: 0, param: 2 }
+        );
+        assert!(!t.automates_effects());
     }
 
     #[test]
