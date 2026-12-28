@@ -11,6 +11,7 @@ mod mixer;
 mod plugins;
 mod recovery;
 mod selection;
+mod steps;
 mod theme;
 mod timeline;
 mod transport;
@@ -152,6 +153,7 @@ pub struct App {
     pub(crate) move_origins: Vec<edit::ClipOrigin>,
     pub(crate) view: TimelineView,
     pub(crate) piano: PianoView,
+    pub(crate) steps: steps::StepView,
     pub(crate) snap: Snap,
     /// Whether dragged clip edges snap to other clips' edges, markers, the loop and the playhead.
     pub(crate) snap_to_edges: bool,
@@ -237,6 +239,7 @@ impl App {
                 centered_on: None,
                 tools: Default::default(),
             },
+            steps: Default::default(),
             snap: Snap::Sixteenth,
             snap_to_edges: cc
                 .storage

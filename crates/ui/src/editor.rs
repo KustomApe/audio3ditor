@@ -10,7 +10,7 @@ use egui::{
     vec2,
 };
 
-use crate::{App, plugins, theme, timeline, waveform, widgets};
+use crate::{App, plugins, steps, theme, timeline, waveform, widgets};
 
 const KEY_W: f32 = 46.0;
 const KEY_H: f32 = 12.0;
@@ -91,7 +91,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             let side = Rect::from_min_max(pos2(avail.right() - panel_w, avail.top()), avail.max);
             ui.allocate_rect(avail, Sense::hover());
             let mut roll_ui = ui.new_child(egui::UiBuilder::new().max_rect(roll));
-            piano_roll(app, &mut roll_ui, id);
+            if app.steps.on && steps::available(app, id) {
+                steps::show(app, &mut roll_ui, id);
+            } else {
+                piano_roll(app, &mut roll_ui, id);
+            }
             if let Some(t) = track {
                 let mut side_ui = ui.new_child(egui::UiBuilder::new().max_rect(side));
                 let name = &app.session.project.tracks[t].name;
@@ -337,6 +341,8 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
     let mut transpose = 0;
     let mut tool = None;
     let mut velocity = None;
+    let drum_track = steps::available(app, clip_id);
+    let mut show_steps = false;
     {
         let Some(clip) = app.session.project.clip_mut(clip_id) else {
             return;
@@ -345,6 +351,14 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
         let count = m.notes.len();
         app.piano.selected.retain(|&i| i < count);
         ui.horizontal(|ui| {
+            if drum_track
+                && ui
+                    .button("Steps")
+                    .on_hover_text("Show this drum clip as a grid of pads by steps")
+                    .clicked()
+            {
+                show_steps = true;
+            }
             ui.add(egui::TextEdit::singleline(&mut clip.name).desired_width(140.0));
             ui.label("Length");
             ui.add(
@@ -408,6 +422,9 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
             }
             ui.menu_button("Tools", |ui| tool = tools_menu(ui, &mut app.piano.tools));
         });
+    }
+    if show_steps {
+        app.steps.on = true;
     }
     // The tools work on the selected notes, or on every note when none is selected.
     let only = app.piano.selected.clone();
