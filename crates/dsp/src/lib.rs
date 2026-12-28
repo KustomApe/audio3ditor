@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use audio3ditor_types::{
-    ClickSound, ClipKind, Frozen, Id, MidiClip, PluginEngine, Project, Track, TrackKind, db_to_gain,
+    ClickSound, ClipKind, Effect, Frozen, Id, MidiClip, PluginEngine, Project, Track, TrackKind, db_to_gain,
 };
 
 use effects::{Biquad, Chain, Clock, FilterType, Keys, Reverb};
@@ -133,6 +133,8 @@ struct TrackState {
     filter: [Biquad; 2],
     mid: [Biquad; 2],
     chain: Chain,
+    /// The effects with their automated settings, for the piece of the block being played.
+    automated: Vec<Effect>,
     /// The room around a drum kit.
     room: Option<Reverb>,
 }
@@ -306,9 +308,7 @@ impl Engine {
                 if track.kind == TrackKind::Instrument {
                     instrument_post(track, state, srf, l, r);
                 }
-                state
-                    .chain
-                    .process(&track.effects, l, r, srf, clock, Keys(&self.keys));
+                track_effects(project, track, state, l, r, srf, clock, &self.keys);
             }
             if key {
                 if let Some((_, kl, kr)) = self.keys.iter_mut().find(|(id, ..)| *id == track.id) {
@@ -366,7 +366,7 @@ impl Engine {
             let (l, r) = (&mut state.l[..n], &mut state.r[..n]);
             state
                 .chain
-                .process(&bus.effects, l, r, srf, clock, Keys(&self.keys));
+                .process(&bus.effects, l, r, srf, clock, Keys(&self.keys, 0));
             let (gl, gr) = pan_gains(db_to_gain(bus.volume_db), bus.pan);
             let mut peak = [0.0f32; 2];
             for i in 0..n {
@@ -385,7 +385,7 @@ impl Engine {
             &mut self.mix_r[..n],
             srf,
             clock,
-            Keys(&self.keys),
+            Keys(&self.keys, 0),
         );
         let gain = db_to_gain(project.master.volume_db);
         for x in self.mix_l[..n].iter_mut().chain(&mut self.mix_r[..n]) {
@@ -496,6 +496,72 @@ fn render_clips(project: &Project, track: &Track, t0: f64, sr: f64, l: &mut [f32
                     render_notes(project, track, m, clip.start, t0, sr, l, r);
                 }
             }
+        }
+    }
+}
+
+/// How many frames the effects play with the same automated settings.
+const AUTOMATION_STEP: usize = 32;
+
+/// Plays `track`'s effects over the block starting at `clock`: in one go, or, when automation
+/// moves their settings, in pieces of [`AUTOMATION_STEP`] frames of the song, each with the
+/// settings at the step's start. The steps fall on the same frames however the song is split into
+/// blocks, so playback and export sound the same.
+#[allow(clippy::too_many_arguments)]
+fn track_effects(
+    project: &Project,
+    track: &Track,
+    state: &mut TrackState,
+    l: &mut [f32],
+    r: &mut [f32],
+    srf: f32,
+    clock: Clock,
+    keys: &[(Id, Vec<f32>, Vec<f32>)],
+) {
+    if !track.automates_effects() {
+        state
+            .chain
+            .process(&track.effects, l, r, srf, clock, Keys(keys, 0));
+        return;
+    }
+    let n = l.len();
+    let frame = (clock.seconds * srf as f64).round().max(0.0) as usize;
+    let mut i = 0;
+    while i < n {
+        let m = (AUTOMATION_STEP - (frame + i) % AUTOMATION_STEP).min(n - i);
+        let seconds = clock.seconds + i as f64 / srf as f64;
+        let beats = project.secs_to_beats(seconds);
+        // The settings at the first frame of the step, which a block may start partway into.
+        let step = (frame + i) / AUTOMATION_STEP * AUTOMATION_STEP;
+        let set_at = project.secs_to_beats(step as f64 / srf as f64);
+        sync_effects(&mut state.automated, &track.effects);
+        track.automate_effects(set_at, &mut state.automated);
+        let clock = Clock {
+            seconds,
+            beats,
+            beats_per_second: project.bpm_at(beats) / 60.0,
+        };
+        state.chain.process(
+            &state.automated,
+            &mut l[i..i + m],
+            &mut r[i..i + m],
+            srf,
+            clock,
+            Keys(keys, i),
+        );
+        i += m;
+    }
+}
+
+/// Makes `copy` the same as `effects`, cloning only the effects that differ, so the audio thread
+/// rarely allocates.
+fn sync_effects(copy: &mut Vec<Effect>, effects: &[Effect]) {
+    copy.truncate(effects.len());
+    for (i, e) in effects.iter().enumerate() {
+        match copy.get_mut(i) {
+            Some(c) if c == e => {}
+            Some(c) => c.clone_from(e),
+            None => copy.push(e.clone()),
         }
     }
 }
@@ -934,6 +1000,72 @@ mod tests {
             "held after the last point: {}",
             r[3000]
         );
+        // Started anywhere and in blocks of any size, the result is the same.
+        let mut e = Engine::new(1000);
+        let (mut l2, mut r2) = (vec![0.0; 4000], vec![0.0; 4000]);
+        let mut at = 0;
+        for size in [7, 300, 1, 999].into_iter().cycle() {
+            if at >= 4000 {
+                break;
+            }
+            let end = (at + size).min(4000);
+            e.render(&p, at as f64 / 1000.0, &mut l2[at..end], &mut r2[at..end], None);
+            at = end;
+        }
+        assert_eq!((l, r), (l2, r2));
+    }
+
+    #[test]
+    fn automation_moves_effect_settings_the_same_however_it_is_rendered() {
+        use audio3ditor_types::{AutomationLane, AutomationParam, AutomationPoint};
+        let makeup = |db: f32| Effect {
+            enabled: true,
+            kind: EffectKind::Compressor {
+                threshold_db: 0.0,
+                ratio: 4.0,
+                attack_ms: 1.0,
+                release_ms: 50.0,
+                makeup_db: db,
+                sidechain: None,
+            },
+        };
+        let mut p = Project::default();
+        let t = dc_track(&mut p, 0.25, 0.0, 4.0);
+        p.track_mut(t).unwrap().effects = vec![makeup(0.0)];
+        let (plain, _) = render(&p, 0.0, 4000);
+        let mut loud = p.clone();
+        loud.track_mut(t).unwrap().effects = vec![makeup(12.0)];
+        let (loud, _) = render(&loud, 0.0, 4000);
+
+        // Makeup gain from 0 dB at beat 0 to 12 dB at beat 4 (two seconds at 120 bpm).
+        let param = AutomationParam::Effect { slot: 0, param: 4 };
+        let mut lane = AutomationLane::new(param);
+        lane.points = vec![
+            AutomationPoint {
+                beat: 0.0,
+                value: 0.0,
+            },
+            AutomationPoint {
+                beat: 4.0,
+                value: 12.0,
+            },
+        ];
+        p.track_mut(t).unwrap().automation = vec![lane];
+        let (l, r) = render(&p, 0.0, 4000);
+        assert!(
+            (l[10] - plain[10]).abs() < 1e-3,
+            "starts at the knob's 0 dB: {}",
+            l[10]
+        );
+        // Halfway, 6 dB up, give or take the step the settings move in.
+        let half = l[1000] / plain[1000];
+        assert!((half - db_to_gain(6.0)).abs() < 0.05, "{half}");
+        assert!(
+            l.windows(2).take(2000).all(|w| w[1] >= w[0] - 1e-6),
+            "rises steadily"
+        );
+        assert!((l[3000] - loud[3000]).abs() < 1e-6, "held after the last point");
+
         // Started anywhere and in blocks of any size, the result is the same.
         let mut e = Engine::new(1000);
         let (mut l2, mut r2) = (vec![0.0; 4000], vec![0.0; 4000]);

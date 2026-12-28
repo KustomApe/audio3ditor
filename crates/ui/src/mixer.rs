@@ -76,7 +76,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                 .color(theme::TEXT_DIM),
                             );
                         });
-                        let automated = AutomationParam::ALL.map(|param| {
+                        let automated = AutomationParam::MIX.map(|param| {
                             track
                                 .is_automated(param)
                                 .then(|| track.automated(param, position))
@@ -109,7 +109,19 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             ui.label(RichText::new("❄ Frozen").small().color(theme::ACCENT))
                                 .on_hover_text("Unfreeze the track to change its effects");
                         } else {
-                            effects(ui, &mut track.effects, ("track", id), &keys);
+                            let automated = (0..track.effects.len())
+                                .map(|slot| {
+                                    track.automation.iter().any(|l| {
+                                        !l.points.is_empty()
+                                            && l.param.effect_slot().is_some_and(|s| s == slot)
+                                    })
+                                })
+                                .collect::<Vec<_>>();
+                            match effects(ui, &mut track.effects, ("track", id), &keys, &automated) {
+                                Some(ChainEdit::Remove(i)) => track.remove_effect(i),
+                                Some(ChainEdit::Swap(a, b)) => track.swap_effects(a, b),
+                                None => {}
+                            }
                         }
                         if !buses.is_empty() {
                             ui.separator();
@@ -151,7 +163,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             ui.label(RichText::new("return").small().color(theme::TEXT_DIM));
                         });
                         ui.separator();
-                        effects(ui, &mut bus.effects, ("bus", id), &all_tracks);
+                        let edit = effects(ui, &mut bus.effects, ("bus", id), &all_tracks, &[]);
+                        ChainEdit::apply(edit, &mut bus.effects);
                     });
                 }
                 ui.vertical(|ui| {
@@ -193,7 +206,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     fader(ui, &mut m.volume_db, &mut pan, master, [None; 2]);
                     loudness_panel(ui, loudness);
                     ui.separator();
-                    effects(ui, &mut m.effects, ("master", 0), &all_tracks);
+                    let edit = effects(ui, &mut m.effects, ("master", 0), &all_tracks, &[]);
+                    ChainEdit::apply(edit, &mut m.effects);
                 });
             });
         });
@@ -390,7 +404,34 @@ fn fader(ui: &mut Ui, volume_db: &mut f32, pan: &mut f32, meter: [f32; 2], autom
 }
 
 /// The effects of a track, bus or the master; compressors can listen to one of `keys`.
-fn effects(ui: &mut Ui, list: &mut Vec<Effect>, salt: (&str, u64), keys: &[(Id, String)]) {
+/// A change to the order of an effect chain, which the caller makes so automation can follow it.
+enum ChainEdit {
+    Remove(usize),
+    Swap(usize, usize),
+}
+
+impl ChainEdit {
+    /// Makes `edit` on a chain without automation.
+    fn apply(edit: Option<ChainEdit>, list: &mut Vec<Effect>) {
+        match edit {
+            Some(ChainEdit::Remove(i)) if i < list.len() => {
+                list.remove(i);
+            }
+            Some(ChainEdit::Swap(a, b)) if a.max(b) < list.len() => list.swap(a, b),
+            _ => {}
+        }
+    }
+}
+
+/// The effect chain `list`. `automated` says which effects have settings that follow automation.
+/// Removing or moving an effect is returned rather than made.
+fn effects(
+    ui: &mut Ui,
+    list: &mut Vec<Effect>,
+    salt: (&str, u64),
+    keys: &[(Id, String)],
+    automated: &[bool],
+) -> Option<ChainEdit> {
     let mut remove = None;
     let mut swap = None;
     let count = list.len();
@@ -415,6 +456,13 @@ fn effects(ui: &mut Ui, list: &mut Vec<Effect>, salt: (&str, u64), keys: &[(Id, 
                     if i > 0 && ui.small_button("↑").clicked() {
                         swap = Some((i, i - 1));
                     }
+                    if automated.get(i).copied().unwrap_or(false) {
+                        ui.label(RichText::new("A").small().color(theme::ACCENT))
+                            .on_hover_text(
+                                "Automation moves some of its settings: their knobs do nothing while \
+                             their lanes have points",
+                            );
+                    }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(egui::Label::new(text).truncate())
                             .on_hover_text(fx.kind.name());
@@ -422,12 +470,6 @@ fn effects(ui: &mut Ui, list: &mut Vec<Effect>, salt: (&str, u64), keys: &[(Id, 
                 });
             })
             .body(|ui| params(ui, &mut fx.kind, keys));
-    }
-    if let Some(i) = remove {
-        list.remove(i);
-    }
-    if let Some((a, b)) = swap {
-        list.swap(a, b);
     }
     ui.menu_button("＋ Effect", |ui| {
         for kind in EffectKind::defaults() {
@@ -437,6 +479,9 @@ fn effects(ui: &mut Ui, list: &mut Vec<Effect>, salt: (&str, u64), keys: &[(Id, 
             }
         }
     });
+    remove
+        .map(ChainEdit::Remove)
+        .or(swap.map(|(a, b)| ChainEdit::Swap(a, b)))
 }
 
 /// A knob for a frequency, turned on a log scale.

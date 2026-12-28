@@ -337,9 +337,11 @@ fn delete_automation_time(lane: &mut AutomationLane, start: f64, end: f64) {
     }
 }
 
-/// The automation lane of `param` on `track`, made (hidden) if the track has none.
+/// The automation lane of `param` on `track`, made (hidden) if the track has none; `None` if the
+/// track has no such effect setting.
 fn lane_mut(project: &mut Project, track: Id, param: AutomationParam) -> Option<&mut AutomationLane> {
     let t = project.track_mut(track)?;
+    t.spec(param)?;
     let i = match t.automation.iter().position(|l| l.param == param) {
         Some(i) => i,
         None => {
@@ -369,7 +371,7 @@ pub fn add_automation_point(
     beat: f64,
     value: f32,
 ) -> Option<usize> {
-    let (lo, hi) = param.range();
+    let spec = project.track(track)?.spec(param)?;
     let lane = lane_mut(project, track, param)?;
     let beat = beat.max(0.0);
     let i = lane.points.partition_point(|p| p.beat <= beat);
@@ -377,7 +379,7 @@ pub fn add_automation_point(
         i,
         AutomationPoint {
             beat,
-            value: value.clamp(lo, hi),
+            value: spec.clamp(value),
         },
     );
     Some(i)
@@ -393,7 +395,9 @@ pub fn move_automation_point(
     beat: f64,
     value: f32,
 ) {
-    let (lo, hi) = param.range();
+    let Some(spec) = project.track(track).and_then(|t| t.spec(param)) else {
+        return;
+    };
     let Some(lane) = lane_mut(project, track, param) else {
         return;
     };
@@ -404,7 +408,7 @@ pub fn move_automation_point(
     let latest = lane.points.get(index + 1).map_or(f64::INFINITY, |p| p.beat);
     if let Some(p) = lane.points.get_mut(index) {
         p.beat = beat.clamp(earliest, latest);
-        p.value = value.clamp(lo, hi);
+        p.value = spec.clamp(value);
     }
 }
 
@@ -1692,6 +1696,21 @@ mod tests {
         clear_automation(&mut p, t, Volume);
         assert!(!p.track(t).unwrap().is_automated(Volume));
         assert_eq!(add_automation_point(&mut p, 999, Volume, 0.0, 0.0), None);
+
+        // An effect's setting is kept in its range; one the chain doesn't have gets no lane.
+        let gain = AutomationParam::Effect { slot: 0, param: 0 };
+        assert_eq!(add_automation_point(&mut p, t, gain, 0.0, 1.0), None);
+        let limiter = EffectKind::defaults()
+            .into_iter()
+            .find(|k| k.name() == "Limiter")
+            .unwrap();
+        p.track_mut(t).unwrap().effects.push(audio3ditor_types::Effect {
+            enabled: true,
+            kind: limiter,
+        });
+        assert_eq!(add_automation_point(&mut p, t, gain, 1.0, 99.0), Some(0));
+        assert_eq!(points(&p, t, gain), vec![(1.0, 24.0)]);
+        assert!(p.track(t).unwrap().automates_effects());
     }
 
     #[test]

@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use audio3ditor_dsp::{Engine, Loudness, LoudnessReading, drums};
 use audio3ditor_types::{
-    AudioData, Clip, ClipKind, Id, MidiClip, Note, PluginEngine, PluginInstance, Project, TrackKind,
-    db_to_gain, gain_to_db,
+    AudioData, AutomationParam, Clip, ClipKind, Id, MidiClip, Note, PluginEngine, PluginInstance, Project,
+    TrackKind, db_to_gain, gain_to_db,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -400,7 +400,9 @@ pub fn render_track(
     t.frozen = None;
     t.volume_db = 0.0;
     t.pan = 0.0;
-    t.automation.clear();
+    // The effects play with their automation; the fader and pan are left out.
+    t.automation
+        .retain(|l| matches!(l.param, AutomationParam::Effect { .. }));
     t.sends.clear();
     if let Some(keep) = clips {
         t.clips.retain(|c| keep.contains(&c.id));
@@ -1012,6 +1014,67 @@ mod tests {
         assert!(side(0, 0) > 10.0 * side(0, 1), "on the left at first");
         assert!(side(12_000, 1) > side(12_000, 0), "on the right later");
         assert!(peak_of(&played[12_000..12_400]) > 10.0 * peak_of(&played[0..400]));
+    }
+
+    #[test]
+    fn exports_effect_automation_as_it_plays() {
+        use audio3ditor_types::{AutomationLane, AutomationPoint, Effect, EffectKind, FilterMode};
+        let (mut p, ids) = song();
+        p.track_mut(ids[1]).unwrap().mute = true;
+        let t = p.track_mut(ids[0]).unwrap();
+        t.effects.push(Effect {
+            enabled: true,
+            kind: EffectKind::Filter {
+                mode: FilterMode::LowPass,
+                cutoff_hz: 20000.0,
+                resonance: 0.707,
+            },
+        });
+        // The cutoff sweeps down below the tone and back up.
+        let mut lane = AutomationLane::new(AutomationParam::Effect { slot: 0, param: 0 });
+        lane.points = [(0.0, 8000.0), (1.0, 60.0), (2.0, 8000.0)]
+            .map(|(beat, value)| AutomationPoint { beat, value })
+            .to_vec();
+        t.automation = vec![lane];
+        let file = temp_dir("effect-automation").join("mix.wav");
+        let o = options(&p, FileType::Wav, SampleFormat::Float32);
+        export(&p, Target::Mix, &file, &o, |_| {}).unwrap();
+        let exported: Vec<f32> = hound::WavReader::open(&file)
+            .unwrap()
+            .into_samples::<f32>()
+            .map(Result::unwrap)
+            .collect();
+
+        // Played in blocks that don't line up with the steps the settings move in.
+        let mut engine = Engine::new(RATE);
+        let frames = RATE as usize;
+        let (mut l, mut r) = (vec![0.0; frames], vec![0.0; frames]);
+        for at in (0..frames).step_by(300) {
+            let end = (at + 300).min(frames);
+            engine.render(
+                &p,
+                at as f64 / RATE as f64,
+                &mut l[at..end],
+                &mut r[at..end],
+                None,
+            );
+        }
+        let played: Vec<f32> = l.iter().zip(&r).flat_map(|(a, b)| [*a, *b]).collect();
+        let worst = exported
+            .iter()
+            .zip(&played)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(worst < 1e-6, "{worst}");
+        // Muffled around beat 1 (half a second in), open at the start and the end.
+        let rms = |sec: f64| {
+            let i = (sec * RATE as f64) as usize * 2;
+            // Twenty milliseconds.
+            let w = &played[i..i + RATE as usize / 25];
+            (w.iter().map(|x| x * x).sum::<f32>() / w.len() as f32).sqrt()
+        };
+        assert!(rms(0.05) > 4.0 * rms(0.47), "{} {}", rms(0.05), rms(0.47));
+        assert!(rms(0.9) > 4.0 * rms(0.47));
     }
 
     fn peak_of(samples: &[f32]) -> f32 {
