@@ -437,6 +437,14 @@ fn drum_panel(ui: &mut Ui, kit: &mut DrumKit) {
     });
 }
 
+/// A drum track's pads, as (note, name) in the kit's order; none for other tracks.
+pub fn pads(track: &Track) -> Vec<(u8, String)> {
+    match track.plugin.as_ref().map(|p| &p.engine) {
+        Some(PluginEngine::Drums(kit)) => kit.pads.iter().map(|p| (p.note, p.name.clone())).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The pad names of a drum track, for the piano roll's keys.
 pub fn pad_name(track: &Track, pitch: u8) -> Option<&str> {
     match track.plugin.as_ref().map(|p| &p.engine) {

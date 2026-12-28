@@ -820,6 +820,90 @@ pub fn delete_notes(project: &mut Project, clip: Id, only: &[usize]) {
     }
 }
 
+/// How far past the start of a step, in steps, a note may sit early and still count as in it: so a
+/// humanized note just before its step, or a swung one up to half a step late, is still in it.
+const STEP_SLACK: f64 = 0.25;
+
+/// Which step of a `step`-beat grid a note starting at `start` is in.
+pub fn step_of(start: f64, step: f64) -> usize {
+    (start / step + STEP_SLACK).floor().max(0.0) as usize
+}
+
+/// Where step `cell` of a `step`-beat grid starts: every second step is delayed by `swing`, from
+/// 0.5 (straight) to 0.75 (half a step late), as Quantize swings.
+pub fn step_start(cell: usize, step: f64, swing: f64) -> f64 {
+    let delay = (swing.clamp(0.5, 0.75) * 2.0 - 1.0) * step;
+    cell as f64 * step + if cell % 2 == 1 { delay } else { 0.0 }
+}
+
+/// The notes of `pitch` in step `cell` of a `step`-beat grid.
+pub fn notes_in_step(project: &Project, clip: Id, pitch: u8, step: f64, cell: usize) -> Vec<usize> {
+    midi(project, clip).map_or_else(Vec::new, |m| {
+        m.notes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.pitch == pitch && step_of(n.start, step) == cell)
+            .map(|(i, _)| i)
+            .collect()
+    })
+}
+
+/// Turns step `cell` of `pitch` on with a step-long note of `velocity`, or off when `velocity` is
+/// `None` by deleting its notes. Returns whether anything changed; a step already on keeps its
+/// note.
+pub fn set_step(
+    project: &mut Project,
+    clip: Id,
+    pitch: u8,
+    step: f64,
+    cell: usize,
+    swing: f64,
+    velocity: Option<u8>,
+) -> bool {
+    if step <= 0.0 {
+        return false;
+    }
+    let there = notes_in_step(project, clip, pitch, step, cell);
+    match velocity {
+        Some(_) if !there.is_empty() => false,
+        Some(velocity) => {
+            let note = Note {
+                pitch,
+                velocity: velocity.clamp(1, 127),
+                start: step_start(cell, step, swing),
+                length: step,
+            };
+            !paste_notes(project, clip, &[note], 0.0).is_empty()
+        }
+        None if there.is_empty() => false,
+        None => {
+            delete_notes(project, clip, &there);
+            true
+        }
+    }
+}
+
+/// Sets the velocity of the notes in step `cell` of `pitch`.
+pub fn set_step_velocity(project: &mut Project, clip: Id, pitch: u8, step: f64, cell: usize, velocity: u8) {
+    let there = notes_in_step(project, clip, pitch, step, cell);
+    if !there.is_empty() {
+        change_velocities(project, clip, &there, VelocityChange::Set(velocity));
+    }
+}
+
+/// Moves every note to the start of its step of a `step`-beat grid, swung by `swing`. Lengths
+/// stay as they are.
+pub fn swing_steps(project: &mut Project, clip: Id, step: f64, swing: f64) {
+    if step <= 0.0 {
+        return;
+    }
+    with_notes(project, clip, &[], |_, notes| {
+        for n in notes {
+            n.start = step_start(step_of(n.start, step), step, swing);
+        }
+    });
+}
+
 /// Copies of the notes at the indices in `only`, in time order and moved so the earliest starts
 /// at beat 0, ready for [`paste_notes`].
 pub fn copy_notes(project: &Project, clip: Id, only: &[usize]) -> Vec<Note> {
@@ -1323,6 +1407,40 @@ mod tests {
 
         set_track_height(&mut p, copy, 10.0);
         assert_eq!(p.track(copy).unwrap().height, Track::MAX_HEIGHT);
+    }
+
+    #[test]
+    fn steps_turn_on_and_off_and_swing() {
+        let (mut p, c) = midi_project(vec![n(36, 0.98, 0.5, 90)]);
+        // The early kick counts as step 4 of a 1/16 grid.
+        assert_eq!(step_of(0.98, 0.25), 4);
+        assert_eq!(notes_in_step(&p, c, 36, 0.25, 4), vec![0]);
+        assert!(!set_step(&mut p, c, 36, 0.25, 4, 0.5, Some(100)), "already on");
+        assert!(set_step(&mut p, c, 36, 0.25, 0, 0.5, Some(100)));
+        assert!(set_step(&mut p, c, 38, 0.25, 3, 0.75, Some(80)));
+        let notes = notes_of(&p, c);
+        assert_eq!(notes[1], n(36, 0.0, 0.25, 100));
+        // A swung odd step sits half a step late, and is still that step.
+        assert_eq!(notes[2], n(38, 0.875, 0.25, 80));
+        assert_eq!(notes_in_step(&p, c, 38, 0.25, 3), vec![2]);
+
+        set_step_velocity(&mut p, c, 38, 0.25, 3, 30);
+        assert_eq!(notes_of(&p, c)[2].velocity, 30);
+
+        swing_steps(&mut p, c, 0.25, 0.5);
+        let starts: Vec<f64> = notes_of(&p, c).iter().map(|n| n.start).collect();
+        assert_eq!(starts, vec![1.0, 0.0, 0.75]);
+        assert_eq!(notes_of(&p, c)[0].length, 0.5, "lengths stay");
+
+        assert!(set_step(&mut p, c, 36, 0.25, 4, 0.5, None));
+        assert!(!set_step(&mut p, c, 36, 0.25, 4, 0.5, None), "already off");
+        assert_eq!(notes_of(&p, c).len(), 2);
+        // A step past the end grows the clip to whole bars.
+        assert!(set_step(&mut p, c, 36, 0.25, 40, 0.5, Some(100)));
+        match &p.clip(c).unwrap().kind {
+            ClipKind::Midi(m) => assert_eq!(m.length, 12.0),
+            ClipKind::Audio(_) => unreachable!(),
+        }
     }
 
     fn midi_project(notes: Vec<Note>) -> (Project, Id) {
