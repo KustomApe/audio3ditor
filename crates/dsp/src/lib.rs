@@ -818,11 +818,75 @@ fn click_sample(sound: ClickSound, downbeat: bool, t: f64) -> f64 {
 /// How long each metronome click lasts, in seconds.
 const CLICK: f64 = 0.05;
 
+/// Adds a click of `sound` that starts at `at` seconds to the block of `l.len()` frames from `t0`.
+#[allow(clippy::too_many_arguments)]
+fn add_click(
+    sound: ClickSound,
+    downbeat: bool,
+    at: f64,
+    t0: f64,
+    sr: f64,
+    level: f32,
+    l: &mut [f32],
+    r: &mut [f32],
+) {
+    let n = l.len();
+    let from = (((at - t0) * sr).ceil().max(0.0) as usize).min(n);
+    let to = (((at + CLICK - t0) * sr).ceil().max(0.0) as usize).min(n);
+    for i in from..to {
+        let t = t0 + i as f64 / sr - at;
+        let v = click_sample(sound, downbeat, t) as f32 * level;
+        l[i] += v;
+        r[i] += v;
+    }
+}
+
+/// The clicks before a recording starts: `beats` beats of `beat_secs` seconds, the first of every
+/// `beats_per_bar` accented.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CountIn {
+    pub beats: u32,
+    pub beat_secs: f64,
+    pub beats_per_bar: u32,
+}
+
+impl CountIn {
+    /// `bars` bars in the tempo and time signature at `beat`, or none for no bars.
+    pub fn new(project: &Project, beat: f64, bars: u32) -> Option<Self> {
+        let beats_per_bar = project.beats_per_bar_at(beat).max(1);
+        (bars > 0).then(|| Self {
+            beats: bars * beats_per_bar,
+            beat_secs: 60.0 / project.bpm_at(beat),
+            beats_per_bar,
+        })
+    }
+
+    pub fn secs(&self) -> f64 {
+        self.beats as f64 * self.beat_secs
+    }
+}
+
+/// Adds the count-in's clicks to `l.len()` frames from `elapsed` seconds into it, in the
+/// metronome's sound and at its level, whether or not the metronome is on.
+pub fn add_count_in(project: &Project, count: CountIn, elapsed: f64, sr: f64, l: &mut [f32], r: &mut [f32]) {
+    let settings = project.click;
+    let level = db_to_gain(project.master.volume_db) * db_to_gain(settings.volume_db);
+    let t1 = elapsed + l.len() as f64 / sr;
+    let first = ((elapsed - CLICK) / count.beat_secs).ceil().max(0.0) as u32;
+    for beat in first..count.beats {
+        let at = beat as f64 * count.beat_secs;
+        if at >= t1 {
+            break;
+        }
+        let downbeat = settings.accent && beat % count.beats_per_bar.max(1) == 0;
+        add_click(settings.sound, downbeat, at, elapsed, sr, level, l, r);
+    }
+}
+
 fn add_metronome(project: &Project, t0: f64, sr: f64, level: f32, l: &mut [f32], r: &mut [f32]) {
     let settings = project.click;
     let level = level * db_to_gain(settings.volume_db);
-    let n = l.len();
-    let t1 = t0 + n as f64 / sr;
+    let t1 = t0 + l.len() as f64 / sr;
     // Each beat clicks when the tempo map puts it, so a click still sounding from the last block
     // is finished.
     let first = project.secs_to_beats(t0 - CLICK).ceil().max(0.0) as i64;
@@ -833,14 +897,7 @@ fn add_metronome(project: &Project, t0: f64, sr: f64, level: f32, l: &mut [f32],
             break;
         }
         let downbeat = settings.accent && project.bar_at(beat as f64).start == beat as f64;
-        let from = (((at - t0) * sr).ceil().max(0.0) as usize).min(n);
-        let to = (((at + CLICK - t0) * sr).ceil().max(0.0) as usize).min(n);
-        for i in from..to {
-            let t = t0 + i as f64 / sr - at;
-            let v = click_sample(settings.sound, downbeat, t) as f32 * level;
-            l[i] += v;
-            r[i] += v;
-        }
+        add_click(settings.sound, downbeat, at, t0, sr, level, l, r);
         beat += 1;
     }
 }
@@ -918,6 +975,53 @@ mod tests {
         for beat in [5.0, 6.0, 8.0, 9.0] {
             assert_eq!(crossings(&p, beat), plain, "beat {beat}");
         }
+    }
+
+    #[test]
+    fn counts_in_a_bar_of_the_time_signature_where_recording_starts() {
+        let mut p = Project::default();
+        p.click.accent = true;
+        // Two bars of 4/4, then 3/4 from beat 8.
+        p.set_meter(2, 3);
+        assert_eq!(CountIn::new(&p, 8.0, 0), None);
+        let count = CountIn::new(&p, 8.0, 1).unwrap();
+        assert_eq!((count.beats, count.beats_per_bar), (3, 3));
+        assert!((count.secs() - 1.5).abs() < 1e-9);
+        let sr = 48_000.0;
+        let frames = (count.secs() * sr) as usize;
+        let (mut l, mut r) = (vec![0.0; frames], vec![0.0; frames]);
+        // In uneven blocks, as the output callback renders it.
+        let mut done = 0;
+        while done < frames {
+            let n = 700.min(frames - done);
+            let elapsed = done as f64 / sr;
+            add_count_in(
+                &p,
+                count,
+                elapsed,
+                sr,
+                &mut l[done..done + n],
+                &mut r[done..done + n],
+            );
+            done += n;
+        }
+        let onsets: Vec<usize> = (1..frames)
+            .filter(|&i| {
+                l[i] != 0.0 && l[i - 1] == 0.0 && l[i.saturating_sub(500)..i].iter().all(|&v| v == 0.0)
+            })
+            .collect();
+        assert_eq!(onsets.len(), 3, "{onsets:?}");
+        for (k, &at) in onsets.iter().enumerate() {
+            assert!(at.abs_diff(k * 24_000) <= 1, "click {k} at {at}");
+        }
+        let crossings = |from: usize| {
+            l[from..from + 2400]
+                .windows(2)
+                .filter(|w| (w[0] > 0.0) != (w[1] > 0.0))
+                .count()
+        };
+        assert!(crossings(0) > crossings(24_000));
+        assert_eq!(crossings(24_000), crossings(48_000));
     }
 
     fn project_with_tone() -> Project {

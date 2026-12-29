@@ -1566,6 +1566,8 @@ pub struct Metronome {
     pub accent: bool,
     /// Click only while recording.
     pub only_recording: bool,
+    /// Bars of clicks before recording starts, or 0 for none.
+    pub count_in: u32,
 }
 
 impl Default for Metronome {
@@ -1575,6 +1577,7 @@ impl Default for Metronome {
             sound: ClickSound::Click,
             accent: true,
             only_recording: false,
+            count_in: 0,
         }
     }
 }

@@ -67,6 +67,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         }
         ui.add_space(8.0);
 
+        let counting_in = app.counting_in();
         let p = &app.session.project;
         let secs = app.position_secs();
         let beats = p.secs_to_beats(secs);
@@ -83,12 +84,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             .size(17.0)
                             .color(theme::ACCENT),
                     );
-                    ui.label(
-                        RichText::new(clock(secs))
-                            .monospace()
-                            .size(11.0)
-                            .color(theme::TEXT_DIM),
-                    );
+                    let (below, color) = if counting_in {
+                        ("Count-in".to_string(), theme::RECORD)
+                    } else {
+                        (clock(secs), theme::TEXT_DIM)
+                    };
+                    ui.label(RichText::new(below).monospace().size(11.0).color(color));
                 });
             });
         ui.add_space(8.0);
@@ -150,6 +151,18 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         {
             p.looping.enabled = !loop_on;
         }
+        let punch =
+            Button::new(RichText::new("Punch").color(if app.punch { theme::RECORD } else { theme::TEXT }))
+                .selected(app.punch);
+        if ui
+            .add(punch)
+            .on_hover_text(
+                "Punch in/out: record only inside the loop range. With Loop on as well, each pass is a take",
+            )
+            .clicked()
+        {
+            app.punch = !app.punch;
+        }
         let met = Button::new("♩ Click").selected(p.metronome);
         let met = ui
             .add(met)
@@ -209,6 +222,26 @@ fn metronome_menu(ui: &mut Ui, click: &mut Metronome) {
     });
     ui.checkbox(&mut click.accent, "Accent the first beat of each bar");
     ui.checkbox(&mut click.only_recording, "Only while recording");
+    ui.horizontal(|ui| {
+        ui.label("Count-in");
+        egui::ComboBox::from_id_salt("count-in")
+            .selected_text(count_in_label(click.count_in))
+            .show_ui(ui, |ui| {
+                for bars in 0..=2 {
+                    ui.selectable_value(&mut click.count_in, bars, count_in_label(bars));
+                }
+            })
+            .response
+            .on_hover_text("Clicks before recording starts, in the tempo and time signature there");
+    });
+}
+
+fn count_in_label(bars: u32) -> String {
+    match bars {
+        0 => "Off".into(),
+        1 => "1 bar".into(),
+        n => format!("{n} bars"),
+    }
 }
 
 #[cfg(test)]
