@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, anyhow, bail};
 use arc_swap::ArcSwap;
-use audio3ditor_dsp::{CountIn, Engine, Meters, add_count_in};
+use audio3ditor_dsp::{CountIn, Engine, Live, Meters, add_count_in};
 use audio3ditor_types::{AudioData, Project};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, SizedSample, StreamInstant};
@@ -258,6 +258,7 @@ pub struct Output {
     pub transport: Arc<Transport>,
     origin: Origin,
     segments: rtrb::Consumer<Segment>,
+    monitors: rtrb::Producer<Option<Monitor>>,
     pub meters: Arc<Meters>,
     project: Arc<ArcSwap<Project>>,
     keep: VecDeque<Arc<Project>>,
@@ -286,6 +287,7 @@ impl Output {
         let meters = Arc::new(Meters::default());
         let origin = Origin::default();
         let (segments_in, segments) = rtrb::RingBuffer::new(SEGMENTS);
+        let (monitors, monitors_out) = rtrb::RingBuffer::new(4);
         let ctx = Callback {
             engine: Engine::new(sample_rate),
             project: shared.clone(),
@@ -294,9 +296,13 @@ impl Output {
             channels,
             l: vec![0.0; 8192],
             r: vec![0.0; 8192],
+            in_l: vec![0.0; 8192],
+            in_r: vec![0.0; 8192],
             origin: origin.clone(),
             segments: segments_in,
             pass: 0,
+            monitor: None,
+            monitors: monitors_out,
         };
         let stream_config = stream_config(&config, settings.buffer_frames);
         let buffer_frames = match stream_config.buffer_size {
@@ -316,6 +322,7 @@ impl Output {
             transport,
             origin,
             segments,
+            monitors,
             meters,
             project: shared,
             keep: VecDeque::from([snapshot]),
@@ -329,6 +336,12 @@ impl Output {
     /// Whether the device has failed since it was opened, so the output should be opened again.
     pub fn failed(&self) -> bool {
         self.failed.load(Ordering::Relaxed)
+    }
+
+    /// Plays `monitor` through the monitored track (see `Project::monitored_track`), or nothing.
+    pub fn set_monitor(&mut self, monitor: Option<Monitor>) {
+        // The callback takes them a buffer at a time, so the box never stays full.
+        let _ = self.monitors.push(monitor);
     }
 
     /// Forgets the stretches played so far, before a recording starts.
@@ -349,6 +362,53 @@ impl Output {
     }
 }
 
+/// Input on its way to the output to be heard, as [`Input`] captures it.
+pub struct Monitor {
+    samples: rtrb::Consumer<f32>,
+    channels: usize,
+}
+
+/// How many frames the monitored input may fall behind the output before the extra is skipped.
+const MONITOR_SLACK: usize = 512;
+
+impl Monitor {
+    /// Reads `l.len()` frames of input into `l` and `r` (mono into both), with silence for any not
+    /// captured yet. When the input has run ahead, as two devices' clocks drift apart, it skips to
+    /// keep the delay short.
+    fn read(&mut self, l: &mut [f32], r: &mut [f32]) {
+        let frames = l.len();
+        let channels = self.channels.max(1);
+        let mut available = self.samples.slots() / channels;
+        if available > frames + MONITOR_SLACK {
+            let skip = available - frames - MONITOR_SLACK / 4;
+            if let Ok(chunk) = self.samples.read_chunk(skip * channels) {
+                chunk.commit_all();
+            }
+            available -= skip;
+        }
+        let n = available.min(frames);
+        l.fill(0.0);
+        r.fill(0.0);
+        if let Ok(chunk) = self.samples.read_chunk(n * channels) {
+            let (a, b) = chunk.as_slices();
+            let mut samples = a.iter().chain(b).copied();
+            for i in 0..n {
+                let left = samples.next().unwrap_or(0.0);
+                let right = if channels > 1 {
+                    samples.next().unwrap_or(0.0)
+                } else {
+                    left
+                };
+                for _ in 2..channels {
+                    samples.next();
+                }
+                (l[i], r[i]) = (left, right);
+            }
+            chunk.commit_all();
+        }
+    }
+}
+
 struct Callback {
     engine: Engine,
     project: Arc<ArcSwap<Project>>,
@@ -357,10 +417,16 @@ struct Callback {
     channels: usize,
     l: Vec<f32>,
     r: Vec<f32>,
+    /// The monitored input of this callback.
+    in_l: Vec<f32>,
+    in_r: Vec<f32>,
     origin: Origin,
     segments: rtrb::Producer<Segment>,
     /// The times the loop has gone round.
     pass: u32,
+    monitor: Option<Monitor>,
+    /// A new [`Monitor`], or none to stop, from [`Output::set_monitor`].
+    monitors: rtrb::Consumer<Option<Monitor>>,
 }
 
 impl Callback {
@@ -373,19 +439,46 @@ impl Callback {
                 .store(t.seek_to.load(Ordering::Relaxed), Ordering::Relaxed);
             self.engine.reset();
         }
-        if !t.is_playing() {
-            data.fill(T::EQUILIBRIUM);
-            return;
-        }
-        if self.l.len() < frames {
-            self.l.resize(frames, 0.0);
-            self.r.resize(frames, 0.0);
+        while let Ok(m) = self.monitors.pop() {
+            self.monitor = m;
         }
         let origin = *self.origin.get_or_init(|| playback);
         let at = nanos(&origin, &playback);
+        if self.l.len() < frames {
+            for buf in [&mut self.l, &mut self.r, &mut self.in_l, &mut self.in_r] {
+                buf.resize(frames, 0.0);
+            }
+        }
         let project = self.project.load();
+        // The input, read even when no track plays it so that it doesn't fall behind.
+        let live_track = match &mut self.monitor {
+            Some(m) => {
+                m.read(&mut self.in_l[..frames], &mut self.in_r[..frames]);
+                project.monitored_track()
+            }
+            None => None,
+        };
+        let live = |from: usize, n: usize, playing: bool| {
+            live_track.map(|track| Live {
+                track,
+                l: &self.in_l[from..from + n],
+                r: &self.in_r[from..from + n],
+                playing,
+            })
+        };
         let sr = self.engine.sample_rate() as f64;
         let mut pos = t.position();
+        if !t.is_playing() {
+            if live_track.is_some() {
+                let (l, r) = (&mut self.l[..frames], &mut self.r[..frames]);
+                self.engine
+                    .render_live(&project, pos, l, r, Some(&self.meters), live(0, frames, false));
+                write(data, channels, &self.l, &self.r);
+            } else {
+                data.fill(T::EQUILIBRIUM);
+            }
+            return;
+        }
         let mut done = 0;
         let mut segment = |done: usize, pos: f64, n: usize, pass: u32| {
             // When the UI hasn't kept up the stretch is lost, and so is what was recorded over it.
@@ -401,8 +494,13 @@ impl Callback {
             let count = t.count_in();
             let n = frames.min((count_left * sr).ceil() as usize);
             let (l, r) = (&mut self.l[..n], &mut self.r[..n]);
-            l.fill(0.0);
-            r.fill(0.0);
+            if live_track.is_some() {
+                self.engine
+                    .render_live(&project, pos, l, r, Some(&self.meters), live(0, n, false));
+            } else {
+                l.fill(0.0);
+                r.fill(0.0);
+            }
             add_count_in(&project, count, count.secs() - count_left, sr, l, r);
             segment(0, pos - count_left, n, self.pass);
             let left = (count_left - n as f64 / sr).max(0.0);
@@ -422,7 +520,8 @@ impl Callback {
                 n = n.min((((loop_end - pos) * sr).ceil() as usize).max(1));
             }
             let (l, r) = (&mut self.l[done..done + n], &mut self.r[done..done + n]);
-            self.engine.render(&project, pos, l, r, Some(&self.meters));
+            self.engine
+                .render_live(&project, pos, l, r, Some(&self.meters), live(done, n, true));
             segment(done, pos, n, self.pass);
             pos += n as f64 / sr;
             done += n;
@@ -432,19 +531,24 @@ impl Callback {
             }
         }
         t.position.store(pos.to_bits(), Ordering::Relaxed);
-        for (i, frame) in data.chunks_mut(channels).enumerate() {
-            let (l, r) = (self.l[i], self.r[i]);
-            if channels == 1 {
-                frame[0] = T::from_sample((l + r) * 0.5);
-                continue;
-            }
-            for (ch, out) in frame.iter_mut().enumerate() {
-                *out = T::from_sample(match ch {
-                    0 => l,
-                    1 => r,
-                    _ => 0.0,
-                });
-            }
+        write(data, channels, &self.l, &self.r);
+    }
+}
+
+/// Interleaves `l` and `r` into the device's buffer, mixed to one channel for a mono device.
+fn write<T: SizedSample + cpal::FromSample<f32>>(data: &mut [T], channels: usize, l: &[f32], r: &[f32]) {
+    for (i, frame) in data.chunks_mut(channels).enumerate() {
+        let (l, r) = (l[i], r[i]);
+        if channels == 1 {
+            frame[0] = T::from_sample((l + r) * 0.5);
+            continue;
+        }
+        for (ch, out) in frame.iter_mut().enumerate() {
+            *out = T::from_sample(match ch {
+                0 => l,
+                1 => r,
+                _ => 0.0,
+            });
         }
     }
 }
@@ -588,8 +692,9 @@ impl Takes {
     }
 }
 
-/// Records the input device chosen in the settings until finished.
-pub struct Recorder {
+/// The input device chosen in the settings, open while a track is armed: it records when asked,
+/// passes what it hears to the output to monitor, and measures its level.
+pub struct Input {
     _stream: cpal::Stream,
     samples: rtrb::Consumer<f32>,
     /// Where each callback's samples start in `samples`: when they were captured, and how many
@@ -598,15 +703,17 @@ pub struct Recorder {
     channels: usize,
     pub sample_rate: u32,
     pub device_name: String,
-    takes: Takes,
-    pub peak: f32,
+    /// Whether the output plays the input: only at the output's sample rate.
+    pub monitors: bool,
+    /// The loudest sample since the level was last read, as `f32` bits.
+    level: Arc<AtomicU32>,
+    takes: Option<Takes>,
 }
 
-impl Recorder {
+impl Input {
     /// Opens the input device chosen in `settings` (or the default one), at the output's sample
-    /// rate when the input supports it, so the recording needs no conversion, to record what
-    /// `output` plays inside `punch`.
-    pub fn start(settings: &DeviceSettings, output: &mut Output, punch: Punch) -> Result<Self> {
+    /// rate when the input supports it, so recordings need no conversion and can be monitored.
+    pub fn open(settings: &DeviceSettings, output: &mut Output) -> Result<Self> {
         let (device, device_name) = find_device(true, settings.input.as_deref())?;
         let default = device
             .default_input_config()
@@ -617,21 +724,29 @@ impl Recorder {
         let channels = (config.channels() as usize).max(1);
         let (producer, samples) = rtrb::RingBuffer::new(sample_rate as usize * channels * 4);
         let (blocks_in, blocks) = rtrb::RingBuffer::new(4096);
-        let input = Input {
+        let monitors = sample_rate == output.sample_rate;
+        let (monitor_in, monitor) = rtrb::RingBuffer::new(8192 * channels);
+        let level = Arc::new(AtomicU32::new(0));
+        let capture = Capture {
             samples: producer,
             blocks: blocks_in,
+            monitor: monitors.then_some(monitor_in),
+            level: level.clone(),
             origin: output.origin.clone(),
             channels,
         };
         let stream_config = stream_config(&config, settings.buffer_frames);
         let stream = match config.sample_format() {
-            SampleFormat::F32 => build_input::<f32>(&device, &stream_config, input),
-            SampleFormat::I16 => build_input::<i16>(&device, &stream_config, input),
-            SampleFormat::I32 => build_input::<i32>(&device, &stream_config, input),
+            SampleFormat::F32 => build_input::<f32>(&device, &stream_config, capture),
+            SampleFormat::I16 => build_input::<i16>(&device, &stream_config, capture),
+            SampleFormat::I32 => build_input::<i32>(&device, &stream_config, capture),
             other => bail!("unsupported input sample format {other:?}"),
         }?;
-        output.clear_segments();
-        stream.play().context("couldn't start recording")?;
+        stream.play().context("couldn't open the audio input")?;
+        output.set_monitor(monitors.then_some(Monitor {
+            samples: monitor,
+            channels,
+        }));
         Ok(Self {
             _stream: stream,
             samples,
@@ -639,12 +754,41 @@ impl Recorder {
             channels,
             sample_rate,
             device_name,
-            takes: Takes::new(punch, sample_rate, output.sample_rate, channels),
-            peak: 0.0,
+            monitors,
+            level,
+            takes: None,
         })
     }
 
-    /// Moves what the input has captured so far into the takes. Call it often.
+    /// Closes the input, and stops `output` playing it.
+    pub fn close(self, output: Option<&mut Output>) {
+        if let Some(o) = output {
+            o.set_monitor(None);
+        }
+    }
+
+    /// The loudest sample since the last call.
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.swap(0, Ordering::Relaxed))
+    }
+
+    /// Starts recording what `output` plays inside `punch`.
+    pub fn record(&mut self, output: &mut Output, punch: Punch) {
+        output.clear_segments();
+        self.takes = Some(Takes::new(
+            punch,
+            self.sample_rate,
+            output.sample_rate,
+            self.channels,
+        ));
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.takes.is_some()
+    }
+
+    /// Moves what the input has captured so far into the takes, or lets it go when not recording.
+    /// Call it often.
     pub fn drain(&mut self, output: &mut Output) {
         let mut captured = Vec::new();
         while let Ok((at, frames)) = self.blocks.pop() {
@@ -652,43 +796,80 @@ impl Recorder {
             let Ok(chunk) = self.samples.read_chunk(n) else {
                 break;
             };
-            let samples: Vec<f32> = chunk.into_iter().collect();
-            self.peak = samples.iter().fold(self.peak, |p, s| p.max(s.abs()));
-            captured.push((at, samples));
+            if self.takes.is_some() {
+                captured.push((at, chunk.into_iter().collect::<Vec<f32>>()));
+            } else {
+                chunk.commit_all();
+            }
         }
+        let Some(takes) = &mut self.takes else { return };
         // Read after the input, so they cover everything it captured.
         let n = output.segments.slots();
         if let Ok(chunk) = output.segments.read_chunk(n) {
-            self.takes.add_segments(chunk);
+            takes.add_segments(chunk);
         }
         for (at, samples) in captured {
-            self.takes.add(at, &samples, self.channels);
+            takes.add(at, &samples, self.channels);
         }
     }
 
     /// The take being recorded: where it starts and how long it is so far, in seconds.
     pub fn current(&self) -> Option<(f64, f64)> {
-        self.takes.current()
+        self.takes.as_ref()?.current()
     }
 
-    pub fn finish(mut self, output: &mut Output) -> Vec<Take> {
+    /// Stops recording and returns the takes.
+    pub fn finish(&mut self, output: &mut Output) -> Vec<Take> {
         self.drain(output);
-        self.takes.finish()
+        self.takes.take().map(Takes::finish).unwrap_or_default()
     }
 }
 
-/// The input callback's side of a [`Recorder`].
-struct Input {
+/// The input callback's side of an [`Input`].
+struct Capture {
     samples: rtrb::Producer<f32>,
     blocks: rtrb::Producer<(i64, u32)>,
+    monitor: Option<rtrb::Producer<f32>>,
+    level: Arc<AtomicU32>,
     origin: Origin,
     channels: usize,
+}
+
+impl Capture {
+    fn take<T: SizedSample>(&mut self, data: &[T], capture: StreamInstant)
+    where
+        f32: cpal::FromSample<T>,
+    {
+        let frames = data.len() / self.channels;
+        let n = frames * self.channels;
+        let sample = |&s: &T| <f32 as cpal::FromSample<T>>::from_sample_(s);
+        let peak = data[..n].iter().map(sample).fold(0.0f32, |p, s| p.max(s.abs()));
+        // The bits of positive floats are in the same order as the floats.
+        self.level.fetch_max(peak.to_bits(), Ordering::Relaxed);
+        if let Some(monitor) = &mut self.monitor {
+            // Full when the output has stopped reading, as it does while it is opened again.
+            if let Ok(chunk) = monitor.write_chunk_uninit(n) {
+                chunk.fill_from_iter(data[..n].iter().map(sample));
+            }
+        }
+        // Until the output has played there is nothing to record against.
+        let Some(origin) = self.origin.get() else { return };
+        // A full buffer drops the whole callback rather than blocking the audio thread.
+        if self.blocks.is_full() {
+            return;
+        }
+        let Ok(chunk) = self.samples.write_chunk_uninit(n) else {
+            return;
+        };
+        chunk.fill_from_iter(data[..n].iter().map(sample));
+        let _ = self.blocks.push((nanos(origin, &capture), frames as u32));
+    }
 }
 
 fn build_input<T: SizedSample>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
-    mut input: Input,
+    mut capture: Capture,
 ) -> Result<cpal::Stream>
 where
     f32: cpal::FromSample<T>,
@@ -696,26 +877,7 @@ where
     device
         .build_input_stream(
             config,
-            move |data: &[T], info: &cpal::InputCallbackInfo| {
-                // Until the output has played there is nothing to record against.
-                let Some(origin) = input.origin.get() else { return };
-                let frames = data.len() / input.channels;
-                let n = frames * input.channels;
-                // A full buffer drops the whole callback rather than blocking the audio thread.
-                if input.blocks.is_full() {
-                    return;
-                }
-                let Ok(chunk) = input.samples.write_chunk_uninit(n) else {
-                    return;
-                };
-                chunk.fill_from_iter(
-                    data[..n]
-                        .iter()
-                        .map(|&s| <f32 as cpal::FromSample<T>>::from_sample_(s)),
-                );
-                let at = nanos(origin, &info.timestamp().capture);
-                let _ = input.blocks.push((at, frames as u32));
-            },
+            move |data: &[T], info: &cpal::InputCallbackInfo| capture.take(data, info.timestamp().capture),
             |e| eprintln!("audio input error: {e}"),
             None,
         )
@@ -823,6 +985,49 @@ mod tests {
             .map(|k| (k.start, k.audio.frames()))
             .collect();
         assert_eq!(starts, [(1.0, 500), (8.0, 500)]);
+    }
+
+    fn monitor(channels: usize, samples: &[f32]) -> Monitor {
+        let (mut producer, consumer) = rtrb::RingBuffer::new(1 << 14);
+        for &s in samples {
+            producer.push(s).unwrap();
+        }
+        Monitor {
+            samples: consumer,
+            channels,
+        }
+    }
+
+    #[test]
+    fn monitors_the_input_with_little_delay() {
+        let (mut l, mut r) = (vec![9.0; 4], vec![9.0; 4]);
+        // Stereo, with a frame missing: silence until it comes.
+        monitor(2, &[1.0, -1.0, 2.0, -2.0, 3.0, -3.0]).read(&mut l, &mut r);
+        assert_eq!(
+            (l.as_slice(), r.as_slice()),
+            (
+                [1.0, 2.0, 3.0, 0.0].as_slice(),
+                [-1.0, -2.0, -3.0, 0.0].as_slice()
+            )
+        );
+        // Mono goes to both sides; a third channel is left out.
+        monitor(1, &[1.0, 2.0, 3.0, 4.0]).read(&mut l, &mut r);
+        assert_eq!(
+            (l.as_slice(), r.as_slice()),
+            ([1.0, 2.0, 3.0, 4.0].as_slice(), [1.0, 2.0, 3.0, 4.0].as_slice())
+        );
+        monitor(3, &[1.0, 2.0, 7.0, 3.0, 4.0, 7.0]).read(&mut l[..2], &mut r[..2]);
+        assert_eq!((&l[..2], &r[..2]), ([1.0, 3.0].as_slice(), [2.0, 4.0].as_slice()));
+
+        // An input that has run ahead skips to a short delay.
+        let behind = 100 + MONITOR_SLACK + 50;
+        let input: Vec<f32> = (0..behind).map(|i| i as f32).collect();
+        let mut m = monitor(1, &input);
+        let (mut l, mut r) = (vec![0.0; 100], vec![0.0; 100]);
+        m.read(&mut l, &mut r);
+        let left = MONITOR_SLACK / 4;
+        assert_eq!(m.samples.slots(), left);
+        assert_eq!(l[99], (behind - left - 1) as f32);
     }
 
     #[test]

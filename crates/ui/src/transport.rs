@@ -65,6 +65,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         {
             app.toggle_record();
         }
+        if app.input_open() {
+            let level = app.input_meter;
+            widgets::meter(ui, vec2(10.0, 28.0), [level, level]).on_hover_text("Input level");
+        }
         ui.add_space(8.0);
 
         let counting_in = app.counting_in();

@@ -168,6 +168,9 @@ pub fn window(app: &mut App, ctx: &Context) {
         });
     app.device_window.open = open;
     if app.devices != before {
+        if app.devices.input != before.input {
+            app.close_input();
+        }
         if app.devices.output != before.output {
             // Another device supports other rates and buffers.
             app.device_window.refresh(&app.devices);

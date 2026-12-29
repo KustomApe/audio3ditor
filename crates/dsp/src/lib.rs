@@ -238,19 +238,46 @@ impl Engine {
         out_r: &mut [f32],
         meters: Option<&Meters>,
     ) {
+        self.render_live(project, start, out_l, out_r, meters, None);
+    }
+
+    /// Renders like [`Engine::render`], with `live` input played through its track.
+    pub fn render_live(
+        &mut self,
+        project: &Project,
+        start: f64,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+        meters: Option<&Meters>,
+        live: Option<Live>,
+    ) {
         let frames = out_l.len().min(out_r.len());
         let mut done = 0;
         while done < frames {
             let n = (frames - done).min(MAX_BLOCK);
             let t0 = start + done as f64 / self.sample_rate;
-            self.render_block(project, t0, n, meters);
+            let live = live.map(|v| Live {
+                l: &v.l[done..done + n],
+                r: &v.r[done..done + n],
+                ..v
+            });
+            self.render_block(project, t0, n, meters, live);
             out_l[done..done + n].copy_from_slice(&self.mix_l[..n]);
             out_r[done..done + n].copy_from_slice(&self.mix_r[..n]);
             done += n;
         }
     }
 
-    fn render_block(&mut self, project: &Project, t0: f64, n: usize, meters: Option<&Meters>) {
+    fn render_block(
+        &mut self,
+        project: &Project,
+        t0: f64,
+        n: usize,
+        meters: Option<&Meters>,
+        live: Option<Live>,
+    ) {
+        // Stopped, only the live input sounds.
+        let playing = live.is_none_or(|v| v.playing);
         let sr = self.sample_rate;
         let srf = sr as f32;
         self.mix_l[..n].fill(0.0);
@@ -301,11 +328,21 @@ impl Engine {
                 continue;
             }
             if let Some(frozen) = &track.frozen {
-                render_frozen(project, frozen, t0, sr, l, r);
+                if playing {
+                    render_frozen(project, frozen, t0, sr, l, r);
+                }
             } else {
-                render_clips(project, track, t0, sr, l, r);
-                if track.kind == TrackKind::Instrument {
-                    instrument_post(track, state, srf, l, r);
+                if playing {
+                    render_clips(project, track, t0, sr, l, r);
+                    if track.kind == TrackKind::Instrument {
+                        instrument_post(track, state, srf, l, r);
+                    }
+                }
+                if let Some(v) = live.filter(|v| v.track == track.id) {
+                    for i in 0..n {
+                        l[i] += v.l[i];
+                        r[i] += v.r[i];
+                    }
                 }
                 state.rack.process(project, track, l, r, srf, clock, &self.keys);
             }
@@ -395,7 +432,7 @@ impl Engine {
         // The click follows the master fader, not its automation.
         let gain = db_to_gain(project.master.volume_db);
         self.loudness.process(&self.mix_l[..n], &self.mix_r[..n]);
-        if project.metronome {
+        if project.metronome && playing {
             add_metronome(project, t0, sr, gain, &mut self.mix_l[..n], &mut self.mix_r[..n]);
         }
         let mut peak = [0.0f32; 2];
@@ -841,6 +878,16 @@ fn add_click(
     }
 }
 
+/// Input played through a track as it arrives, such as a microphone being monitored.
+#[derive(Debug, Clone, Copy)]
+pub struct Live<'a> {
+    pub track: Id,
+    pub l: &'a [f32],
+    pub r: &'a [f32],
+    /// Whether the song plays too; stopped, only the input sounds.
+    pub playing: bool,
+}
+
 /// The clicks before a recording starts: `beats` beats of `beat_secs` seconds, the first of every
 /// `beats_per_bar` accented.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1022,6 +1069,41 @@ mod tests {
         };
         assert!(crossings(0) > crossings(24_000));
         assert_eq!(crossings(24_000), crossings(48_000));
+    }
+
+    #[test]
+    fn plays_live_input_through_its_track() {
+        let mut p = project_with_tone();
+        p.metronome = true;
+        let track = p.tracks[0].id;
+        p.track_mut(track).unwrap().volume_db = -6.0;
+        let gain = db_to_gain(-6.0);
+        // The clip plays from beat 2, one second in at 120 BPM.
+        let at = p.beats_to_secs(2.0) + 0.1;
+        let input = vec![0.25f32; 256];
+        let live = |track, playing| {
+            Some(Live {
+                track,
+                l: &input,
+                r: &input,
+                playing,
+            })
+        };
+        let render = |e: &mut Engine, p: &Project, live: Option<Live>| {
+            let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
+            e.render_live(p, at, &mut l, &mut r, None, live);
+            l[200]
+        };
+        let mut e = Engine::new(48_000);
+        // Stopped, only the input sounds, through the track's fader.
+        assert!((render(&mut e, &p, live(track, false)) - 0.25 * gain).abs() < 1e-4);
+        // Playing, the clip too.
+        assert!((render(&mut e, &p, live(track, true)) - 0.75 * gain).abs() < 1e-4);
+        assert!((render(&mut e, &p, None) - 0.5 * gain).abs() < 1e-4);
+        // Muted, or for another track, nothing.
+        assert_eq!(render(&mut e, &p, live(track + 100, false)), 0.0);
+        p.track_mut(track).unwrap().mute = true;
+        assert_eq!(render(&mut e, &p, live(track, true)), 0.0);
     }
 
     fn project_with_tone() -> Project {

@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
-use audio3ditor_audio::{Output, Punch, Recorder};
+use audio3ditor_audio::{Input, Output, Punch};
 use audio3ditor_core::io::{self, AUDIO_EXTENSIONS, MIDI_EXTENSIONS, MidiScope, PROJECT_EXTENSION};
 use audio3ditor_core::{APP_NAME, Session, bounce, demo, edit};
 use audio3ditor_dsp::CountIn;
@@ -93,7 +93,6 @@ enum Pending {
 }
 
 struct Recording {
-    recorder: Recorder,
     track: Id,
 }
 
@@ -146,6 +145,11 @@ pub struct App {
     pub(crate) output: Option<Output>,
     idle_position: f64,
     recording: Option<Recording>,
+    /// The input device, open while a track is armed or recording.
+    input: Option<Input>,
+    /// The input couldn't be opened; not tried again until nothing wants it or the device changes.
+    input_failed: bool,
+    pub(crate) input_meter: f32,
     pub(crate) selected_track: Option<Id>,
     pub(crate) selection: selection::Selection,
     /// While a marquee is dragged: the clips selected before it began, and its rectangle.
@@ -219,6 +223,9 @@ impl App {
             output,
             idle_position: 0.0,
             recording: None,
+            input: None,
+            input_failed: false,
+            input_meter: 0.0,
             selected_track: None,
             selection: Default::default(),
             marquee: None,
@@ -326,6 +333,8 @@ impl App {
         if self.recording.is_some() {
             self.toggle_record();
         }
+        // The input records against and is monitored by the output: it opens again with it.
+        self.close_input();
         // Close the old stream first, so the device is free to open again.
         self.output = None;
         match Output::start(self.session.project.clone(), &self.devices) {
@@ -412,32 +421,86 @@ impl App {
             to,
             offset: self.record_offset_ms / 1000.0,
         };
-        let Some(output) = self.output.as_mut() else {
+        if self.output.is_none() {
             self.status = "No audio output device".into();
             return;
-        };
-        match Recorder::start(&self.devices, output, punch) {
-            Ok(recorder) => {
-                output.transport.seek(at);
-                output.transport.play_after(count);
-                self.idle_position = at;
-                self.status = format!(
-                    "Recording from {} · {} Hz",
-                    recorder.device_name, recorder.sample_rate
-                );
-                self.recording = Some(Recording { recorder, track });
-                self.selected_track = Some(track);
-            }
-            Err(e) => self.status = format!("Couldn't record: {e:#}"),
         }
+        if self.input.is_none() {
+            self.input_failed = false;
+            self.open_input();
+        }
+        let (Some(input), Some(output)) = (&mut self.input, &mut self.output) else {
+            return;
+        };
+        input.record(output, punch);
+        output.transport.seek(at);
+        output.transport.play_after(count);
+        self.idle_position = at;
+        self.status = format!("Recording from {} · {} Hz", input.device_name, input.sample_rate);
+        self.recording = Some(Recording { track });
+        self.selected_track = Some(track);
+    }
+
+    /// Whether the input should be open: while recording, or while an audio track is armed.
+    fn wants_input(&self) -> bool {
+        self.recording.is_some()
+            || self
+                .session
+                .project
+                .tracks
+                .iter()
+                .any(|t| t.armed && t.kind == TrackKind::Audio && t.frozen.is_none())
+    }
+
+    /// Opens or closes the input as the armed tracks change.
+    fn sync_input(&mut self) {
+        if !self.wants_input() {
+            self.close_input();
+        } else if self.input.is_none() && !self.input_failed {
+            self.open_input();
+        }
+    }
+
+    fn open_input(&mut self) {
+        let Some(output) = self.output.as_mut() else {
+            return;
+        };
+        match Input::open(&self.devices, output) {
+            Ok(input) => {
+                if !input.monitors && self.session.project.monitored_track().is_some() {
+                    self.status = format!(
+                        "The input runs at {} Hz and the output at {} Hz, so it can't be monitored",
+                        input.sample_rate, output.sample_rate
+                    );
+                }
+                self.input = Some(input);
+            }
+            Err(e) => {
+                self.status = format!("Couldn't open the audio input: {e:#}");
+                self.input_failed = true;
+            }
+        }
+    }
+
+    pub(crate) fn close_input(&mut self) {
+        if let Some(input) = self.input.take() {
+            input.close(self.output.as_mut());
+        }
+        self.input_failed = false;
+        self.input_meter = 0.0;
+    }
+
+    /// Whether the input is open, so its level can be shown.
+    pub(crate) fn input_open(&self) -> bool {
+        self.input.is_some()
     }
 
     fn finish_recording(&mut self) {
         let Some(rec) = self.recording.take() else { return };
-        let Some(output) = self.output.as_mut() else {
+        let (Some(input), Some(output)) = (&mut self.input, &mut self.output) else {
             return;
         };
-        let takes = rec.recorder.finish(output);
+        let takes = input.finish(output);
         if takes.is_empty() {
             self.status = "Nothing was recorded".into();
             return;
@@ -460,7 +523,7 @@ impl App {
     /// The take being recorded: its track, start beat and length in beats.
     pub(crate) fn recording_span(&self) -> Option<(Id, f64, f64)> {
         let r = self.recording.as_ref()?;
-        let (start, secs) = r.recorder.current()?;
+        let (start, secs) = self.input.as_ref()?.current()?;
         let p = &self.session.project;
         let beat = p.secs_to_beats(start);
         Some((r.track, beat, p.secs_to_beats(start + secs) - beat))
@@ -1827,6 +1890,10 @@ impl App {
             v[1] *= DECAY;
         }
         self.master_meter = self.master_meter.map(|v| v * DECAY);
+        self.input_meter *= DECAY;
+        if let Some(input) = &self.input {
+            self.input_meter = self.input_meter.max(input.level());
+        }
         if let Some(o) = &self.output {
             let (tracks, master) = o.meters.take();
             for (id, peak) in tracks {
@@ -1864,8 +1931,9 @@ impl eframe::App for App {
             }
         }
         recovery::tick(self, ctx);
-        if let (Some(rec), Some(output)) = (&mut self.recording, &mut self.output) {
-            rec.recorder.drain(output);
+        self.sync_input();
+        if let (Some(input), Some(output)) = (&mut self.input, &mut self.output) {
+            input.drain(output);
         }
         self.receive_loads();
         update::poll(self, ctx);
@@ -1948,6 +2016,9 @@ impl eframe::App for App {
         }
         if self.is_playing() || self.loading > 0 {
             ctx.request_repaint();
+        } else if self.input.is_some() {
+            // The input's level moves whether or not anything plays.
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
         } else if self.master_meter[0] > 0.001 || self.master_meter[1] > 0.001 {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }

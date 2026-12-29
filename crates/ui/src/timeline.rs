@@ -1396,6 +1396,13 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
         button(ui, &mut track.solo, "S", theme::SOLO, "Solo");
         if track.kind == TrackKind::Audio {
             button(ui, &mut track.armed, "R", theme::RECORD, "Arm for recording");
+            button(
+                ui,
+                &mut track.monitor,
+                "I",
+                theme::ACCENT,
+                "Monitor the input: hear it through the track while it is armed",
+            );
         }
         if any_solo && !track.solo || track.mute {
             painter.text(
