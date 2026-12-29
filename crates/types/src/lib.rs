@@ -906,10 +906,97 @@ pub struct AudioClip {
     /// Seconds of the source the clip plays.
     pub length: f64,
     pub gain_db: f32,
+    /// Seconds on the timeline, as are `fade_out` and the clip's place.
     pub fade_in: f64,
     pub fade_out: f64,
     #[serde(default)]
     pub fade_curve: FadeCurve,
+    /// Seconds on the timeline for each second of the source: 2 plays it at half speed, keeping
+    /// its pitch. Ignored while the clip follows the tempo.
+    #[serde(
+        default = "AudioClip::unstretched",
+        skip_serializing_if = "AudioClip::is_unstretched"
+    )]
+    pub stretch: f64,
+    /// Semitones to shift the pitch by, without changing the speed; cents are the fraction.
+    #[serde(default, skip_serializing_if = "AudioClip::is_unshifted")]
+    pub pitch: f64,
+    /// The tempo the source was played at, when the clip follows the song's: it is stretched to
+    /// the tempo where it starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_bpm: Option<f64>,
+}
+
+impl AudioClip {
+    pub const MIN_STRETCH: f64 = 0.25;
+    pub const MAX_STRETCH: f64 = 4.0;
+    pub const MAX_PITCH: f64 = 24.0;
+
+    /// The whole of a source `length` seconds long, as recorded.
+    pub fn new(source: Id, length: f64) -> Self {
+        Self {
+            source,
+            offset: 0.0,
+            length,
+            gain_db: 0.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            fade_curve: FadeCurve::default(),
+            stretch: 1.0,
+            pitch: 0.0,
+            source_bpm: None,
+        }
+    }
+
+    fn unstretched() -> f64 {
+        1.0
+    }
+
+    fn is_unstretched(stretch: &f64) -> bool {
+        *stretch == 1.0
+    }
+
+    fn is_unshifted(pitch: &f64) -> bool {
+        *pitch == 0.0
+    }
+
+    /// The stretch where the song plays at `bpm`: from the source's tempo when the clip follows
+    /// the song's.
+    pub fn stretch_at(&self, bpm: f64) -> f64 {
+        let stretch = match self.source_bpm {
+            Some(source) if source > 0.0 && bpm > 0.0 => source / bpm,
+            _ => self.stretch,
+        };
+        stretch.clamp(Self::MIN_STRETCH, Self::MAX_STRETCH)
+    }
+
+    /// How long the clip plays where the song plays at `bpm`, in seconds.
+    pub fn duration(&self, bpm: f64) -> f64 {
+        self.length * self.stretch_at(bpm)
+    }
+
+    /// How much faster the source's waves play: 2 for an octave up.
+    pub fn pitch_ratio(&self) -> f64 {
+        2f64.powf(self.pitch / 12.0)
+    }
+
+    /// Whether the clip plays other than as recorded where the song plays at `bpm`.
+    pub fn is_altered(&self, bpm: f64) -> bool {
+        (self.stretch_at(bpm) - 1.0).abs() > 1e-9 || self.pitch != 0.0
+    }
+}
+
+/// The tempo a loop `secs` long was most likely played at: the one, between 70 and 180 BPM, that
+/// makes it a whole number of bars of `beats_per_bar` (preferring 1, 2, 4, 8 or 16 bars), if any.
+pub fn guess_bpm(secs: f64, beats_per_bar: u32) -> Option<f64> {
+    if secs <= 0.0 {
+        return None;
+    }
+    let bar = beats_per_bar.max(1) as f64;
+    [1.0, 2.0, 4.0, 8.0, 16.0, 3.0, 6.0, 12.0]
+        .into_iter()
+        .map(|bars| bars * bar * 60.0 / secs)
+        .find(|bpm| (70.0..=180.0).contains(bpm))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -944,7 +1031,10 @@ impl Clip {
     /// The beat the clip ends on.
     pub fn end(&self, tempo: &Tempo) -> f64 {
         match &self.kind {
-            ClipKind::Audio(a) => tempo.secs_to_beats(tempo.beats_to_secs(self.start) + a.length),
+            ClipKind::Audio(a) => {
+                let duration = a.duration(tempo.bpm_at(self.start));
+                tempo.secs_to_beats(tempo.beats_to_secs(self.start) + duration)
+            }
             ClipKind::Midi(m) => self.start + m.length,
         }
     }
@@ -1714,7 +1804,10 @@ impl Project {
     /// The beat clip `clip` ends on.
     pub fn clip_end(&self, clip: &Clip) -> f64 {
         match &clip.kind {
-            ClipKind::Audio(a) => self.secs_to_beats(self.beats_to_secs(clip.start) + a.length),
+            ClipKind::Audio(a) => {
+                let duration = a.duration(self.bpm_at(clip.start));
+                self.secs_to_beats(self.beats_to_secs(clip.start) + duration)
+            }
             ClipKind::Midi(m) => clip.start + m.length,
         }
     }
@@ -2232,19 +2325,56 @@ mod tests {
     }
 
     #[test]
+    fn stretched_clips_last_longer_or_follow_the_tempo() {
+        let mut clip = Clip {
+            id: 1,
+            name: "loop".into(),
+            start: 0.0,
+            kind: ClipKind::Audio(AudioClip::new(1, 2.0)),
+        };
+        let tempo = Tempo::steady(120.0);
+        let ClipKind::Audio(a) = &mut clip.kind else {
+            unreachable!()
+        };
+        a.stretch = 1.5;
+        assert!(a.is_altered(120.0));
+        assert_eq!(clip.end(&tempo), 6.0);
+        // A loop played at 100 BPM, in a song at 120: a sixth shorter, and as many beats at any
+        // tempo.
+        let ClipKind::Audio(a) = &mut clip.kind else {
+            unreachable!()
+        };
+        a.source_bpm = Some(100.0);
+        assert!((clip.end(&tempo) - 10.0 / 3.0).abs() < 1e-9);
+        assert!((clip.end(&Tempo::steady(90.0)) - 10.0 / 3.0).abs() < 1e-9);
+        let ClipKind::Audio(a) = &mut clip.kind else {
+            unreachable!()
+        };
+        a.source_bpm = Some(1.0);
+        assert_eq!(a.stretch_at(120.0), AudioClip::MIN_STRETCH);
+        a.source_bpm = None;
+        a.stretch = 1.0;
+        a.pitch = -0.5;
+        assert!(a.is_altered(120.0));
+        assert!((a.pitch_ratio() - 2f64.powf(-0.5 / 12.0)).abs() < 1e-12);
+
+        // Two seconds is a bar of 4/4 at 120 BPM; eight is four bars; a second is 2 bars at 240,
+        // too fast, so 1 bar of 3/4 at 180.
+        assert_eq!(guess_bpm(2.0, 4), Some(120.0));
+        assert_eq!(guess_bpm(8.0, 4), Some(120.0));
+        assert_eq!(guess_bpm(1.0, 3), Some(180.0));
+        assert_eq!(guess_bpm(0.0, 4), None);
+    }
+
+    #[test]
     fn clip_lengths_follow_the_tempo() {
         let clip = Clip {
             id: 1,
             name: "a".into(),
             start: 4.0,
             kind: ClipKind::Audio(AudioClip {
-                source: 1,
-                offset: 0.0,
-                length: 2.0,
-                gain_db: 0.0,
-                fade_in: 0.0,
-                fade_out: 0.0,
                 fade_curve: FadeCurve::Linear,
+                ..AudioClip::new(1, 2.0)
             }),
         };
         assert_eq!(clip.length_beats(&Tempo::steady(120.0)), 4.0);
