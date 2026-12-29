@@ -16,6 +16,7 @@ mod plugins;
 mod recovery;
 mod selection;
 mod steps;
+mod takes;
 mod theme;
 mod timeline;
 mod transport;
@@ -191,6 +192,8 @@ pub struct App {
     pub(crate) snap_guide: Option<f64>,
     pub(crate) drag: Option<timeline::Drag>,
     pub(crate) automation_drag: Option<automation::PointDrag>,
+    /// A drag across a take lane, choosing where the take plays.
+    pub(crate) take_drag: Option<takes::TakeDrag>,
     tap: audio3ditor_core::tap::TapTempo,
     /// The beat and the marker, if any, under the ruler's open context menu.
     /// While the ruler's menu is open: the beat it was opened on, and the marker and the tempo
@@ -311,6 +314,7 @@ impl App {
             snap_guide: None,
             drag: None,
             automation_drag: None,
+            take_drag: None,
             note_drag: None,
             bottom: BottomTab::Mixer,
             show_bottom: true,
@@ -730,7 +734,7 @@ impl App {
             trf!("Recorded onto {count} tracks", count = rec.tracks.len())
         } else if count > 1 {
             trf!(
-                "{count} takes recorded: the last on the track, the others on muted tracks below it",
+                "{count} takes recorded: the last plays; drag across a take lane to use another there",
                 count = count
             )
         } else {

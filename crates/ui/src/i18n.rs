@@ -136,6 +136,15 @@ macro_rules! trf {
 
 /// The Japanese for each English text on screen.
 const JA: &[(&str, &str)] = &[
+    (
+        "{count} takes recorded: the last plays; drag across a take lane to use another there",
+        "{count} テイクを録音しました。最後のテイクが鳴ります。テイクレーンをドラッグすると、その範囲を別のテイクに切り替えられます",
+    ),
+    ("Flatten", "確定"),
+    (
+        "Keep the track's clips as they are and remove the take lanes",
+        "トラックのクリップをそのまま残し、テイクレーンを取り除きます",
+    ),
     ("New Folder", "新規フォルダ"),
     ("Move to New Folder", "新しいフォルダに入れる"),
     ("Move to Folder", "フォルダに入れる"),
@@ -561,10 +570,6 @@ const JA: &[(&str, &str)] = &[
     ("Recorded 1 note", "1 個のノートを録音しました"),
     ("Recorded {n} notes", "{n} 個のノートを録音しました"),
     ("Nothing was recorded", "何も録音されませんでした"),
-    (
-        "{count} takes recorded: the last on the track, the others on muted tracks below it",
-        "{count} テイクを録音しました。最後のテイクはトラックに、ほかはその下のミュートしたトラックに入っています",
-    ),
     ("Recording added", "録音を追加しました"),
     (
         "Bounced the track in place",

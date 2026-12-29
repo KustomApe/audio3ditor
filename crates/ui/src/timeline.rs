@@ -12,7 +12,7 @@ use egui::{
     pos2, vec2,
 };
 
-use crate::{App, BottomTab, automation, theme, waveform, widgets};
+use crate::{App, BottomTab, automation, takes, theme, waveform, widgets};
 
 const HEADER_W: f32 = 226.0;
 const RULER_H: f32 = 54.0;
@@ -84,29 +84,34 @@ pub(crate) struct Geometry {
     tops: Vec<f32>,
     /// The height of each track's open automation lanes.
     automation: Vec<f32>,
+    /// The height of each track's take lanes, between its clips and its automation.
+    takes: Vec<f32>,
 }
 
 /// Where each track of `app`'s project begins on the timeline, and where the last one ends, and
 /// how tall each one's automation lanes are.
-fn track_tops(app: &App) -> (Vec<f32>, Vec<f32>) {
+fn track_tops(app: &App) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let h = app.view.track_height;
     let p = &app.session.project;
     let mut tops = vec![0.0];
     let mut automation = Vec::new();
+    let mut takes = Vec::new();
     for t in &p.tracks {
         // A track folded away in its folder takes no room.
-        let (height, lanes) = if p.hidden(t) {
-            (0.0, 0.0)
+        let (height, lanes, comp) = if p.hidden(t) {
+            (0.0, 0.0, 0.0)
         } else {
             (
                 h * t.height,
                 automation::shown(t).count() as f32 * automation::LANE_H,
+                takes::height(t),
             )
         };
-        tops.push(tops[tops.len() - 1] + height + lanes);
+        tops.push(tops[tops.len() - 1] + height + lanes + comp);
         automation.push(lanes);
+        takes.push(comp);
     }
-    (tops, automation)
+    (tops, automation, takes)
 }
 
 impl Geometry {
@@ -124,11 +129,19 @@ impl Geometry {
         self.lanes.top() - self.scroll_y + self.tops.last().copied().unwrap_or(0.0)
     }
 
-    /// Where track `i`'s automation lanes are: under its clips, to the bottom of the track.
-    pub(crate) fn automation_area(&self, i: usize) -> Rect {
+    /// Where track `i`'s take lanes are: just under its clips.
+    pub(crate) fn takes_area(&self, i: usize) -> Rect {
         let lane = self.lane(i);
-        let h = self.automation.get(i).copied().unwrap_or(0.0);
+        let h = self.takes.get(i).copied().unwrap_or(0.0);
         Rect::from_min_max(lane.left_bottom(), pos2(lane.right(), lane.bottom() + h))
+    }
+
+    /// Where track `i`'s automation lanes are: under its take lanes, to the bottom of the track.
+    pub(crate) fn automation_area(&self, i: usize) -> Rect {
+        let top = self.takes_area(i).bottom();
+        let h = self.automation.get(i).copied().unwrap_or(0.0);
+        let lane = self.lane(i);
+        Rect::from_min_max(pos2(lane.left(), top), pos2(lane.right(), top + h))
     }
 
     /// The lane of track `i`'s clips. Tracks added since the heights were measured get the usual
@@ -138,7 +151,9 @@ impl Geometry {
         let (top, bottom) = if i < known {
             (
                 self.tops[i],
-                self.tops[i + 1] - self.automation.get(i).copied().unwrap_or(0.0),
+                self.tops[i + 1]
+                    - self.automation.get(i).copied().unwrap_or(0.0)
+                    - self.takes.get(i).copied().unwrap_or(0.0),
             )
         } else {
             let top = self.tops[known] + (i - known) as f32 * self.track_h;
@@ -244,33 +259,39 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         track_h: app.view.track_height,
         tops: Vec::new(),
         automation: Vec::new(),
+        takes: Vec::new(),
     };
-    let (tops, automation) = track_tops(app);
+    let (tops, automation, take_lanes) = track_tops(app);
     let geo = Geometry {
         tops,
         automation,
+        takes: take_lanes,
         ..geo
     };
 
     scroll_and_zoom(app, ui, &geo, full);
     lane_input(app, ui, &geo);
     automation::input(app, ui, &geo);
+    takes::input(app, ui, &geo);
     ruler_input(app, ui, &geo);
 
-    let (tops, automation) = track_tops(app);
+    let (tops, automation, take_lanes) = track_tops(app);
     let geo = Geometry {
         ppb: app.view.px_per_beat,
         scroll_beats: app.view.scroll_beats,
         scroll_y: app.view.scroll_y,
         tops,
         automation,
+        takes: take_lanes,
         ..geo
     };
     draw_lanes(app, ui, &geo);
+    takes::draw(app, ui, &geo);
     automation::draw(app, ui, &geo);
     draw_marker_lines(app, ui, &geo);
     draw_ruler(app, ui, &geo);
     headers(app, ui, &geo);
+    takes::headers(app, ui, &geo);
     automation::headers(app, ui, &geo);
     corner(
         app,
@@ -1847,6 +1868,7 @@ mod tests {
             // Heights 50, 100 and 25.
             tops: vec![0.0, 50.0, 150.0, 175.0],
             automation: Vec::new(),
+            takes: Vec::new(),
         };
         assert_eq!((geo.lane(1).top(), geo.lane(1).height()), (130.0, 100.0));
         // A track added since: the usual height after the last.
