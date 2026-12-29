@@ -10,6 +10,7 @@ pub mod loudness;
 pub mod spectrum;
 pub mod stretch;
 pub mod synth;
+pub mod tempo;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
