@@ -136,6 +136,21 @@ macro_rules! trf {
 
 /// The Japanese for each English text on screen.
 const JA: &[(&str, &str)] = &[
+    ("Detect Tempo", "テンポを検出"),
+    (
+        "Find the tempo the clip was played at from its beats, follow the song's tempo from it and put its first beat on the nearest bar line",
+        "クリップの拍から演奏時のテンポを見つけ、それを元に曲のテンポに追従させ、最初の拍をいちばん近い小節線に合わせます",
+    ),
+    ("Set Song Tempo", "曲のテンポにする"),
+    (
+        "Give the song the tempo found in the clip, and put its first beat on the nearest bar line",
+        "クリップで見つけたテンポを曲のテンポにし、最初の拍をいちばん近い小節線に合わせます",
+    ),
+    ("Found {bpm} BPM", "{bpm} BPM を検出しました"),
+    (
+        "No steady beat found in the clip",
+        "クリップに一定の拍が見つかりませんでした",
+    ),
     ("Pitch Bend", "ピッチベンド"),
     ("Modulation", "モジュレーション"),
     ("Sustain Pedal", "サステインペダル"),

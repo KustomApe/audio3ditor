@@ -467,6 +467,20 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
             {
                 action = Some(if follow { 4 } else { 5 });
             }
+            if ui
+                .button(tr("Detect Tempo"))
+                .on_hover_text(tr("Find the tempo the clip was played at from its beats, follow the song's tempo from it and put its first beat on the nearest bar line"))
+                .clicked()
+            {
+                action = Some(6);
+            }
+            if ui
+                .button(tr("Set Song Tempo"))
+                .on_hover_text(tr("Give the song the tempo found in the clip, and put its first beat on the nearest bar line"))
+                .clicked()
+            {
+                action = Some(7);
+            }
             if let Some(source) = &mut a.source_bpm {
                 ui.add(
                     egui::DragValue::new(source)
@@ -517,9 +531,12 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
         }
         Some(4) => {
             let p = &app.session.project;
+            // The tempo found in its beats, else the one that makes it whole bars, else as it plays.
+            let detected = edit::detect_tempo(p, id).map(|t| t.bpm);
             let source = p.clip(id).and_then(|c| match &c.kind {
                 ClipKind::Audio(a) => Some(
-                    guess_bpm(a.length, p.beats_per_bar_at(c.start))
+                    detected
+                        .or(guess_bpm(a.length, p.beats_per_bar_at(c.start)))
                         .unwrap_or(p.bpm_at(c.start) * a.stretch_at(p.bpm_at(c.start))),
                 ),
                 ClipKind::Midi(_) => None,
@@ -527,6 +544,18 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
             edit::follow_tempo(&mut app.session.project, id, source);
         }
         Some(5) => edit::follow_tempo(&mut app.session.project, id, None),
+        Some(n @ (6 | 7)) => {
+            let project = &mut app.session.project;
+            let found = if n == 6 {
+                edit::follow_detected_tempo(project, id)
+            } else {
+                edit::match_song_tempo(project, id)
+            };
+            app.status = match found {
+                Some(bpm) => trf!("Found {bpm} BPM", bpm = format!("{bpm:.1}")),
+                None => tr("No steady beat found in the clip").into(),
+            };
+        }
         _ => {}
     }
     let p = &app.session.project;

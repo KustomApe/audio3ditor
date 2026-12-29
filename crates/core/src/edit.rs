@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use audio3ditor_dsp::tempo::{self, TempoEstimate};
 use audio3ditor_types::{
     AudioClip, AudioData, AutomationLane, AutomationParam, AutomationPoint, Clip, ClipKind, ControlPoint,
     Controller, Controls, EffectKind, GainPoint, Id, LoopRegion, MAX_BPM, MIN_BPM, Marker, MidiClip, Note,
@@ -1010,6 +1011,60 @@ pub fn follow_tempo(project: &mut Project, clip: Id, source_bpm: Option<f64>) {
             a.stretch = a.stretch_at(bpm);
             a.source_bpm = None;
         }
+    }
+}
+
+/// The tempo audio clip `clip` was played at, and when its first beat comes in seconds of the
+/// clip as its source plays (before any stretch), from its sound; none when it keeps no beat.
+pub fn detect_tempo(project: &Project, clip: Id) -> Option<TempoEstimate> {
+    let ClipKind::Audio(a) = &project.clip(clip)?.kind else {
+        return None;
+    };
+    let data = &project.sources.get(&a.source)?.data;
+    tempo::estimate(&data.channels, data.sample_rate, a.offset, a.length)
+}
+
+/// Makes audio clip `clip` follow the song's tempo from the tempo detected in it, and moves it so
+/// its first beat falls on the nearest bar line. Returns the tempo, none when it keeps no beat.
+pub fn follow_detected_tempo(project: &mut Project, clip: Id) -> Option<f64> {
+    let found = detect_tempo(project, clip)?;
+    follow_tempo(project, clip, Some(found.bpm));
+    line_up_first_beat(project, clip, found.first_beat);
+    Some(found.bpm)
+}
+
+/// Sets the song's tempo where audio clip `clip` starts (the whole song's when it has no tempo
+/// changes before it) to the tempo detected in the clip, which then plays unstretched and
+/// follows it, its first beat on the nearest bar line. Returns the tempo.
+pub fn match_song_tempo(project: &mut Project, clip: Id) -> Option<f64> {
+    let found = detect_tempo(project, clip)?;
+    let start = project.clip(clip)?.start;
+    let at = project
+        .tempo_changes
+        .iter()
+        .rev()
+        .find(|c| c.beat <= start + 1e-9)
+        .map_or(0.0, |c| c.beat);
+    project.set_tempo(at, found.bpm);
+    follow_tempo(project, clip, Some(found.bpm));
+    line_up_first_beat(project, clip, found.first_beat);
+    Some(found.bpm)
+}
+
+/// Moves audio clip `clip` so that `first_beat` seconds of it as its source plays falls on the
+/// nearest bar line, the next one when that would start it before the song.
+fn line_up_first_beat(project: &mut Project, clip: Id, first_beat: f64) {
+    let Some(c) = project.clip(clip) else { return };
+    let ClipKind::Audio(a) = &c.kind else { return };
+    let stretch = a.stretch_at(project.bpm_at(c.start));
+    let beat = project.secs_to_beats(project.beats_to_secs(c.start) + first_beat * stretch);
+    let mut bar = project.nearest_bar_line(beat);
+    if c.start + bar - beat < 0.0 {
+        bar = project.bar_at(beat).end();
+    }
+    let start = (c.start + bar - beat).max(0.0);
+    if let Some(c) = project.clip_mut(clip) {
+        c.start = start;
     }
 }
 
@@ -2487,6 +2542,55 @@ mod tests {
             panic!()
         };
         assert_eq!(r.controls.modulation, [point(2.0, 0.0)]);
+    }
+
+    #[test]
+    fn follows_and_takes_on_the_tempo_detected_in_a_clip() {
+        // Clicks on the beats of 100 BPM from 0.2 s, at 48 kHz, in a song at 120 BPM.
+        let rate = 48_000;
+        let beat = 0.6;
+        let mut clicks = vec![0.0f32; (rate as f64 * (0.2 + 32.0 * beat)) as usize];
+        for k in 0..32 {
+            let at = ((0.2 + k as f64 * beat) * rate as f64) as usize;
+            for i in 0..600 {
+                let decay = (-(i as f32) / 80.0).exp();
+                clicks[at + i] = if i % 2 == 0 { decay } else { -decay } * 0.8;
+            }
+        }
+        let mut p = Project::default();
+        let track = p.add_track(TrackKind::Audio);
+        let source = add_source(
+            &mut p,
+            "clicks",
+            AudioData {
+                sample_rate: rate,
+                channels: vec![clicks],
+            },
+        );
+        let clip = add_audio_clip(&mut p, track, source, 5.0).unwrap();
+        let found = detect_tempo(&p, clip).unwrap();
+        assert!((found.bpm - 100.0).abs() < 1.0, "{}", found.bpm);
+
+        // Following the song's 120 BPM, the first beat lands on a bar line.
+        let bpm = follow_detected_tempo(&mut p, clip).unwrap();
+        let c = p.clip(clip).unwrap();
+        let ClipKind::Audio(a) = &c.kind else {
+            unreachable!()
+        };
+        assert_eq!(a.source_bpm, Some(bpm));
+        let first = p.secs_to_beats(p.beats_to_secs(c.start) + found.first_beat * a.stretch_at(120.0));
+        assert!(
+            (first - first.round()).abs() < 0.05 && first.round() as i64 % 4 == 0,
+            "{first}"
+        );
+
+        // Or the song takes on the clip's tempo, and the clip plays as recorded.
+        match_song_tempo(&mut p, clip).unwrap();
+        assert_eq!(p.bpm, bpm);
+        let ClipKind::Audio(a) = &p.clip(clip).unwrap().kind else {
+            unreachable!()
+        };
+        assert!((a.stretch_at(p.bpm) - 1.0).abs() < 1e-9);
     }
 
     #[test]
