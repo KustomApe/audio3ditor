@@ -181,7 +181,24 @@ pub struct Engine {
     keys: Vec<(Id, Vec<f32>, Vec<f32>)>,
     peaks: Vec<(Id, [f32; 2])>,
     limit: bool,
+    /// Notes played live, as from a MIDI keyboard, until they have died away.
+    notes: Vec<LiveNote>,
 }
+
+/// A key pressed on `track`, `age` seconds ago; `gate` is how long it was held, or infinite while
+/// it still is.
+#[derive(Debug, Clone, Copy)]
+struct LiveNote {
+    track: Id,
+    pitch: u8,
+    velocity: f64,
+    age: f64,
+    gate: f64,
+    seed: u64,
+}
+
+/// At most this many live notes sound at once; another takes the place of the oldest.
+const MAX_LIVE_NOTES: usize = 64;
 
 impl Engine {
     pub fn new(sample_rate: u32) -> Self {
@@ -201,7 +218,39 @@ impl Engine {
             keys: Vec::new(),
             peaks: Vec::new(),
             limit: true,
+            notes: Vec::with_capacity(MAX_LIVE_NOTES),
         }
+    }
+
+    /// Starts `pitch` on `track`'s instrument, as a key pressed now.
+    pub fn note_on(&mut self, track: Id, pitch: u8, velocity: u8) {
+        self.note_off(pitch);
+        if self.notes.len() >= MAX_LIVE_NOTES {
+            self.notes.remove(0);
+        }
+        let seed = self.notes.len() as u64 ^ ((pitch as u64) << 56) ^ 0x9e37_79b9;
+        self.notes.push(LiveNote {
+            track,
+            pitch,
+            velocity: velocity as f64 / 127.0,
+            age: 0.0,
+            gate: f64::INFINITY,
+            seed,
+        });
+    }
+
+    /// Lets go of `pitch`, on whichever track it was played.
+    pub fn note_off(&mut self, pitch: u8) {
+        for note in &mut self.notes {
+            if note.pitch == pitch && note.gate.is_infinite() {
+                note.gate = note.age;
+            }
+        }
+    }
+
+    /// Whether any live note still sounds.
+    pub fn has_live_notes(&self) -> bool {
+        !self.notes.is_empty()
     }
 
     /// Whether the master output is clamped to ±1 (the default). Offline export turns this off so
@@ -238,10 +287,12 @@ impl Engine {
         out_r: &mut [f32],
         meters: Option<&Meters>,
     ) {
-        self.render_live(project, start, out_l, out_r, meters, None);
+        self.render_live(project, start, out_l, out_r, meters, true, None);
     }
 
-    /// Renders like [`Engine::render`], with `live` input played through its track.
+    /// Renders like [`Engine::render`], with `live` input played through its track and the live
+    /// notes through theirs. When not `playing`, only those sound.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_live(
         &mut self,
         project: &Project,
@@ -249,6 +300,7 @@ impl Engine {
         out_l: &mut [f32],
         out_r: &mut [f32],
         meters: Option<&Meters>,
+        playing: bool,
         live: Option<Live>,
     ) {
         let frames = out_l.len().min(out_r.len());
@@ -261,7 +313,7 @@ impl Engine {
                 r: &v.r[done..done + n],
                 ..v
             });
-            self.render_block(project, t0, n, meters, live);
+            self.render_block(project, t0, n, meters, playing, live);
             out_l[done..done + n].copy_from_slice(&self.mix_l[..n]);
             out_r[done..done + n].copy_from_slice(&self.mix_r[..n]);
             done += n;
@@ -274,10 +326,9 @@ impl Engine {
         t0: f64,
         n: usize,
         meters: Option<&Meters>,
+        playing: bool,
         live: Option<Live>,
     ) {
-        // Stopped, only the live input sounds.
-        let playing = live.is_none_or(|v| v.playing);
         let sr = self.sample_rate;
         let srf = sr as f32;
         self.mix_l[..n].fill(0.0);
@@ -334,9 +385,10 @@ impl Engine {
             } else {
                 if playing {
                     render_clips(project, track, t0, sr, l, r);
-                    if track.kind == TrackKind::Instrument {
-                        instrument_post(track, state, srf, l, r);
-                    }
+                }
+                if track.kind == TrackKind::Instrument {
+                    render_live_notes(track, &self.notes, sr, l, r);
+                    instrument_post(track, state, srf, l, r);
                 }
                 if let Some(v) = live.filter(|v| v.track == track.id) {
                     for i in 0..n {
@@ -456,6 +508,15 @@ impl Engine {
                 watch.map(|_| &self.watched[..n]),
             );
         }
+        // Live notes go on whether or not their track is heard, and stop once they have died away.
+        for note in &mut self.notes {
+            note.age += n as f64 / sr;
+        }
+        self.notes.retain(|note| {
+            project
+                .track(note.track)
+                .is_some_and(|t| note.age < live_note_end(t, note))
+        });
     }
 }
 
@@ -884,8 +945,63 @@ pub struct Live<'a> {
     pub track: Id,
     pub l: &'a [f32],
     pub r: &'a [f32],
-    /// Whether the song plays too; stopped, only the input sounds.
-    pub playing: bool,
+}
+
+/// When a live note on `track` has died away, in seconds after it was pressed.
+fn live_note_end(track: &Track, note: &LiveNote) -> f64 {
+    match track.plugin.as_ref().map(|p| &p.engine) {
+        None => note.gate + track.synth.release.max(0.001) as f64,
+        Some(PluginEngine::Guitar(g)) => note.gate + guitar::release(g),
+        Some(PluginEngine::Drums(kit)) => kit.pad(note.pitch).map_or(0.0, |p| drums::length(&p.sound)),
+    }
+}
+
+/// Adds the live notes played on `track` to its block, each from where it has got to.
+fn render_live_notes(track: &Track, notes: &[LiveNote], sr: f64, l: &mut [f32], r: &mut [f32]) {
+    let n = l.len();
+    for note in notes.iter().filter(|v| v.track == track.id) {
+        let k = (((live_note_end(track, note) - note.age) * sr).ceil().max(0.0) as usize).min(n);
+        match track.plugin.as_ref().map(|p| &p.engine) {
+            None => {
+                let synth = &track.synth;
+                let level = db_to_gain(synth.gain_db) as f64;
+                synth::render_voice(
+                    synth,
+                    note.pitch,
+                    note.velocity,
+                    note.gate,
+                    sr,
+                    note.age,
+                    level,
+                    &mut l[..k],
+                    &mut r[..k],
+                );
+            }
+            Some(PluginEngine::Guitar(g)) => {
+                for i in 0..k {
+                    let t = note.age + i as f64 / sr;
+                    let v = guitar::voice(g, note.pitch, note.velocity, t, note.gate, sr) as f32;
+                    l[i] += v;
+                    r[i] += v;
+                }
+            }
+            Some(PluginEngine::Drums(kit)) => {
+                let Some(pad) = kit.pad(note.pitch) else { continue };
+                let gain = note.velocity * db_to_gain(pad.gain_db + kit.gain_db) as f64;
+                let pan = pad.pan.clamp(-1.0, 1.0) as f64;
+                let (gl, gr) = (gain * (1.0 - pan).min(1.0), gain * (1.0 + pan).min(1.0));
+                let hit = drums::Hit {
+                    velocity: note.velocity,
+                    seed: note.seed,
+                };
+                for i in 0..k {
+                    let (a, b) = drums::voice(&pad.sound, note.age + i as f64 / sr, sr, hit);
+                    l[i] += (a * gl) as f32;
+                    r[i] += (b * gr) as f32;
+                }
+            }
+        }
+    }
 }
 
 /// The clicks before a recording starts: `beats` beats of `beat_secs` seconds, the first of every
@@ -1082,16 +1198,18 @@ mod tests {
         let at = p.beats_to_secs(2.0) + 0.1;
         let input = vec![0.25f32; 256];
         let live = |track, playing| {
-            Some(Live {
-                track,
-                l: &input,
-                r: &input,
+            (
                 playing,
-            })
+                Some(Live {
+                    track,
+                    l: &input,
+                    r: &input,
+                }),
+            )
         };
-        let render = |e: &mut Engine, p: &Project, live: Option<Live>| {
+        let render = |e: &mut Engine, p: &Project, (playing, live): (bool, Option<Live>)| {
             let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
-            e.render_live(p, at, &mut l, &mut r, None, live);
+            e.render_live(p, at, &mut l, &mut r, None, playing, live);
             l[200]
         };
         let mut e = Engine::new(48_000);
@@ -1099,11 +1217,60 @@ mod tests {
         assert!((render(&mut e, &p, live(track, false)) - 0.25 * gain).abs() < 1e-4);
         // Playing, the clip too.
         assert!((render(&mut e, &p, live(track, true)) - 0.75 * gain).abs() < 1e-4);
-        assert!((render(&mut e, &p, None) - 0.5 * gain).abs() < 1e-4);
+        assert!((render(&mut e, &p, (true, None)) - 0.5 * gain).abs() < 1e-4);
         // Muted, or for another track, nothing.
         assert_eq!(render(&mut e, &p, live(track + 100, false)), 0.0);
         p.track_mut(track).unwrap().mute = true;
         assert_eq!(render(&mut e, &p, live(track, true)), 0.0);
+    }
+
+    #[test]
+    fn a_live_note_sounds_as_the_same_note_in_a_clip() {
+        let mut p = Project::default();
+        let track = p.add_track(TrackKind::Instrument);
+        p.track_mut(track).unwrap().synth.release = 0.2;
+        let mut clip = p.clone();
+        // One beat at 120 BPM: half a second.
+        let note = Note {
+            pitch: 60,
+            velocity: 100,
+            start: 0.0,
+            length: 1.0,
+        };
+        clip.track_mut(track).unwrap().clips.push(Clip {
+            id: 50,
+            name: "notes".into(),
+            start: 0.0,
+            kind: ClipKind::Midi(MidiClip {
+                length: 4.0,
+                notes: vec![note],
+            }),
+        });
+        let frames = 48_000;
+        let mut expected = (vec![0.0; frames], vec![0.0; frames]);
+        Engine::new(48_000).render(&clip, 0.0, &mut expected.0, &mut expected.1, None);
+
+        let mut e = Engine::new(48_000);
+        let (mut l, mut r) = (vec![0.0; frames], vec![0.0; frames]);
+        e.note_on(track, 60, 100);
+        for (k, (l, r)) in l.chunks_mut(480).zip(r.chunks_mut(480)).enumerate() {
+            if k == 50 {
+                e.note_off(60);
+            }
+            // Stopped: the song is silent, the note isn't.
+            e.render_live(&p, 3.0, l, r, None, false, None);
+        }
+        assert!(expected.0.iter().any(|&v| v.abs() > 0.01));
+        for i in 0..frames {
+            assert!(
+                (l[i] - expected.0[i]).abs() < 1e-5,
+                "frame {i}: {} vs {}",
+                l[i],
+                expected.0[i]
+            );
+        }
+        // Released for longer than its release, it has gone.
+        assert!(!e.has_live_notes());
     }
 
     fn project_with_tone() -> Project {

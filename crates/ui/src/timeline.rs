@@ -1394,8 +1394,8 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
         };
         button(ui, &mut track.mute, "M", theme::MUTE, "Mute");
         button(ui, &mut track.solo, "S", theme::SOLO, "Solo");
+        button(ui, &mut track.armed, "R", theme::RECORD, "Arm for recording");
         if track.kind == TrackKind::Audio {
-            button(ui, &mut track.armed, "R", theme::RECORD, "Arm for recording");
             button(
                 ui,
                 &mut track.monitor,

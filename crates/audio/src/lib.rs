@@ -10,12 +10,13 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use arc_swap::ArcSwap;
 use audio3ditor_dsp::{CountIn, Engine, Live, Meters, add_count_in};
-use audio3ditor_types::{AudioData, Project};
+use audio3ditor_types::{AudioData, Id, Project};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, SizedSample, StreamInstant};
 
@@ -259,6 +260,9 @@ pub struct Output {
     origin: Origin,
     segments: rtrb::Consumer<Segment>,
     monitors: rtrb::Producer<Option<Monitor>>,
+    /// Where MIDI inputs send the keys played, for the output to play them.
+    notes: Arc<Mutex<rtrb::Producer<NoteEvent>>>,
+    played: rtrb::Consumer<Played>,
     pub meters: Arc<Meters>,
     project: Arc<ArcSwap<Project>>,
     keep: VecDeque<Arc<Project>>,
@@ -288,6 +292,8 @@ impl Output {
         let origin = Origin::default();
         let (segments_in, segments) = rtrb::RingBuffer::new(SEGMENTS);
         let (monitors, monitors_out) = rtrb::RingBuffer::new(4);
+        let (notes, notes_out) = rtrb::RingBuffer::new(1024);
+        let (played_in, played) = rtrb::RingBuffer::new(4096);
         let ctx = Callback {
             engine: Engine::new(sample_rate),
             project: shared.clone(),
@@ -303,6 +309,8 @@ impl Output {
             pass: 0,
             monitor: None,
             monitors: monitors_out,
+            notes: notes_out,
+            played: played_in,
         };
         let stream_config = stream_config(&config, settings.buffer_frames);
         let buffer_frames = match stream_config.buffer_size {
@@ -323,6 +331,8 @@ impl Output {
             origin,
             segments,
             monitors,
+            notes: Arc::new(Mutex::new(notes)),
+            played,
             meters,
             project: shared,
             keep: VecDeque::from([snapshot]),
@@ -342,6 +352,15 @@ impl Output {
     pub fn set_monitor(&mut self, monitor: Option<Monitor>) {
         // The callback takes them a buffer at a time, so the box never stays full.
         let _ = self.monitors.push(monitor);
+    }
+
+    /// The keys played on MIDI inputs since the last call, while the song played.
+    pub fn played(&mut self) -> Vec<Played> {
+        let n = self.played.slots();
+        self.played
+            .read_chunk(n)
+            .map(|c| c.into_iter().collect())
+            .unwrap_or_default()
     }
 
     /// Forgets the stretches played so far, before a recording starts.
@@ -427,10 +446,17 @@ struct Callback {
     monitor: Option<Monitor>,
     /// A new [`Monitor`], or none to stop, from [`Output::set_monitor`].
     monitors: rtrb::Consumer<Option<Monitor>>,
+    notes: rtrb::Consumer<NoteEvent>,
+    played: rtrb::Producer<Played>,
 }
 
 impl Callback {
-    fn fill<T: SizedSample + cpal::FromSample<f32>>(&mut self, data: &mut [T], playback: StreamInstant) {
+    fn fill<T: SizedSample + cpal::FromSample<f32>>(
+        &mut self,
+        data: &mut [T],
+        time: cpal::OutputStreamTimestamp,
+    ) {
+        let playback = time.playback;
         let channels = self.channels.max(1);
         let frames = data.len() / channels;
         let t = &self.transport;
@@ -444,6 +470,29 @@ impl Callback {
         }
         let origin = *self.origin.get_or_init(|| playback);
         let at = nanos(&origin, &playback);
+        // Keys pressed since the last buffer sound from the start of this one.
+        let lead = playback
+            .duration_since(&time.callback)
+            .map_or(0.0, |d| d.as_secs_f64());
+        let now = Instant::now();
+        while let Ok(e) = self.notes.pop() {
+            if e.velocity > 0 {
+                self.engine.note_on(e.track, e.pitch, e.velocity);
+            } else {
+                self.engine.note_off(e.pitch);
+            }
+            if t.is_playing() {
+                // Where the song was heard when the key was pressed: this buffer plays `lead`
+                // after now, and the key has waited since it was pressed.
+                let waited = now.saturating_duration_since(e.at).as_secs_f64();
+                let count_left = f64::from_bits(t.count_left.load(Ordering::Relaxed));
+                let _ = self.played.push(Played {
+                    pitch: e.pitch,
+                    velocity: e.velocity,
+                    pos: t.position() - count_left - lead - waited,
+                });
+            }
+        }
         if self.l.len() < frames {
             for buf in [&mut self.l, &mut self.r, &mut self.in_l, &mut self.in_r] {
                 buf.resize(frames, 0.0);
@@ -458,21 +507,20 @@ impl Callback {
             }
             None => None,
         };
-        let live = |from: usize, n: usize, playing: bool| {
+        let live = |from: usize, n: usize| {
             live_track.map(|track| Live {
                 track,
                 l: &self.in_l[from..from + n],
                 r: &self.in_r[from..from + n],
-                playing,
             })
         };
         let sr = self.engine.sample_rate() as f64;
         let mut pos = t.position();
         if !t.is_playing() {
-            if live_track.is_some() {
+            if live_track.is_some() || self.engine.has_live_notes() {
                 let (l, r) = (&mut self.l[..frames], &mut self.r[..frames]);
                 self.engine
-                    .render_live(&project, pos, l, r, Some(&self.meters), live(0, frames, false));
+                    .render_live(&project, pos, l, r, Some(&self.meters), false, live(0, frames));
                 write(data, channels, &self.l, &self.r);
             } else {
                 data.fill(T::EQUILIBRIUM);
@@ -494,9 +542,9 @@ impl Callback {
             let count = t.count_in();
             let n = frames.min((count_left * sr).ceil() as usize);
             let (l, r) = (&mut self.l[..n], &mut self.r[..n]);
-            if live_track.is_some() {
+            if live_track.is_some() || self.engine.has_live_notes() {
                 self.engine
-                    .render_live(&project, pos, l, r, Some(&self.meters), live(0, n, false));
+                    .render_live(&project, pos, l, r, Some(&self.meters), false, live(0, n));
             } else {
                 l.fill(0.0);
                 r.fill(0.0);
@@ -521,7 +569,7 @@ impl Callback {
             }
             let (l, r) = (&mut self.l[done..done + n], &mut self.r[done..done + n]);
             self.engine
-                .render_live(&project, pos, l, r, Some(&self.meters), live(done, n, true));
+                .render_live(&project, pos, l, r, Some(&self.meters), true, live(done, n));
             segment(done, pos, n, self.pass);
             pos += n as f64 / sr;
             done += n;
@@ -562,7 +610,7 @@ fn build_output<T: SizedSample + cpal::FromSample<f32>>(
     device
         .build_output_stream(
             config,
-            move |data: &mut [T], info: &cpal::OutputCallbackInfo| ctx.fill(data, info.timestamp().playback),
+            move |data: &mut [T], info: &cpal::OutputCallbackInfo| ctx.fill(data, info.timestamp()),
             move |e| {
                 eprintln!("audio output error: {e}");
                 if matches!(e, cpal::StreamError::DeviceNotAvailable) {
@@ -572,6 +620,118 @@ fn build_output<T: SizedSample + cpal::FromSample<f32>>(
             None,
         )
         .context("couldn't open the audio output")
+}
+
+/// A key pressed (`velocity` above 0) or let go (0) on a MIDI input, to play on `track`.
+#[derive(Debug, Clone, Copy)]
+pub struct NoteEvent {
+    pub track: Id,
+    pub pitch: u8,
+    pub velocity: u8,
+    at: Instant,
+}
+
+/// A key pressed (or let go, `velocity` 0) while the song played, at `pos` seconds of the song as
+/// it was heard then.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Played {
+    pub pitch: u8,
+    pub velocity: u8,
+    pub pos: f64,
+}
+
+/// The note in a MIDI message: its pitch and velocity, 0 when the key is let go.
+pub fn parse_note(message: &[u8]) -> Option<(u8, u8)> {
+    match *message {
+        [status, pitch, velocity, ..] if status & 0xF0 == 0x90 => Some((pitch & 0x7F, velocity & 0x7F)),
+        [status, pitch, _, ..] if status & 0xF0 == 0x80 => Some((pitch & 0x7F, 0)),
+        _ => None,
+    }
+}
+
+/// The names of the MIDI inputs connected now.
+pub fn midi_port_names() -> Vec<String> {
+    let Ok(midi) = midir::MidiInput::new("Audio3ditor") else {
+        return Vec::new();
+    };
+    midi.ports()
+        .iter()
+        .filter_map(|p| midi.port_name(p).ok())
+        .collect()
+}
+
+/// No track to play MIDI on.
+const NO_TRACK: u64 = u64::MAX;
+
+/// The MIDI inputs being listened to, which play the keys pressed on a track through the output.
+pub struct MidiIn {
+    _connections: Vec<midir::MidiInputConnection<()>>,
+    /// The names of the inputs listened to.
+    pub ports: Vec<String>,
+    track: Arc<AtomicU64>,
+}
+
+impl MidiIn {
+    /// Listens to the MIDI input named `port`, or to every one when it is `None`.
+    pub fn open(output: &Output, port: Option<&str>) -> Self {
+        let track = Arc::new(AtomicU64::new(NO_TRACK));
+        let mut connections = Vec::new();
+        let mut ports = Vec::new();
+        for name in midi_port_names() {
+            if port.is_some_and(|p| p != name) {
+                continue;
+            }
+            // Each connection takes its own client.
+            let Ok(midi) = midir::MidiInput::new("Audio3ditor") else {
+                continue;
+            };
+            let Some(found) = midi
+                .ports()
+                .into_iter()
+                .find(|p| midi.port_name(p).is_ok_and(|n| n == name))
+            else {
+                continue;
+            };
+            let (sink, target) = (output.notes.clone(), track.clone());
+            let connection = midi.connect(
+                &found,
+                "Audio3ditor input",
+                move |_, message, _| {
+                    let Some((pitch, velocity)) = parse_note(message) else {
+                        return;
+                    };
+                    let track = target.load(Ordering::Relaxed);
+                    // Let go of keys even with no track, so none is left sounding.
+                    if track == NO_TRACK && velocity > 0 {
+                        return;
+                    }
+                    if let Ok(mut sink) = sink.lock() {
+                        let _ = sink.push(NoteEvent {
+                            track,
+                            pitch,
+                            velocity,
+                            at: Instant::now(),
+                        });
+                    }
+                },
+                (),
+            );
+            if let Ok(c) = connection {
+                connections.push(c);
+                ports.push(name);
+            }
+        }
+        Self {
+            _connections: connections,
+            ports,
+            track,
+        }
+    }
+
+    /// Plays the keys pressed from now on `track`, or nowhere.
+    pub fn set_track(&self, track: Option<Id>) {
+        self.track.store(track.unwrap_or(NO_TRACK), Ordering::Relaxed);
+    }
 }
 
 /// How many stretches of playback the output keeps for a recording: tens of seconds of them even
@@ -1028,6 +1188,20 @@ mod tests {
         let left = MONITOR_SLACK / 4;
         assert_eq!(m.samples.slots(), left);
         assert_eq!(l[99], (behind - left - 1) as f32);
+    }
+
+    #[test]
+    fn reads_notes_from_midi_messages() {
+        // Note on, on any channel; note on at velocity 0 and note off both let go.
+        assert_eq!(parse_note(&[0x90, 60, 100]), Some((60, 100)));
+        assert_eq!(parse_note(&[0x9F, 61, 1]), Some((61, 1)));
+        assert_eq!(parse_note(&[0x90, 60, 0]), Some((60, 0)));
+        assert_eq!(parse_note(&[0x83, 62, 64]), Some((62, 0)));
+        // Controllers, pitch bend, clock and short messages are not notes.
+        assert_eq!(parse_note(&[0xB0, 64, 127]), None);
+        assert_eq!(parse_note(&[0xE0, 0, 64]), None);
+        assert_eq!(parse_note(&[0xF8]), None);
+        assert_eq!(parse_note(&[0x90, 60]), None);
     }
 
     #[test]
