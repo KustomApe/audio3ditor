@@ -24,6 +24,7 @@ eframe = { version = "0.31", default-features = false, features = ["glow", "defa
 egui = "0.31"
 cpal = "0.15"
 midir = "0.11"
+sys-locale = "0.3"
 rtrb = "0.3"
 symphonia = { version = "0.5", features = ["all"] }
 hound = "3.5"

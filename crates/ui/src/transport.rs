@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use audio3ditor_core::edit;
 use audio3ditor_types::{ClickSound, MAX_BEATS_PER_BAR, MAX_BPM, MIN_BPM, Metronome, Project};
 use egui::{Button, RichText, Ui, vec2};
@@ -30,7 +31,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         let big = |s: &str| RichText::new(s).size(16.0);
         if ui
             .add(Button::new(big("⏮")).min_size(vec2(34.0, 28.0)))
-            .on_hover_text("Go to start (Return)")
+            .on_hover_text(tr("Go to start (Return)"))
             .clicked()
         {
             app.seek_beats(0.0);
@@ -40,12 +41,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         let play = Button::new(big(if playing { "⏸" } else { "▶" }))
             .min_size(vec2(40.0, 28.0))
             .selected(playing);
-        if ui.add(play).on_hover_text("Play / Stop (Space)").clicked() {
+        if ui.add(play).on_hover_text(tr("Play / Stop (Space)")).clicked() {
             app.toggle_play();
         }
         if ui
             .add(Button::new(big("⏹")).min_size(vec2(34.0, 28.0)))
-            .on_hover_text("Stop")
+            .on_hover_text(tr("Stop"))
             .clicked()
         {
             app.stop();
@@ -60,14 +61,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             .selected(recording);
         if ui
             .add(rec)
-            .on_hover_text("Record onto the armed or selected audio track (R)")
+            .on_hover_text(tr("Record onto the armed or selected audio track (R)"))
             .clicked()
         {
             app.toggle_record();
         }
         if app.input_open() {
             let level = app.input_meter;
-            widgets::meter(ui, vec2(10.0, 28.0), [level, level]).on_hover_text("Input level");
+            widgets::meter(ui, vec2(10.0, 28.0), [level, level]).on_hover_text(tr("Input level"));
         }
         ui.add_space(8.0);
 
@@ -89,7 +90,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             .color(theme::ACCENT),
                     );
                     let (below, color) = if counting_in {
-                        ("Count-in".to_string(), theme::RECORD)
+                        (tr("Count-in").to_string(), theme::RECORD)
                     } else {
                         (clock(secs), theme::TEXT_DIM)
                     };
@@ -111,17 +112,17 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     .fixed_decimals(1),
             )
             .on_hover_text(if at > 0.0 {
-                "The tempo from the change before the playhead; the ruler shows every change"
+                tr("The tempo from the change before the playhead; the ruler shows every change")
             } else {
-                "The tempo at the start; right-click the ruler to change it later in the song"
+                tr("The tempo at the start; right-click the ruler to change it later in the song")
             })
             .changed()
         {
             p.set_tempo(at, bpm);
         }
         if ui
-            .button("Tap")
-            .on_hover_text("Tap tempo (T): tap in time and the tempo follows")
+            .button(tr("Tap"))
+            .on_hover_text(tr("Tap tempo (T): tap in time and the tempo follows"))
             .clicked()
         {
             let now = ui.input(|i| i.time);
@@ -131,14 +132,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         let beat = app.position_beats();
         let p = &mut app.session.project;
         let from = p.meter_start(beat);
-        ui.label(RichText::new("Beats/bar").color(theme::TEXT_DIM));
+        ui.label(RichText::new(tr("Beats/bar")).color(theme::TEXT_DIM));
         let mut n = p.beats_per_bar_at(beat);
         if ui
             .add(egui::DragValue::new(&mut n).range(1..=MAX_BEATS_PER_BAR))
             .on_hover_text(if from > 0 {
-                "The time signature from the change before the playhead; the ruler shows every change"
+                tr("The time signature from the change before the playhead; the ruler shows every change")
             } else {
-                "The time signature at the start; right-click the ruler to change it later in the song"
+                tr("The time signature at the start; right-click the ruler to change it later in the song")
             })
             .changed()
         {
@@ -146,37 +147,41 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         }
         ui.add_space(8.0);
         let loop_on = p.looping.enabled;
-        let lp = Button::new(RichText::new("⟲ Loop").color(if loop_on { theme::LOOP } else { theme::TEXT }))
-            .selected(loop_on);
+        let lp =
+            Button::new(RichText::new(tr("⟲ Loop")).color(if loop_on { theme::LOOP } else { theme::TEXT }))
+                .selected(loop_on);
         if ui
             .add(lp)
-            .on_hover_text("Loop (L) · Shift-drag in the ruler to set the region")
+            .on_hover_text(tr("Loop (L) · Shift-drag in the ruler to set the region"))
             .clicked()
         {
             p.looping.enabled = !loop_on;
         }
-        let punch =
-            Button::new(RichText::new("Punch").color(if app.punch { theme::RECORD } else { theme::TEXT }))
-                .selected(app.punch);
+        let punch = Button::new(RichText::new(tr("Punch")).color(if app.punch {
+            theme::RECORD
+        } else {
+            theme::TEXT
+        }))
+        .selected(app.punch);
         if ui
             .add(punch)
-            .on_hover_text(
+            .on_hover_text(tr(
                 "Punch in/out: record only inside the loop range. With Loop on as well, each pass is a take",
-            )
+            ))
             .clicked()
         {
             app.punch = !app.punch;
         }
-        let met = Button::new("♩ Click").selected(p.metronome);
+        let met = Button::new(tr("♩ Click")).selected(p.metronome);
         let met = ui
             .add(met)
-            .on_hover_text("Metronome (K) · right-click for its settings");
+            .on_hover_text(tr("Metronome (K) · right-click for its settings"));
         if met.clicked() {
             p.metronome = !p.metronome;
         }
         met.context_menu(|ui| metronome_menu(ui, &mut p.click));
         ui.add_space(8.0);
-        ui.label(RichText::new("Snap").color(theme::TEXT_DIM));
+        ui.label(RichText::new(tr("Snap")).color(theme::TEXT_DIM));
         egui::ComboBox::from_id_salt("snap")
             .width(64.0)
             .selected_text(app.snap.label())
@@ -185,7 +190,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     ui.selectable_value(&mut app.snap, s, s.label());
                 }
             });
-        ui.label(RichText::new("Zoom").color(theme::TEXT_DIM));
+        ui.label(RichText::new(tr("Zoom")).color(theme::TEXT_DIM));
         ui.add(
             egui::Slider::new(&mut app.view.px_per_beat, 4.0..=240.0)
                 .logarithmic(true)
@@ -194,7 +199,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             widgets::meter(ui, vec2(140.0, 14.0), app.master_meter);
-            ui.label(RichText::new("Master").color(theme::TEXT_DIM));
+            ui.label(RichText::new(tr("Master")).color(theme::TEXT_DIM));
             ui.add(
                 egui::Slider::new(&mut app.session.project.master.volume_db, -60.0..=6.0)
                     .suffix(" dB")
@@ -207,7 +212,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 
 fn metronome_menu(ui: &mut Ui, click: &mut Metronome) {
     ui.horizontal(|ui| {
-        ui.label("Volume");
+        ui.label(tr("Volume"));
         ui.add(
             egui::Slider::new(&mut click.volume_db, -40.0..=6.0)
                 .suffix(" dB")
@@ -215,7 +220,7 @@ fn metronome_menu(ui: &mut Ui, click: &mut Metronome) {
         );
     });
     ui.horizontal(|ui| {
-        ui.label("Sound");
+        ui.label(tr("Sound"));
         egui::ComboBox::from_id_salt("click-sound")
             .selected_text(click.sound.label())
             .show_ui(ui, |ui| {
@@ -224,10 +229,10 @@ fn metronome_menu(ui: &mut Ui, click: &mut Metronome) {
                 }
             });
     });
-    ui.checkbox(&mut click.accent, "Accent the first beat of each bar");
-    ui.checkbox(&mut click.only_recording, "Only while recording");
+    ui.checkbox(&mut click.accent, tr("Accent the first beat of each bar"));
+    ui.checkbox(&mut click.only_recording, tr("Only while recording"));
     ui.horizontal(|ui| {
-        ui.label("Count-in");
+        ui.label(tr("Count-in"));
         egui::ComboBox::from_id_salt("count-in")
             .selected_text(count_in_label(click.count_in))
             .show_ui(ui, |ui| {
@@ -236,15 +241,17 @@ fn metronome_menu(ui: &mut Ui, click: &mut Metronome) {
                 }
             })
             .response
-            .on_hover_text("Clicks before recording starts, in the tempo and time signature there");
+            .on_hover_text(tr(
+                "Clicks before recording starts, in the tempo and time signature there",
+            ));
     });
 }
 
 fn count_in_label(bars: u32) -> String {
     match bars {
-        0 => "Off".into(),
-        1 => "1 bar".into(),
-        n => format!("{n} bars"),
+        0 => tr("Off").into(),
+        1 => tr("1 bar").into(),
+        n => trf!("{n} bars", n = n),
     }
 }
 

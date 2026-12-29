@@ -1,5 +1,6 @@
 //! The arrangement: ruler, track headers and lanes of clips.
 
+use crate::i18n::tr;
 use audio3ditor_core::edit;
 use audio3ditor_core::io::MidiScope;
 use audio3ditor_types::{
@@ -514,11 +515,11 @@ fn clips_in(app: &App, geo: &Geometry, rect: Rect) -> Vec<Id> {
 
 fn clip_menu(app: &mut App, ui: &mut Ui) {
     let Some(id) = app.selection.primary() else {
-        if ui.button("New Audio Track").clicked() {
+        if ui.button(tr("New Audio Track")).clicked() {
             app.add_track(TrackKind::Audio);
             ui.close_menu();
         }
-        if ui.button("New Instrument Track").clicked() {
+        if ui.button(tr("New Instrument Track")).clicked() {
             app.add_track(TrackKind::Instrument);
             ui.close_menu();
         }
@@ -539,49 +540,51 @@ fn clip_menu(app: &mut App, ui: &mut Ui) {
     let count = app.selection.len();
     if count > 1 {
         ui.label(
-            RichText::new(format!("{count} clips selected"))
+            RichText::new(trf!("{count} clips selected", count = count))
                 .small()
                 .color(theme::TEXT_DIM),
         );
     }
-    if ui.button("Edit").clicked() {
+    if ui.button(tr("Edit")).clicked() {
         app.show_bottom = true;
         app.bottom = BottomTab::Editor;
         ui.close_menu();
     }
-    if ui.button("Split at Playhead").clicked() {
+    if ui.button(tr("Split at Playhead")).clicked() {
         app.split_at_playhead();
         ui.close_menu();
     }
-    if ui.button("Duplicate").clicked() {
+    if ui.button(tr("Duplicate")).clicked() {
         app.duplicate_selection();
         ui.close_menu();
     }
     if ui
-        .button("Bounce in Place")
-        .on_hover_text("Render the clips with their track's instrument and effects onto a new audio track")
+        .button(tr("Bounce in Place"))
+        .on_hover_text(tr(
+            "Render the clips with their track's instrument and effects onto a new audio track",
+        ))
         .clicked()
     {
         app.bounce_selection();
         ui.close_menu();
     }
-    if ui.button("Export Clip…").clicked() {
+    if ui.button(tr("Export Clip…")).clicked() {
         crate::export::open(app, crate::export::What::Clip(id));
         ui.close_menu();
     }
-    if !audio.contains(&id) && ui.button("Export Clip as MIDI…").clicked() {
+    if !audio.contains(&id) && ui.button(tr("Export Clip as MIDI…")).clicked() {
         ui.close_menu();
         app.export_midi_dialog(MidiScope::Clip(id));
     }
     if !audio.is_empty() {
         ui.separator();
-        if ui.button("Normalize").clicked() {
+        if ui.button(tr("Normalize")).clicked() {
             for &c in &audio {
                 edit::normalize_clip(&mut app.session.project, c);
             }
             ui.close_menu();
         }
-        if ui.button("Reverse").clicked() {
+        if ui.button(tr("Reverse")).clicked() {
             for &c in &audio {
                 edit::reverse_clip(&mut app.session.project, c);
             }
@@ -589,7 +592,7 @@ fn clip_menu(app: &mut App, ui: &mut Ui) {
         }
     }
     ui.separator();
-    if ui.button("Delete").clicked() {
+    if ui.button(tr("Delete")).clicked() {
         app.delete_selection();
         ui.close_menu();
     }
@@ -710,7 +713,11 @@ fn ruler_menu(app: &mut App, ui: &mut Ui) {
     let p = &mut app.session.project;
     if let Some(at) = tempo {
         ui.horizontal(|ui| {
-            ui.label(if at <= 0.0 { "Starting tempo" } else { "Tempo" });
+            ui.label(if at <= 0.0 {
+                tr("Starting tempo")
+            } else {
+                tr("Tempo")
+            });
             let mut bpm = p.bpm_at(at);
             if ui
                 .add(
@@ -725,7 +732,7 @@ fn ruler_menu(app: &mut App, ui: &mut Ui) {
                 p.set_tempo(at, bpm);
             }
         });
-        if at > 0.0 && ui.button("Delete Tempo Change").clicked() {
+        if at > 0.0 && ui.button(tr("Delete Tempo Change")).clicked() {
             edit::delete_tempo_change(p, at);
             ui.close_menu();
         }
@@ -734,17 +741,17 @@ fn ruler_menu(app: &mut App, ui: &mut Ui) {
     if let Some(m) = marker.and_then(|id| p.markers.iter_mut().find(|m| m.id == id)) {
         let id = m.id;
         ui.add(egui::TextEdit::singleline(&mut m.name).desired_width(150.0));
-        if ui.button("Loop to Next Marker").clicked() {
+        if ui.button(tr("Loop to Next Marker")).clicked() {
             edit::loop_marker(p, id);
             ui.close_menu();
         }
-        if ui.button("Delete Marker").clicked() {
+        if ui.button(tr("Delete Marker")).clicked() {
             edit::delete_marker(p, id);
             ui.close_menu();
         }
         ui.separator();
     }
-    if ui.button("Add Marker Here").clicked() {
+    if ui.button(tr("Add Marker Here")).clicked() {
         edit::add_marker(p, beat);
         ui.close_menu();
     }
@@ -753,7 +760,7 @@ fn ruler_menu(app: &mut App, ui: &mut Ui) {
     let changed_here = p.meter_changes.iter().any(|c| c.bar == bar.index);
     ui.separator();
     ui.horizontal(|ui| {
-        ui.label(format!("Bar {}: beats a bar", bar.index + 1));
+        ui.label(trf!("Bar {bar}: beats a bar", bar = bar.index + 1));
         let mut n = bar.beats;
         if ui
             .add(
@@ -761,17 +768,17 @@ fn ruler_menu(app: &mut App, ui: &mut Ui) {
                     .range(1..=MAX_BEATS_PER_BAR)
                     .suffix("/4"),
             )
-            .on_hover_text("Changes the time signature from this bar on")
+            .on_hover_text(tr("Changes the time signature from this bar on"))
             .changed()
         {
             p.set_meter(bar.index, n);
         }
     });
-    if changed_here && ui.button("Delete Time Signature Change").clicked() {
+    if changed_here && ui.button(tr("Delete Time Signature Change")).clicked() {
         p.delete_meter(bar.index);
         ui.close_menu();
     }
-    if tempo.is_none() && beat > 0.0 && ui.button("Add Tempo Change Here").clicked() {
+    if tempo.is_none() && beat > 0.0 && ui.button(tr("Add Tempo Change Here")).clicked() {
         let bpm = p.bpm_at(beat);
         p.set_tempo(beat, bpm);
         ui.close_menu();
@@ -933,7 +940,7 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
             painter.text(
                 pos2(r.left().max(geo.lanes.left()) + 5.0, r.bottom() - 9.0),
                 Align2::LEFT_CENTER,
-                "❄ Frozen",
+                tr("❄ Frozen"),
                 FontId::proportional(10.0),
                 theme::ACCENT,
             );
@@ -1052,7 +1059,7 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
             painter.text(
                 r.left_top() + vec2(5.0, 8.0),
                 Align2::LEFT_CENTER,
-                "● Recording",
+                tr("● Recording"),
                 FontId::proportional(11.0),
                 theme::TEXT,
             );
@@ -1063,7 +1070,7 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
         painter.text(
             geo.lanes.center(),
             Align2::CENTER_CENTER,
-            "Add a track with ⌘T (audio) or ⇧⌘T (instrument), or drop audio and MIDI files here",
+            tr("Add a track with ⌘T (audio) or ⇧⌘T (instrument), or drop audio and MIDI files here"),
             FontId::proportional(14.0),
             theme::TEXT_DIM,
         );
@@ -1230,15 +1237,15 @@ fn corner(app: &mut App, ui: &mut Ui, rect: Rect) {
     let b1 = Rect::from_min_size(rect.left_top() + vec2(8.0, 4.0), vec2(96.0, 20.0));
     let b2 = Rect::from_min_size(rect.left_top() + vec2(110.0, 4.0), vec2(108.0, 20.0));
     if ui
-        .put(b1, egui::Button::new("＋ Audio"))
-        .on_hover_text("New audio track (⌘T)")
+        .put(b1, egui::Button::new(tr("＋ Audio")))
+        .on_hover_text(tr("New audio track (⌘T)"))
         .clicked()
     {
         app.add_track(TrackKind::Audio);
     }
     if ui
-        .put(b2, egui::Button::new("＋ Instrument"))
-        .on_hover_text("New instrument track (⇧⌘T)")
+        .put(b2, egui::Button::new(tr("＋ Instrument")))
+        .on_hover_text(tr("New instrument track (⇧⌘T)"))
         .clicked()
     {
         app.add_track(TrackKind::Instrument);
@@ -1301,34 +1308,36 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
             resize = Some((track.id, 1.0, false));
         }
         bg.context_menu(|ui| {
-            if ui.button("Move Up").clicked() {
+            if ui.button(tr("Move Up")).clicked() {
                 move_by = Some((track.id, -1));
                 ui.close_menu();
             }
-            if ui.button("Move Down").clicked() {
+            if ui.button(tr("Move Down")).clicked() {
                 move_by = Some((track.id, 1));
                 ui.close_menu();
             }
-            if ui.button("Duplicate Track").clicked() {
+            if ui.button(tr("Duplicate Track")).clicked() {
                 duplicate = Some(track.id);
                 ui.close_menu();
             }
-            if ui.button("Export Track…").clicked() {
+            if ui.button(tr("Export Track…")).clicked() {
                 export = Some(track.id);
                 ui.close_menu();
             }
             ui.separator();
-            if ui.button("Bounce in Place").clicked() {
+            if ui.button(tr("Bounce in Place")).clicked() {
                 bounce = Some(track.id);
                 ui.close_menu();
             }
             if ui
                 .button(if track.frozen.is_some() {
-                    "Unfreeze"
+                    tr("Unfreeze")
                 } else {
-                    "Freeze"
+                    tr("Freeze")
                 })
-                .on_hover_text("Play a render of the track instead of its instrument and effects")
+                .on_hover_text(tr(
+                    "Play a render of the track instead of its instrument and effects",
+                ))
                 .clicked()
             {
                 freeze = Some(track.id);
@@ -1337,13 +1346,13 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
             if let Some(toggle) = automation::menu(ui, &*track) {
                 show_lane = Some((track.id, toggle));
             }
-            if track.kind == TrackKind::Instrument && ui.button("Export Track as MIDI…").clicked() {
+            if track.kind == TrackKind::Instrument && ui.button(tr("Export Track as MIDI…")).clicked() {
                 export_midi = Some(track.id);
                 ui.close_menu();
             }
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label("Color");
+                ui.label(tr("Color"));
                 for c in TRACK_COLORS {
                     let swatch = egui::Button::new("")
                         .fill(theme::track_color(c))
@@ -1354,14 +1363,14 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                     }
                 }
                 ui.color_edit_button_srgb(&mut track.color)
-                    .on_hover_text("Any color");
+                    .on_hover_text(tr("Any color"));
             });
-            if ui.button("Reset Height").clicked() {
+            if ui.button(tr("Reset Height")).clicked() {
                 track.height = 1.0;
                 ui.close_menu();
             }
             ui.separator();
-            if ui.button("Delete Track").clicked() {
+            if ui.button(tr("Delete Track")).clicked() {
                 delete = Some(track.id);
                 ui.close_menu();
             }
@@ -1421,16 +1430,16 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                 *on = !*on;
             }
         };
-        button(ui, &mut track.mute, "M", theme::MUTE, "Mute");
-        button(ui, &mut track.solo, "S", theme::SOLO, "Solo");
-        button(ui, &mut track.armed, "R", theme::RECORD, "Arm for recording");
+        button(ui, &mut track.mute, "M", theme::MUTE, tr("Mute"));
+        button(ui, &mut track.solo, "S", theme::SOLO, tr("Solo"));
+        button(ui, &mut track.armed, "R", theme::RECORD, tr("Arm for recording"));
         if track.kind == TrackKind::Audio {
             button(
                 ui,
                 &mut track.monitor,
                 "I",
                 theme::ACCENT,
-                "Monitor the input: hear it through the track while it is armed",
+                tr("Monitor the input: hear it through the track while it is armed"),
             );
         }
         if any_solo && !track.solo || track.mute {
@@ -1454,8 +1463,8 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                     Rect::from_min_size(pos2(x, row + 24.0), vec2(118.0, 16.0)),
                     slider,
                 )
-                .on_hover_text(format!("Volume {shown:.1} dB"))
-                .on_disabled_hover_text("The volume follows its automation");
+                .on_hover_text(trf!("Volume {shown} dB", shown = format!("{:.1}", shown)))
+                .on_disabled_hover_text(tr("The volume follows its automation"));
             });
             ui.painter().text(
                 pos2(x + 124.0, row + 32.0),

@@ -2,6 +2,7 @@
 //! buffer size. The choices are saved between launches, and the output is opened again when they
 //! change or when its device goes away.
 
+use crate::i18n::tr;
 use audio3ditor_audio::{DeviceInfo, DeviceSettings, device_info, device_names, midi_port_names};
 use egui::{Context, RichText};
 
@@ -110,7 +111,9 @@ pub fn window(app: &mut App, ctx: &Context) {
     let midi_before = app.midi_port.clone();
     let mut refreshed = false;
     let mut open = true;
-    egui::Window::new("Audio Settings")
+    egui::Window::new(tr("Audio Settings"))
+        // The same window whatever the language.
+        .id(egui::Id::new("Audio Settings window"))
         .collapsible(false)
         .resizable(false)
         .open(&mut open)
@@ -122,50 +125,50 @@ pub fn window(app: &mut App, ctx: &Context) {
                 .num_columns(2)
                 .spacing([12.0, 8.0])
                 .show(ui, |ui| {
-                    ui.label("Output");
+                    ui.label(tr("Output"));
                     device_combo(ui, "output", &mut d.output, &w.outputs);
                     ui.end_row();
-                    ui.label("Input");
+                    ui.label(tr("Input"));
                     device_combo(ui, "input", &mut d.input, &w.inputs);
                     ui.end_row();
-                    ui.label("Sample rate");
+                    ui.label(tr("Sample rate"));
                     egui::ComboBox::from_id_salt("rate")
-                        .selected_text(d.sample_rate.map_or("Device default".into(), |r| format!("{r} Hz")))
+                        .selected_text(d.sample_rate.map_or(tr("Device default").into(), |r| format!("{r} Hz")))
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut d.sample_rate, None, "Device default");
+                            ui.selectable_value(&mut d.sample_rate, None, tr("Device default"));
                             for &r in &w.info.sample_rates {
                                 ui.selectable_value(&mut d.sample_rate, Some(r), format!("{r} Hz"));
                             }
                         });
                     ui.end_row();
-                    ui.label("Buffer size");
+                    ui.label(tr("Buffer size"));
                     ui.add_enabled_ui(!w.info.buffer_sizes.is_empty(), |ui| {
                         egui::ComboBox::from_id_salt("buffer")
-                            .selected_text(d.buffer_frames.map_or("Device default".into(), |b| format!("{b} samples")))
+                            .selected_text(d.buffer_frames.map_or(tr("Device default").into(), |b| trf!("{b} samples", b = b)))
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut d.buffer_frames, None, "Device default");
+                                ui.selectable_value(&mut d.buffer_frames, None, tr("Device default"));
                                 for &b in &w.info.buffer_sizes {
-                                    ui.selectable_value(&mut d.buffer_frames, Some(b), format!("{b} samples"));
+                                    ui.selectable_value(&mut d.buffer_frames, Some(b), trf!("{b} samples", b = b));
                                 }
                             });
                     })
                     .response
-                    .on_hover_text("Smaller buffers respond sooner but need more of the CPU; raise it if playback crackles");
+                    .on_hover_text(tr("Smaller buffers respond sooner but need more of the CPU; raise it if playback crackles"));
                     ui.end_row();
-                    ui.label("MIDI input");
+                    ui.label(tr("MIDI input"));
                     egui::ComboBox::from_id_salt("midi")
                         .width(240.0)
-                        .selected_text(app.midi_port.clone().unwrap_or_else(|| "All inputs".into()))
+                        .selected_text(app.midi_port.clone().unwrap_or_else(|| tr("All inputs").into()))
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut app.midi_port, None, "All inputs");
+                            ui.selectable_value(&mut app.midi_port, None, tr("All inputs"));
                             for name in &w.midi_ports {
                                 ui.selectable_value(&mut app.midi_port, Some(name.clone()), name);
                             }
                         })
                         .response
-                        .on_hover_text("The keyboard plays the armed instrument track, or the selected one");
+                        .on_hover_text(tr("The keyboard plays the armed instrument track, or the selected one"));
                     ui.end_row();
-                    ui.label("Recording offset");
+                    ui.label(tr("Recording offset"));
                     ui.add(
                         egui::DragValue::new(&mut app.record_offset_ms)
                             .range(OFFSETS)
@@ -183,10 +186,10 @@ pub fn window(app: &mut App, ctx: &Context) {
             if let Some(o) = &app.output {
                 let latency = o
                     .buffer_frames
-                    .map(|b| format!(" · {b} samples ({:.1} ms)", b as f64 * 1000.0 / o.sample_rate as f64))
+                    .map(|b| trf!(" · {b} samples ({ms} ms)", b = b, ms = format!("{:.1}", b as f64 * 1000.0 / o.sample_rate as f64)))
                     .unwrap_or_default();
                 ui.label(
-                    RichText::new(format!("Playing through {} at {} Hz{latency}", o.device_name, o.sample_rate))
+                    RichText::new(trf!("Playing through {device_name} at {sample_rate} Hz{latency}", device_name = o.device_name, sample_rate = o.sample_rate, latency = latency))
                         .small()
                         .color(theme::TEXT_DIM),
                 );
@@ -194,14 +197,14 @@ pub fn window(app: &mut App, ctx: &Context) {
             let listening = app.midi.as_ref().map(|m| m.ports.join(", ")).unwrap_or_default();
             ui.label(
                 RichText::new(if listening.is_empty() {
-                    "No MIDI input connected".to_string()
+                    tr("No MIDI input connected").to_string()
                 } else {
-                    format!("MIDI from {listening}")
+                    trf!("MIDI from {listening}", listening = listening)
                 })
                 .small()
                 .color(theme::TEXT_DIM),
             );
-            if ui.button("Refresh Devices").clicked() {
+            if ui.button(tr("Refresh Devices")).clicked() {
                 w.refresh(d);
                 refreshed = true;
             }
@@ -231,9 +234,9 @@ pub fn window(app: &mut App, ctx: &Context) {
 fn device_combo(ui: &mut egui::Ui, id: &str, choice: &mut Option<String>, names: &[String]) {
     egui::ComboBox::from_id_salt(id)
         .width(240.0)
-        .selected_text(choice.clone().unwrap_or_else(|| "System default".into()))
+        .selected_text(choice.clone().unwrap_or_else(|| tr("System default").into()))
         .show_ui(ui, |ui| {
-            ui.selectable_value(choice, None, "System default");
+            ui.selectable_value(choice, None, tr("System default"));
             for name in names {
                 ui.selectable_value(choice, Some(name.clone()), name);
             }

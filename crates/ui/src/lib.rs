@@ -1,5 +1,7 @@
 //! The Audio3ditor window: transport, arrangement timeline, piano roll, clip editor and mixer.
 
+#[macro_use]
+mod i18n;
 mod analyzer;
 mod automation;
 mod catalog;
@@ -20,6 +22,7 @@ mod update;
 mod waveform;
 mod widgets;
 
+use crate::i18n::tr;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -55,8 +58,8 @@ impl Snap {
 
     pub fn label(self) -> &'static str {
         match self {
-            Snap::Off => "Off",
-            Snap::Bar => "Bar",
+            Snap::Off => tr("Off"),
+            Snap::Bar => tr("Bar"),
             Snap::Beat => "1/4",
             Snap::Eighth => "1/8",
             Snap::Sixteenth => "1/16",
@@ -139,6 +142,8 @@ pub struct PianoView {
 }
 
 const SNAP_TO_EDGES_KEY: &str = "snap_to_edges";
+/// The language chosen in View ▸ Language, as its code; none to follow the system's.
+const LANGUAGE_KEY: &str = "language";
 /// How near, in pixels, a dragged edge comes to a target before it snaps there.
 const SNAP_PIXELS: f32 = 8.0;
 
@@ -168,6 +173,8 @@ pub struct App {
     pub(crate) snap: Snap,
     /// Whether dragged clip edges snap to other clips' edges, markers, the loop and the playhead.
     pub(crate) snap_to_edges: bool,
+    /// The language chosen for the screen; none to follow the system's.
+    language: Option<i18n::Lang>,
     /// The beat a drag snapped to this frame, drawn as a guide line.
     pub(crate) snap_guide: Option<f64>,
     pub(crate) drag: Option<timeline::Drag>,
@@ -214,14 +221,26 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, open: Option<PathBuf>) -> Self {
         theme::setup(&cc.egui_ctx);
+        let language = cc
+            .storage
+            .and_then(|s| s.get_string(LANGUAGE_KEY))
+            .and_then(|code| i18n::Lang::from_code(&code));
+        i18n::set_lang(language.unwrap_or_else(i18n::Lang::system));
         let session = Session::new(demo::demo_project(), None);
         let device_settings = devices::load(cc.storage);
         let (output, status) = match Output::start(session.project.clone(), &device_settings) {
             Ok(o) => {
-                let status = format!("Output: {} · {} Hz", o.device_name, o.sample_rate);
+                let status = trf!(
+                    "Output: {device_name} · {sample_rate} Hz",
+                    device_name = o.device_name,
+                    sample_rate = o.sample_rate
+                );
                 (Some(o), status)
             }
-            Err(e) => (None, format!("Audio output unavailable: {e:#}")),
+            Err(e) => (
+                None,
+                trf!("Audio output unavailable: {e}", e = format!("{:#}", e)),
+            ),
         };
         let device_rate = output.as_ref().map(|o| o.sample_rate);
         let mut app = Self {
@@ -268,6 +287,7 @@ impl App {
                 .storage
                 .and_then(|s| s.get_string(SNAP_TO_EDGES_KEY))
                 .is_none_or(|v| v != "false"),
+            language,
             snap_guide: None,
             drag: None,
             automation_drag: None,
@@ -353,13 +373,17 @@ impl App {
                 if playing {
                     o.transport.play();
                 }
-                self.status = format!("Output: {} · {} Hz", o.device_name, o.sample_rate);
+                self.status = trf!(
+                    "Output: {device_name} · {sample_rate} Hz",
+                    device_name = o.device_name,
+                    sample_rate = o.sample_rate
+                );
                 self.output = Some(o);
                 self.open_midi();
             }
             Err(e) => {
                 self.idle_position = position;
-                self.status = format!("Audio output unavailable: {e:#}");
+                self.status = trf!("Audio output unavailable: {e}", e = format!("{:#}", e));
             }
         }
     }
@@ -369,7 +393,7 @@ impl App {
             Some(o) => {
                 o.transport.play();
             }
-            None => self.status = "No audio output device".into(),
+            None => self.status = tr("No audio output device").into(),
         }
     }
 
@@ -435,11 +459,11 @@ impl App {
             offset: self.record_offset_ms / 1000.0,
         };
         let Some(output) = self.output.as_mut() else {
-            self.status = "No audio output device".into();
+            self.status = tr("No audio output device").into();
             return;
         };
         if let Some(t) = project.track(track).filter(|t| t.kind == TrackKind::Instrument) {
-            self.status = format!("Recording MIDI onto {}", t.name);
+            self.status = trf!("Recording MIDI onto {name}", name = t.name);
             output.played();
             output.transport.seek(at);
             output.transport.play_after(count);
@@ -462,7 +486,11 @@ impl App {
         output.transport.seek(at);
         output.transport.play_after(count);
         self.idle_position = at;
-        self.status = format!("Recording from {} · {} Hz", input.device_name, input.sample_rate);
+        self.status = trf!(
+            "Recording from {device_name} · {sample_rate} Hz",
+            device_name = input.device_name,
+            sample_rate = input.sample_rate
+        );
         self.recording = Some(Recording { track, notes: None });
         self.selected_track = Some(track);
     }
@@ -533,15 +561,16 @@ impl App {
         match Input::open(&self.devices, output) {
             Ok(input) => {
                 if !input.monitors && self.session.project.monitored_track().is_some() {
-                    self.status = format!(
-                        "The input runs at {} Hz and the output at {} Hz, so it can't be monitored",
-                        input.sample_rate, output.sample_rate
+                    self.status = trf!(
+                        "The input runs at {input} Hz and the output at {output} Hz, so it can't be monitored",
+                        input = input.sample_rate,
+                        output = output.sample_rate
                     );
                 }
                 self.input = Some(input);
             }
             Err(e) => {
-                self.status = format!("Couldn't open the audio input: {e:#}");
+                self.status = trf!("Couldn't open the audio input: {e}", e = format!("{:#}", e));
                 self.input_failed = true;
             }
         }
@@ -573,9 +602,9 @@ impl App {
             let clip = notes.finish(&mut self.session.project, rec.track, pos);
             self.selection.set(clip);
             self.status = match count {
-                0 => "Nothing was played".into(),
-                1 => "Recorded 1 note".into(),
-                n => format!("Recorded {n} notes"),
+                0 => tr("Nothing was played").into(),
+                1 => tr("Recorded 1 note").into(),
+                n => trf!("Recorded {n} notes", n = n),
             };
             return;
         }
@@ -584,7 +613,7 @@ impl App {
         };
         let takes = input.finish(output);
         if takes.is_empty() {
-            self.status = "Nothing was recorded".into();
+            self.status = tr("Nothing was recorded").into();
             return;
         }
         let project = &mut self.session.project;
@@ -596,9 +625,12 @@ impl App {
         let clip = edit::add_takes(project, rec.track, takes);
         self.selection.set(clip);
         self.status = if count > 1 {
-            format!("{count} takes recorded: the last on the track, the others on muted tracks below it")
+            trf!(
+                "{count} takes recorded: the last on the track, the others on muted tracks below it",
+                count = count
+            )
         } else {
-            "Recording added".into()
+            tr("Recording added").into()
         };
     }
 
@@ -705,10 +737,10 @@ impl App {
             Ok(Some(new)) => {
                 self.selected_track = Some(new);
                 self.selection.clear();
-                "Bounced the track in place".into()
+                tr("Bounced the track in place").into()
             }
-            Ok(None) => "The track has no clips to bounce".into(),
-            Err(e) => format!("Couldn't bounce: {e:#}"),
+            Ok(None) => tr("The track has no clips to bounce").into(),
+            Err(e) => trf!("Couldn't bounce: {e}", e = format!("{:#}", e)),
         };
     }
 
@@ -733,7 +765,7 @@ impl App {
                 Ok(Some(new)) => made.push(new),
                 Ok(None) => {}
                 Err(e) => {
-                    self.status = format!("Couldn't bounce: {e:#}");
+                    self.status = trf!("Couldn't bounce: {e}", e = format!("{:#}", e));
                     return;
                 }
             }
@@ -742,12 +774,12 @@ impl App {
         if let Some(&last) = made.last() {
             self.selected_track = Some(last);
         }
-        self.status = format!(
-            "Bounced {} in place",
-            if made.len() == 1 {
-                "the clips".into()
+        self.status = trf!(
+            "Bounced {len} in place",
+            len = if made.len() == 1 {
+                tr("the clips").into()
             } else {
-                format!("clips on {} tracks", made.len())
+                trf!("clips on {n} tracks", n = made.len())
             }
         );
     }
@@ -758,7 +790,7 @@ impl App {
         let p = &mut self.session.project;
         if p.track(id).is_some_and(|t| t.frozen.is_some()) {
             bounce::unfreeze(p, id);
-            self.status = "Unfrozen".into();
+            self.status = tr("Unfrozen").into();
             return;
         }
         self.status = match bounce::freeze(p, id, rate) {
@@ -767,10 +799,10 @@ impl App {
                 let p = &self.session.project;
                 self.selection
                     .retain(|&c| p.find_clip(c).is_none_or(|(t, _)| p.tracks[t].id != id));
-                "Frozen: unfreeze the track to edit it".into()
+                tr("Frozen: unfreeze the track to edit it").into()
             }
-            Ok(false) => "The track has no clips to freeze".into(),
-            Err(e) => format!("Couldn't freeze: {e:#}"),
+            Ok(false) => tr("The track has no clips to freeze").into(),
+            Err(e) => trf!("Couldn't freeze: {e}", e = format!("{:#}", e)),
         };
     }
 
@@ -826,7 +858,7 @@ impl App {
             split |= edit::split_clip(project, id, at).is_some();
         }
         if !split {
-            self.status = "Put the playhead over a clip to split it".into();
+            self.status = tr("Put the playhead over a clip to split it").into();
         }
     }
 
@@ -838,32 +870,38 @@ impl App {
         let at = here.start;
         ui.horizontal(|ui| {
             if ui
-                .button("Insert")
-                .on_hover_text("Moves everything from the start of the playhead's bar later, on every track")
+                .button(tr("Insert"))
+                .on_hover_text(tr(
+                    "Moves everything from the start of the playhead's bar later, on every track",
+                ))
                 .clicked()
             {
                 let beats = self.insert_bars as f64 * bar;
                 edit::insert_time(&mut self.session.project, at, beats);
-                self.status = format!(
-                    "Inserted {} bar(s) at bar {}",
-                    self.insert_bars,
-                    (at / bar) as u64 + 1
+                self.status = trf!(
+                    "Inserted {n} bar(s) at bar {bar}",
+                    n = self.insert_bars,
+                    bar = (at / bar) as u64 + 1
                 );
                 ui.close_menu();
             }
             ui.add(egui::DragValue::new(&mut self.insert_bars).range(1..=64));
-            ui.label("bar(s) at the playhead");
+            ui.label(tr("bar(s) at the playhead"));
         });
         let l = self.session.project.looping;
         if ui
-            .add_enabled(l.end > l.start, egui::Button::new("Delete Loop Range"))
-            .on_hover_text("Removes the loop range from every track and closes the gap")
+            .add_enabled(l.end > l.start, egui::Button::new(tr("Delete Loop Range")))
+            .on_hover_text(tr("Removes the loop range from every track and closes the gap"))
             .clicked()
         {
             edit::delete_time(&mut self.session.project, l.start, l.end);
             let p = &self.session.project;
             self.selection.retain(|&c| p.clip(c).is_some());
-            self.status = format!("Deleted beats {:.2}–{:.2}", l.start, l.end);
+            self.status = trf!(
+                "Deleted beats {start}–{end}",
+                start = format!("{:.2}", l.start),
+                end = format!("{:.2}", l.end)
+            );
             ui.close_menu();
         }
     }
@@ -874,9 +912,13 @@ impl App {
             // The tempo in force at the playhead.
             let at = edit::tempo_segment(&self.session.project, self.position_beats());
             self.session.project.set_tempo(at, bpm);
-            self.status = format!("Tempo {bpm:.1} BPM from {} taps", self.tap.count());
+            self.status = trf!(
+                "Tempo {bpm} BPM from {count} taps",
+                bpm = format!("{:.1}", bpm),
+                count = self.tap.count()
+            );
         } else {
-            self.status = "Tap again to set the tempo".into();
+            self.status = tr("Tap again to set the tempo").into();
         }
     }
 
@@ -946,8 +988,8 @@ impl App {
             .collect();
         match copied.as_slice() {
             [] => return,
-            [(clip, _)] => self.status = format!("Copied {}", clip.name),
-            many => self.status = format!("Copied {} clips", many.len()),
+            [(clip, _)] => self.status = trf!("Copied {name}", name = clip.name),
+            many => self.status = trf!("Copied {len} clips", len = many.len()),
         }
         self.clipboard = copied;
     }
@@ -992,8 +1034,8 @@ impl App {
         let notes = edit::copy_notes(&self.session.project, clip, &self.piano.selected);
         if !notes.is_empty() {
             self.status = match notes.len() {
-                1 => "Copied a note".to_owned(),
-                n => format!("Copied {n} notes"),
+                1 => tr("Copied a note").to_owned(),
+                n => trf!("Copied {n} notes", n = n),
             };
             self.note_clipboard = notes;
         }
@@ -1156,7 +1198,7 @@ impl App {
             Pending::Demo => self.replace_session(Session::new(demo::demo_project(), None)),
             Pending::Open => {
                 if let Some(dir) = rfd::FileDialog::new()
-                    .set_title("Open an Audio3ditor project (.a3d folder)")
+                    .set_title(tr("Open an Audio3ditor project (.a3d folder)"))
                     .pick_folder()
                 {
                     self.open_path(&dir);
@@ -1191,16 +1233,16 @@ impl App {
                 self.replace_session(Session::new(project, Some(dir.to_path_buf())));
                 recovery::remember(&mut self.recent, dir);
                 self.status = if problems.is_empty() {
-                    format!("Opened {}", dir.display())
+                    trf!("Opened {display}", display = dir.display())
                 } else {
-                    format!(
-                        "Opened {} · missing plugin samples: {}",
-                        dir.display(),
-                        problems.join("; ")
+                    trf!(
+                        "Opened {display} · missing plugin samples: {join}",
+                        display = dir.display(),
+                        join = problems.join("; ")
                     )
                 };
             }
-            Err(e) => self.status = format!("Couldn't open: {e:#}"),
+            Err(e) => self.status = trf!("Couldn't open: {e}", e = format!("{:#}", e)),
         }
     }
 
@@ -1219,7 +1261,7 @@ impl App {
             _ => {
                 let name = format!("{}.{PROJECT_EXTENSION}", self.session.project.name);
                 match rfd::FileDialog::new()
-                    .set_title("Save project")
+                    .set_title(tr("Save project"))
                     .set_file_name(name)
                     .save_file()
                 {
@@ -1233,14 +1275,14 @@ impl App {
         }
         match io::save_project(&self.session.project, &path) {
             Ok(()) => {
-                self.status = format!("Saved {}", path.display());
+                self.status = trf!("Saved {display}", display = path.display());
                 recovery::remember(&mut self.recent, &path);
                 self.session.mark_saved(path);
                 self.autosave.discard();
                 true
             }
             Err(e) => {
-                self.status = format!("Couldn't save: {e:#}");
+                self.status = trf!("Couldn't save: {e}", e = format!("{:#}", e));
                 false
             }
         }
@@ -1248,8 +1290,8 @@ impl App {
 
     fn import_audio_dialog(&mut self) {
         let Some(files) = rfd::FileDialog::new()
-            .set_title("Import audio")
-            .add_filter("Audio", &AUDIO_EXTENSIONS)
+            .set_title(tr("Import audio"))
+            .add_filter(tr("Audio"), &AUDIO_EXTENSIONS)
             .pick_files()
         else {
             return;
@@ -1259,8 +1301,8 @@ impl App {
 
     fn import_midi_dialog(&mut self) {
         if let Some(file) = rfd::FileDialog::new()
-            .set_title("Import MIDI")
-            .add_filter("MIDI", &MIDI_EXTENSIONS)
+            .set_title(tr("Import MIDI"))
+            .add_filter(tr("MIDI"), &MIDI_EXTENSIONS)
             .pick_file()
         {
             self.import_files(vec![file]);
@@ -1276,16 +1318,20 @@ impl App {
             MidiScope::Clip(id) => p.clip(id).map_or(p.name.clone(), |c| c.name.clone()),
         };
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Export MIDI")
-            .add_filter("MIDI", &MIDI_EXTENSIONS)
+            .set_title(tr("Export MIDI"))
+            .add_filter(tr("MIDI"), &MIDI_EXTENSIONS)
             .set_file_name(format!("{}.mid", audio3ditor_core::export::safe_name(&name)))
             .save_file()
         else {
             return;
         };
         self.status = match io::export_midi(p, scope, &path) {
-            Ok(notes) => format!("Exported {notes} notes to {}", path.display()),
-            Err(e) => format!("Couldn't export MIDI: {e:#}"),
+            Ok(notes) => trf!(
+                "Exported {notes} notes to {display}",
+                notes = notes,
+                display = path.display()
+            ),
+            Err(e) => trf!("Couldn't export MIDI: {e}", e = format!("{:#}", e)),
         };
     }
 
@@ -1336,7 +1382,7 @@ impl App {
 
     fn guard_open(&mut self, path: PathBuf) {
         if self.session.dirty {
-            self.status = "Save or discard your changes before opening another project".into();
+            self.status = tr("Save or discard your changes before opening another project").into();
         } else {
             self.open_path(&path);
         }
@@ -1378,9 +1424,9 @@ impl App {
                         p.clip_mut(clip).unwrap().name = name;
                     }
                 }
-                self.status = format!("Imported {}", path.display());
+                self.status = trf!("Imported {display}", display = path.display());
             }
-            Err(e) => self.status = format!("Couldn't import MIDI: {e:#}"),
+            Err(e) => self.status = trf!("Couldn't import MIDI: {e}", e = format!("{:#}", e)),
         }
     }
 
@@ -1407,9 +1453,9 @@ impl App {
                     let clip = edit::add_audio_clip(p, track, source, loaded.at);
                     self.selection.set(clip);
                     self.selected_track = Some(track);
-                    self.status = format!("Imported {name}");
+                    self.status = trf!("Imported {name}", name = name);
                 }
-                Err(e) => self.status = format!("Couldn't import {name}: {e}"),
+                Err(e) => self.status = trf!("Couldn't import {name}: {e}", name = name, e = e),
             }
         }
     }
@@ -1582,21 +1628,27 @@ impl App {
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         egui::menu::bar(ui, |ui| {
-            ui.menu_button("File", |ui| {
-                if ui.button("New Project          ⌘N").clicked() {
+            ui.menu_button(tr("File"), |ui| {
+                if ui
+                    .add(egui::Button::new(tr("New Project")).shortcut_text("⌘N"))
+                    .clicked()
+                {
                     self.guard(Pending::New, &ctx);
                     ui.close_menu();
                 }
-                if ui.button("New Demo Song").clicked() {
+                if ui.button(tr("New Demo Song")).clicked() {
                     self.guard(Pending::Demo, &ctx);
                     ui.close_menu();
                 }
-                if ui.button("Open…                    ⌘O").clicked() {
+                if ui
+                    .add(egui::Button::new(tr("Open…")).shortcut_text("⌘O"))
+                    .clicked()
+                {
                     self.guard(Pending::Open, &ctx);
                     ui.close_menu();
                 }
                 ui.add_enabled_ui(!self.recent.is_empty(), |ui| {
-                    ui.menu_button("Open Recent", |ui| {
+                    ui.menu_button(tr("Open Recent"), |ui| {
                         let mut open = None;
                         for path in &self.recent {
                             let name = path.file_stem().map_or_else(
@@ -1606,7 +1658,10 @@ impl App {
                             if ui
                                 .add_enabled(path.exists(), egui::Button::new(name))
                                 .on_hover_text(path.display().to_string())
-                                .on_disabled_hover_text(format!("{} is missing", path.display()))
+                                .on_disabled_hover_text(trf!(
+                                    "{display} is missing",
+                                    display = path.display()
+                                ))
                                 .clicked()
                             {
                                 open = Some(path.clone());
@@ -1614,7 +1669,7 @@ impl App {
                             }
                         }
                         ui.separator();
-                        if ui.button("Clear Menu").clicked() {
+                        if ui.button(tr("Clear Menu")).clicked() {
                             self.recent.clear();
                             ui.close_menu();
                         }
@@ -1624,36 +1679,54 @@ impl App {
                     });
                 });
                 ui.separator();
-                if ui.button("Save                       ⌘S").clicked() {
+                if ui
+                    .add(egui::Button::new(tr("Save")).shortcut_text("⌘S"))
+                    .clicked()
+                {
                     self.save(false);
                     ui.close_menu();
                 }
-                if ui.button("Save As…               ⇧⌘S").clicked() {
+                if ui
+                    .add(egui::Button::new(tr("Save As…")).shortcut_text("⇧⌘S"))
+                    .clicked()
+                {
                     self.save(true);
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button("Audio Settings…      ⌘,").clicked() {
+                if ui
+                    .add(egui::Button::new(tr("Audio Settings…")).shortcut_text("⌘,"))
+                    .clicked()
+                {
                     ui.close_menu();
                     self.device_window.show(&self.devices);
                 }
-                if ui.button("Import Audio…        ⌘I").clicked() {
+                if ui
+                    .add(egui::Button::new(tr("Import Audio…")).shortcut_text("⌘I"))
+                    .clicked()
+                {
                     ui.close_menu();
                     self.import_audio_dialog();
                 }
-                if ui.button("Import MIDI…").clicked() {
+                if ui.button(tr("Import MIDI…")).clicked() {
                     ui.close_menu();
                     self.import_midi_dialog();
                 }
-                if ui.button("Export Mixdown…    ⌘E").clicked() {
+                if ui
+                    .add(egui::Button::new(tr("Export Mixdown…")).shortcut_text("⌘E"))
+                    .clicked()
+                {
                     ui.close_menu();
                     export::open(self, export::What::Mix);
                 }
-                if ui.button("Export Stems…     ⇧⌘E").clicked() {
+                if ui
+                    .add(egui::Button::new(tr("Export Stems…")).shortcut_text("⇧⌘E"))
+                    .clicked()
+                {
                     ui.close_menu();
                     export::open(self, export::What::Stems);
                 }
-                if ui.button("Export MIDI…").clicked() {
+                if ui.button(tr("Export MIDI…")).clicked() {
                     ui.close_menu();
                     self.export_midi_dialog(MidiScope::All);
                 }
@@ -1661,7 +1734,7 @@ impl App {
                     .selected_track
                     .filter(|&id| self.session.project.track(id).is_some());
                 if ui
-                    .add_enabled(track.is_some(), egui::Button::new("Export Selected Track…"))
+                    .add_enabled(track.is_some(), egui::Button::new(tr("Export Selected Track…")))
                     .clicked()
                 {
                     ui.close_menu();
@@ -1672,7 +1745,7 @@ impl App {
                 if ui
                     .add_enabled(
                         self.selection.primary().is_some(),
-                        egui::Button::new("Export Selected Clip…"),
+                        egui::Button::new(tr("Export Selected Clip…")),
                     )
                     .clicked()
                 {
@@ -1682,16 +1755,19 @@ impl App {
                     }
                 }
                 ui.separator();
-                if ui.button("Quit                       ⌘Q").clicked() {
+                if ui
+                    .add(egui::Button::new(tr("Quit")).shortcut_text("⌘Q"))
+                    .clicked()
+                {
                     ui.close_menu();
                     self.guard(Pending::Quit, &ctx);
                 }
             });
-            ui.menu_button("Edit", |ui| {
+            ui.menu_button(tr("Edit"), |ui| {
                 if ui
                     .add_enabled(
                         self.session.can_undo(),
-                        egui::Button::new("Undo                ⌘Z"),
+                        egui::Button::new(tr("Undo")).shortcut_text("⌘Z"),
                     )
                     .clicked()
                 {
@@ -1701,7 +1777,7 @@ impl App {
                 if ui
                     .add_enabled(
                         self.session.can_redo(),
-                        egui::Button::new("Redo              ⇧⌘Z"),
+                        egui::Button::new(tr("Redo")).shortcut_text("⇧⌘Z"),
                     )
                     .clicked()
                 {
@@ -1713,7 +1789,7 @@ impl App {
                 let notes = self.note_clip().is_some();
                 let has_notes = notes && !self.piano.selected.is_empty();
                 if ui
-                    .add_enabled(has_clip, egui::Button::new("Copy                ⌘C"))
+                    .add_enabled(has_clip, egui::Button::new(tr("Copy")).shortcut_text("⌘C"))
                     .clicked()
                 {
                     self.edit_copy();
@@ -1722,7 +1798,7 @@ impl App {
                 if ui
                     .add_enabled(
                         !self.clipboard.is_empty() || (notes && !self.note_clipboard.is_empty()),
-                        egui::Button::new("Paste               ⌘V"),
+                        egui::Button::new(tr("Paste")).shortcut_text("⌘V"),
                     )
                     .clicked()
                 {
@@ -1730,56 +1806,69 @@ impl App {
                     ui.close_menu();
                 }
                 if ui
-                    .add_enabled(has_clip, egui::Button::new("Duplicate         ⌘D"))
+                    .add_enabled(has_clip, egui::Button::new(tr("Duplicate")).shortcut_text("⌘D"))
                     .clicked()
                 {
                     self.edit_duplicate();
                     ui.close_menu();
                 }
-                if ui.button("Split at Playhead  S").clicked() {
+                if ui
+                    .add(egui::Button::new(tr("Split at Playhead")).shortcut_text("S"))
+                    .clicked()
+                {
                     self.split_at_playhead();
                     ui.close_menu();
                 }
                 if ui
-                    .add_enabled(has_clip, egui::Button::new("Loop Selection     ⌘L"))
+                    .add_enabled(
+                        has_clip,
+                        egui::Button::new(tr("Loop Selection")).shortcut_text("⌘L"),
+                    )
                     .clicked()
                 {
                     self.loop_selection();
                     ui.close_menu();
                 }
-                ui.menu_button("Move Clips", |ui| {
+                ui.menu_button(tr("Move Clips"), |ui| {
                     let step = self.snap_beats().max(0.25);
                     let bar = self.session.project.beats_per_bar_at(self.position_beats()) as f64;
-                    for (label, beats, tracks) in [
-                        ("Earlier by Grid      ⌘←", -step, 0),
-                        ("Later by Grid        ⌘→", step, 0),
-                        ("Earlier by a Bar   ⇧⌘←", -bar, 0),
-                        ("Later by a Bar     ⇧⌘→", bar, 0),
-                        ("Up a Track           ⌘↑", 0.0, -1),
-                        ("Down a Track         ⌘↓", 0.0, 1),
+                    for (label, shortcut, beats, tracks) in [
+                        (tr("Earlier by Grid"), "⌘←", -step, 0),
+                        (tr("Later by Grid"), "⌘→", step, 0),
+                        (tr("Earlier by a Bar"), "⇧⌘←", -bar, 0),
+                        (tr("Later by a Bar"), "⇧⌘→", bar, 0),
+                        (tr("Up a Track"), "⌘↑", 0.0, -1),
+                        (tr("Down a Track"), "⌘↓", 0.0, 1),
                     ] {
-                        if ui.add_enabled(has_clip, egui::Button::new(label)).clicked() {
+                        let button = egui::Button::new(label).shortcut_text(shortcut);
+                        if ui.add_enabled(has_clip, button).clicked() {
                             self.nudge_selection(beats, tracks);
                             ui.close_menu();
                         }
                     }
                 });
-                ui.menu_button("Time", |ui| self.time_menu(ui));
+                ui.menu_button(tr("Time"), |ui| self.time_menu(ui));
                 ui.separator();
-                if ui.button("Add Marker            M").clicked() {
+                if ui
+                    .add(egui::Button::new(tr("Add Marker")).shortcut_text("M"))
+                    .clicked()
+                {
                     self.add_marker_at_playhead();
                     ui.close_menu();
                 }
                 let markers = !self.session.project.markers.is_empty();
                 if ui
-                    .add_enabled(markers, egui::Button::new("Previous Marker   ⌥←"))
+                    .add_enabled(
+                        markers,
+                        egui::Button::new(tr("Previous Marker")).shortcut_text("⌥←"),
+                    )
                     .clicked()
                 {
                     self.jump_to_marker(false);
                     ui.close_menu();
                 }
                 if ui
-                    .add_enabled(markers, egui::Button::new("Next Marker         ⌥→"))
+                    .add_enabled(markers, egui::Button::new(tr("Next Marker")).shortcut_text("⌥→"))
                     .clicked()
                 {
                     self.jump_to_marker(true);
@@ -1787,7 +1876,7 @@ impl App {
                 }
                 ui.separator();
                 if ui
-                    .add_enabled(has_clip, egui::Button::new("Delete               ⌫"))
+                    .add_enabled(has_clip, egui::Button::new(tr("Delete")).shortcut_text("⌫"))
                     .clicked()
                 {
                     self.edit_delete();
@@ -1795,16 +1884,16 @@ impl App {
                 }
                 ui.separator();
                 let all = if notes {
-                    "Select All Notes  ⌘A"
+                    tr("Select All Notes")
                 } else {
-                    "Select All Clips   ⌘A"
+                    tr("Select All Clips")
                 };
-                if ui.button(all).clicked() {
+                if ui.add(egui::Button::new(all).shortcut_text("⌘A")).clicked() {
                     self.edit_select_all();
                     ui.close_menu();
                 }
                 if ui
-                    .add_enabled(has_clip, egui::Button::new("Deselect             Esc"))
+                    .add_enabled(has_clip, egui::Button::new(tr("Deselect")).shortcut_text("Esc"))
                     .clicked()
                 {
                     if has_notes {
@@ -1815,94 +1904,115 @@ impl App {
                     ui.close_menu();
                 }
             });
-            ui.menu_button("Track", |ui| {
-                if ui.button("New Audio Track            ⌘T").clicked() {
+            ui.menu_button(tr("Track"), |ui| {
+                if ui
+                    .add(egui::Button::new(tr("New Audio Track")).shortcut_text("⌘T"))
+                    .clicked()
+                {
                     self.add_track(TrackKind::Audio);
                     ui.close_menu();
                 }
-                if ui.button("New Instrument Track   ⇧⌘T").clicked() {
+                if ui
+                    .add(egui::Button::new(tr("New Instrument Track")).shortcut_text("⇧⌘T"))
+                    .clicked()
+                {
                     self.add_track(TrackKind::Instrument);
                     ui.close_menu();
                 }
                 if let Some(id) = self.selected_track {
                     ui.separator();
-                    if ui.button("Move Up").clicked() {
+                    if ui.button(tr("Move Up")).clicked() {
                         edit::move_track(&mut self.session.project, id, -1);
                         ui.close_menu();
                     }
-                    if ui.button("Move Down").clicked() {
+                    if ui.button(tr("Move Down")).clicked() {
                         edit::move_track(&mut self.session.project, id, 1);
                         ui.close_menu();
                     }
-                    if ui.button("Duplicate Track").clicked() {
+                    if ui.button(tr("Duplicate Track")).clicked() {
                         self.duplicate_track(id);
                         ui.close_menu();
                     }
                     ui.separator();
                     let frozen = self.session.project.track(id).is_some_and(|t| t.frozen.is_some());
-                    if ui.button("Bounce in Place").clicked() {
+                    if ui.button(tr("Bounce in Place")).clicked() {
                         self.bounce_track(id);
                         ui.close_menu();
                     }
-                    if ui.button(if frozen { "Unfreeze" } else { "Freeze" }).clicked() {
+                    if ui
+                        .button(if frozen { tr("Unfreeze") } else { tr("Freeze") })
+                        .clicked()
+                    {
                         self.toggle_freeze(id);
                         ui.close_menu();
                     }
                     ui.separator();
-                    if ui.button("Delete Track").clicked() {
+                    if ui.button(tr("Delete Track")).clicked() {
                         self.delete_track(id);
                         ui.close_menu();
                     }
                 }
             });
             plugins::menu(self, ui);
-            ui.menu_button("View", |ui| {
-                if ui
-                    .selectable_label(
-                        self.show_bottom && self.bottom == BottomTab::Mixer,
-                        "Mixer      Tab",
-                    )
-                    .clicked()
+            ui.menu_button(tr("View"), |ui| {
+                let mixer = egui::Button::new(tr("Mixer"))
+                    .shortcut_text("Tab")
+                    .selected(self.show_bottom && self.bottom == BottomTab::Mixer);
+                if ui.add(mixer).clicked()
                 {
                     self.show_bottom = true;
                     self.bottom = BottomTab::Mixer;
                     ui.close_menu();
                 }
                 if ui
-                    .selectable_label(self.show_bottom && self.bottom == BottomTab::Editor, "Editor")
+                    .selectable_label(self.show_bottom && self.bottom == BottomTab::Editor, tr("Editor"))
                     .clicked()
                 {
                     self.show_bottom = true;
                     self.bottom = BottomTab::Editor;
                     ui.close_menu();
                 }
-                if ui.checkbox(&mut self.show_bottom, "Show Bottom Panel").clicked() {
+                if ui.checkbox(&mut self.show_bottom, tr("Show Bottom Panel")).clicked() {
                     ui.close_menu();
                 }
-                ui.checkbox(&mut self.view.follow, "Follow Playhead");
-                ui.checkbox(&mut self.analyzer.open, "Spectrum Analyzer")
-                    .on_hover_text("The master's spectrum, with the selected track's over it");
-                ui.checkbox(&mut self.snap_to_edges, "Snap to Clip Edges")
-                    .on_hover_text("Dragged clips and their edges snap to other clips, markers, the loop and the playhead; hold ⌥ to drag freely");
+                ui.checkbox(&mut self.view.follow, tr("Follow Playhead"));
+                ui.checkbox(&mut self.analyzer.open, tr("Spectrum Analyzer"))
+                    .on_hover_text(tr("The master's spectrum, with the selected track's over it"));
+                ui.checkbox(&mut self.snap_to_edges, tr("Snap to Clip Edges"))
+                    .on_hover_text(tr("Dragged clips and their edges snap to other clips, markers, the loop and the playhead; hold ⌥ to drag freely"));
+                ui.separator();
+                ui.menu_button(tr("Language"), |ui| {
+                    let system = i18n::Lang::system();
+                    let mut choice = self.language;
+                    ui.radio_value(&mut choice, None, trf!("System ({name})", name = system.name()));
+                    for lang in i18n::Lang::ALL {
+                        ui.radio_value(&mut choice, Some(lang), lang.name());
+                    }
+                    if choice != self.language {
+                        self.language = choice;
+                        i18n::set_lang(choice.unwrap_or(system));
+                        ui.close_menu();
+                    }
+                });
             });
-            ui.menu_button("Help", |ui| {
+            ui.menu_button(tr("Help"), |ui| {
                 ui.label(format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION")));
                 update::menu(self, ui);
                 licenses::menu(self, ui);
                 ui.separator();
                 for (k, v) in [
-                    ("Space", "Play / Stop"),
-                    ("R", "Record"),
-                    ("Return", "Go to start"),
-                    ("← →", "Move playhead"),
-                    ("S", "Split at playhead"),
-                    ("L / K", "Loop / Metronome"),
-                    ("⌘D, ⌘C, ⌘V", "Duplicate, copy, paste"),
-                    ("Tab", "Mixer / Editor"),
-                    ("⌘ + scroll", "Zoom"),
-                    ("⌥ while dragging", "Ignore the grid"),
-                    ("Shift-drag ruler", "Set loop"),
-                    ("Double-click lane", "New MIDI clip"),
+                    ("Space", tr("Play / Stop")),
+                    ("R", tr("Record")),
+                    ("Return", tr("Go to start")),
+                    ("← →", tr("Move playhead")),
+                    ("S", tr("Split at playhead")),
+                    ("L / K", tr("Loop / Metronome")),
+                    ("⌘D, ⌘C, ⌘V", tr("Duplicate, copy, paste")),
+                    ("Tab", tr("Mixer / Editor")),
+                    ("⌘ + scroll", tr("Zoom")),
+                    ("⌥ while dragging", tr("Ignore the grid")),
+                    ("Shift-drag ruler", tr("Set loop")),
+                    ("Double-click lane", tr("New MIDI clip")),
                 ] {
                     ui.horizontal(|ui| {
                         ui.add_sized([120.0, 16.0], egui::Label::new(egui::RichText::new(k).strong()));
@@ -1917,21 +2027,23 @@ impl App {
         recovery::window(self, ctx);
         if let Some(action) = self.pending.clone() {
             let mut choice = None;
-            egui::Window::new("Unsaved changes")
+            egui::Window::new(tr("Unsaved changes"))
+                // The same window whatever the language.
+                .id(egui::Id::new("Unsaved changes window"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label("Do you want to save the changes to this project?");
+                    ui.label(tr("Do you want to save the changes to this project?"));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Save").clicked() {
+                        if ui.button(tr("Save")).clicked() {
                             choice = Some(1);
                         }
-                        if ui.button("Don't Save").clicked() {
+                        if ui.button(tr("Don't Save")).clicked() {
                             choice = Some(2);
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(tr("Cancel")).clicked() {
                             choice = Some(0);
                         }
                     });
@@ -1964,13 +2076,17 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let p = &self.session.project;
                 ui.label(
-                    egui::RichText::new(format!("{} tracks · {} sources", p.tracks.len(), p.sources.len()))
-                        .color(theme::TEXT_DIM)
-                        .small(),
+                    egui::RichText::new(trf!(
+                        "{tracks} tracks · {sources} sources",
+                        tracks = p.tracks.len(),
+                        sources = p.sources.len()
+                    ))
+                    .color(theme::TEXT_DIM)
+                    .small(),
                 );
                 if self.loading > 0 {
                     ui.spinner();
-                    ui.label(egui::RichText::new("Importing…").small());
+                    ui.label(egui::RichText::new(tr("Importing…")).small());
                 }
             });
         });
@@ -2011,6 +2127,7 @@ impl eframe::App for App {
         devices::save_offset(self.record_offset_ms, storage);
         devices::save_midi(self.midi_port.as_deref(), storage);
         storage.set_string(SNAP_TO_EDGES_KEY, self.snap_to_edges.to_string());
+        storage.set_string(LANGUAGE_KEY, self.language.map_or("", |l| l.code()).to_string());
         recovery::save_recent(&self.recent, storage);
     }
 
@@ -2075,8 +2192,8 @@ impl eframe::App for App {
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.bottom, BottomTab::Mixer, "Mixer");
-                        ui.selectable_value(&mut self.bottom, BottomTab::Editor, "Editor");
+                        ui.selectable_value(&mut self.bottom, BottomTab::Mixer, tr("Mixer"));
+                        ui.selectable_value(&mut self.bottom, BottomTab::Editor, tr("Editor"));
                     });
                     ui.separator();
                     match self.bottom {

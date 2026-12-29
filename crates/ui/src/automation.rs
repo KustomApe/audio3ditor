@@ -2,6 +2,7 @@
 //! over time. A track's lanes are under its clips; the buses' and the master's are in rows of
 //! their own below the last track.
 
+use crate::i18n::tr;
 use audio3ditor_core::edit;
 use audio3ditor_types::{Automatable, AutomationLane, AutomationParam, ParamSpec, Project, Strip, Unit};
 use egui::{Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -38,7 +39,7 @@ fn others(project: &Project) -> Vec<(Strip, String, Color32)> {
         .buses
         .iter()
         .map(|b| (Strip::Bus(b.id), b.name.clone(), theme::track_color(b.color)))
-        .chain([(Strip::Master, "Master".to_owned(), theme::ACCENT)])
+        .chain([(Strip::Master, tr("Master").to_owned(), theme::ACCENT)])
         .collect()
 }
 
@@ -229,11 +230,11 @@ pub fn input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
 
 fn lane_menu(app: &mut App, ui: &mut Ui, strip: Strip, param: AutomationParam, name: &str) {
     let p = &mut app.session.project;
-    if ui.button(format!("Clear {name} Automation")).clicked() {
+    if ui.button(trf!("Clear {name} Automation", name = name)).clicked() {
         edit::clear_automation(p, strip, param);
         ui.close_menu();
     }
-    if ui.button("Hide Lane").clicked() {
+    if ui.button(tr("Hide Lane")).clicked() {
         edit::show_automation(p, strip, param, false);
         ui.close_menu();
     }
@@ -255,7 +256,7 @@ pub fn menu(ui: &mut Ui, strip: &dyn Automatable) -> Option<(AutomationParam, bo
             ui.close_menu();
         }
     };
-    ui.menu_button("Automation", |ui| {
+    ui.menu_button(tr("Automation"), |ui| {
         for param in AutomationParam::MIX {
             if let Some(spec) = strip.spec(param) {
                 item(ui, param, &spec.name);
@@ -331,7 +332,7 @@ pub fn draw(app: &App, ui: &Ui, geo: &Geometry) {
             painter.text(
                 pos2(rect.left() + 8.0, rect.center().y),
                 Align2::LEFT_CENTER,
-                "Click to add a point",
+                tr("Click to add a point"),
                 FontId::proportional(10.0),
                 theme::TEXT_DIM,
             );
@@ -431,7 +432,7 @@ pub fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
         let (text, tint) = if s.is_automated(row.param) {
             (row.spec.format(s.automated(row.param, position)), theme::TEXT)
         } else {
-            ("not automated".to_owned(), theme::TEXT_DIM)
+            (tr("not automated").to_owned(), theme::TEXT_DIM)
         };
         painter.text(
             pos2(rect.left() + 14.0, rect.center().y + 8.0),
@@ -447,7 +448,7 @@ pub fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                 egui::Id::new(("hide-automation", row.strip, row.param)),
                 Sense::click(),
             )
-            .on_hover_text("Hide this lane; its points stay");
+            .on_hover_text(tr("Hide this lane; its points stay"));
         painter.text(
             close.center(),
             Align2::CENTER_CENTER,

@@ -8,6 +8,8 @@ English · [日本語](./guide.md)
 - **Middle**: the timeline. Track headers on the left (name, M = mute, S = solo, R = record arm, I = input monitoring, volume, meter) and the ruler on top.
 - **Bottom**: the Mixer and Editor tabs (switch with Tab).
 
+**Language**: the app is in English or Japanese, following macOS's language settings. Switch it in **View ▸ Language**; the choice is remembered. Effect and synth parameter names (Attack, Mix and so on) are in English in both.
+
 **Tempo and metronome**: tap the Tap button next to BPM, or the T key, in time with the music, and the tempo follows the gaps between the last eight taps (pause for two seconds to start over). Right-click the Click button to set the metronome's volume and sound (Click, Woodblock or Beep), whether the first beat of each bar is accented, whether it plays only while recording, and the count-in before recording. The settings are saved with the project.
 
 **Tempo changes**: right-click the ruler and choose **Add Tempo Change Here** to change the tempo from there on. Each tempo shows as a flag such as "♩120" in the ruler: drag a flag to move the change, or right-click it to set its tempo or delete it (**Delete Tempo Change**). The first flag is the song's starting tempo. The BPM field and tap tempo set the tempo in force at the playhead. MIDI notes and the metronome keep to the beat, and so does a tremolo synced to the tempo. Audio clips keep their length in seconds, so one that crosses a tempo change covers a different number of beats. Insert Bars and Delete Loop Range move tempo changes along with everything else, and MIDI files keep them when imported or exported.

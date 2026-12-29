@@ -1,6 +1,7 @@
 //! Autosave while a project has unsaved changes, the offer to recover it after a crash, and the
 //! list of recently opened projects.
 
+use crate::i18n::tr;
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -47,7 +48,7 @@ impl Autosaver {
         self.job
             .take()?
             .join()
-            .unwrap_or(Err("the autosave stopped".into()))
+            .unwrap_or(Err(tr("the autosave stopped").into()))
             .err()
     }
 
@@ -86,7 +87,7 @@ pub(crate) fn tick(app: &mut App, ctx: &Context) {
     let a = &mut app.autosave;
     if a.job.as_ref().is_some_and(JoinHandle::is_finished) {
         if let Some(e) = a.finish() {
-            app.status = format!("Couldn't autosave: {e}");
+            app.status = trf!("Couldn't autosave: {e}", e = e);
         }
     }
     let a = &mut app.autosave;
@@ -111,12 +112,12 @@ pub(crate) fn tick(app: &mut App, ctx: &Context) {
 /// "3 minutes ago" and the like.
 fn ago(secs: u64) -> String {
     match secs {
-        0..60 => "less than a minute ago".into(),
-        60..120 => "a minute ago".into(),
-        120..3600 => format!("{} minutes ago", secs / 60),
-        3600..7200 => "an hour ago".into(),
-        7200..172_800 => format!("{} hours ago", secs / 3600),
-        _ => format!("{} days ago", secs / 86_400),
+        0..60 => tr("less than a minute ago").into(),
+        60..120 => tr("a minute ago").into(),
+        120..3600 => trf!("{n} minutes ago", n = secs / 60),
+        3600..7200 => tr("an hour ago").into(),
+        7200..172_800 => trf!("{n} hours ago", n = secs / 3600),
+        _ => trf!("{n} days ago", n = secs / 86_400),
     }
 }
 
@@ -128,23 +129,23 @@ pub(crate) fn window(app: &mut App, ctx: &Context) {
     let mut choice = None;
     egui::Modal::new(egui::Id::new("recover")).show(ctx, |ui| {
         ui.set_max_width(360.0);
-        ui.heading("Recover unsaved changes?");
+        ui.heading(tr("Recover unsaved changes?"));
         ui.add_space(6.0);
-        ui.label(format!(
-            "{} quit before the changes to “{}” were saved. They were autosaved {}.",
-            audio3ditor_core::APP_NAME,
-            offer.name,
-            ago(offer.age_secs()),
+        ui.label(trf!(
+            "{app} quit before the changes to “{name}” were saved. They were autosaved {ago}.",
+            app = audio3ditor_core::APP_NAME,
+            name = offer.name,
+            ago = ago(offer.age_secs())
         ));
         if let Some(origin) = &offer.origin {
             ui.label(egui::RichText::new(origin.display().to_string()).small().weak());
         }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if ui.button("Recover").clicked() {
+            if ui.button(tr("Recover")).clicked() {
                 choice = Some(true);
             }
-            if ui.button("Discard").clicked() {
+            if ui.button(tr("Discard")).clicked() {
                 choice = Some(false);
             }
         });
@@ -154,7 +155,7 @@ pub(crate) fn window(app: &mut App, ctx: &Context) {
         Some(false) => {
             app.autosave.offer = None;
             app.autosave.discard();
-            app.status = "Discarded the autosaved changes".into();
+            app.status = tr("Discarded the autosaved changes").into();
         }
         None => {}
     }
@@ -173,14 +174,17 @@ fn recover(app: &mut App, offer: Recovery) {
             app.replace_session(Session::new(project, offer.origin.clone()));
             app.session.dirty = true;
             app.autosave.start(&app.session);
-            app.status = format!("Recovered “{}” — save it to keep the changes", offer.name);
+            app.status = trf!(
+                "Recovered “{name}” — save it to keep the changes",
+                name = offer.name
+            );
             if !problems.is_empty() {
-                app.status += &format!(" · missing plugin samples: {}", problems.join("; "));
+                app.status += &trf!(" · missing plugin samples: {join}", join = problems.join("; "));
             }
         }
         Err(e) => {
             app.autosave.offer = None;
-            app.status = format!("Couldn't recover the autosave: {e:#}");
+            app.status = trf!("Couldn't recover the autosave: {e}", e = format!("{:#}", e));
         }
     }
 }

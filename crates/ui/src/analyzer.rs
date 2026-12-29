@@ -1,5 +1,6 @@
 //! The spectrum analyser window: the master's spectrum, with the selected track's over it.
 
+use crate::i18n::tr;
 use audio3ditor_dsp::spectrum::spectrum_db;
 use egui::{Align2, Context, CornerRadius, FontId, Pos2, Rect, Stroke, pos2, vec2};
 
@@ -75,7 +76,9 @@ pub(crate) fn window(app: &mut App, ctx: &Context) {
         .and_then(|id| app.session.project.track(id))
         .map(|t| (t.name.clone(), theme::track_color(t.color)));
     let mut open = true;
-    egui::Window::new("Spectrum Analyzer")
+    egui::Window::new(tr("Spectrum Analyzer"))
+        // The same window whatever the language.
+        .id(egui::Id::new("Spectrum Analyzer window"))
         .open(&mut open)
         .default_size(vec2(520.0, 260.0))
         .min_size(vec2(320.0, 160.0))
@@ -104,7 +107,7 @@ pub(crate) fn window(app: &mut App, ctx: &Context) {
                 &mut app.analyzer.master,
                 levels(&spectrum_db(&master), rate, rect),
             );
-            let mut legend = vec![("Master", theme::TEXT)];
+            let mut legend = vec![(tr("Master"), theme::TEXT)];
             if let Some((name, color)) = &track_name {
                 settle(&mut app.analyzer.track, levels(&spectrum_db(&track), rate, rect));
                 let fill: Vec<Pos2> = curve(rect, &app.analyzer.track);

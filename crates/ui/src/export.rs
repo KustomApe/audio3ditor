@@ -1,5 +1,6 @@
 //! The Export window and the background thread that renders the files.
 
+use crate::i18n::tr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
@@ -25,10 +26,10 @@ pub enum What {
 impl What {
     fn label(self, p: &Project) -> String {
         match self {
-            What::Mix => "Mixdown".into(),
-            What::Stems => "Stems (one file per track)".into(),
-            What::Track(id) => format!("Track: {}", p.track(id).map_or("?", |t| &t.name)),
-            What::Clip(id) => format!("Clip: {}", p.clip(id).map_or("?", |c| &c.name)),
+            What::Mix => tr("Mixdown").into(),
+            What::Stems => tr("Stems (one file per track)").into(),
+            What::Track(id) => trf!("Track: {name}", name = p.track(id).map_or("?", |t| &t.name)),
+            What::Clip(id) => trf!("Clip: {name}", name = p.clip(id).map_or("?", |c| &c.name)),
         }
     }
 
@@ -126,7 +127,7 @@ impl Exporter {
 /// Opens the Export window set to `what`.
 pub fn open(app: &mut App, what: What) {
     if app.export.job.is_some() {
-        app.status = "An export is already running".into();
+        app.status = tr("An export is already running").into();
         return;
     }
     app.export.what = what;
@@ -140,7 +141,7 @@ fn start(app: &mut App) {
     let ext = options.file_type.extension();
     let save = |name: String| {
         rfd::FileDialog::new()
-            .set_title("Export")
+            .set_title(tr("Export"))
             .add_filter(options.file_type.label(), &[ext])
             .set_file_name(format!("{}.{ext}", export::safe_name(&name)))
             .save_file()
@@ -151,18 +152,20 @@ fn start(app: &mut App) {
     };
     let (start_beats, end_beats) = clip_span.unwrap_or((options.start, options.end));
     if end_beats <= start_beats {
-        app.status = "There is nothing to export".into();
+        app.status = tr("There is nothing to export").into();
         return;
     }
     let (target, path) = match app.export.what {
         What::Stems => {
             if export::stem_tracks(p).is_empty() {
-                app.status = "No audible track has clips".into();
+                app.status = tr("No audible track has clips").into();
                 return;
             }
             (
                 None,
-                rfd::FileDialog::new().set_title("Export Stems To").pick_folder(),
+                rfd::FileDialog::new()
+                    .set_title(tr("Export Stems To"))
+                    .pick_folder(),
             )
         }
         What::Mix => (Some(Target::Mix), save(p.name.clone())),
@@ -185,24 +188,29 @@ fn start(app: &mut App) {
         let report = |f: f32| report.store(f.to_bits(), Ordering::Relaxed);
         let result = match target {
             Some(target) => export::export(&project, target, &path, &options, report).map(|r| {
-                let mut msg = format!(
-                    "Exported {} · {:.1} LUFS · peak {:.1} dB",
-                    path.display(),
-                    r.loudness.integrated,
-                    r.loudness.peak_db
+                let mut msg = trf!(
+                    "Exported {display} · {integrated} LUFS · peak {peak_db} dB",
+                    display = path.display(),
+                    integrated = format!("{:.1}", r.loudness.integrated),
+                    peak_db = format!("{:.1}", r.loudness.peak_db)
                 );
                 if r.gain_db.abs() >= 0.05 {
-                    msg += &format!(" · gain {:+.1} dB", r.gain_db);
+                    msg += &trf!(" · gain {gain_db} dB", gain_db = format!("{:+.1}", r.gain_db));
                 }
                 if r.limited_by_ceiling {
-                    msg += " · held back by the peak ceiling; add a Limiter to the master to go louder";
+                    msg += tr(" · held back by the peak ceiling; add a Limiter to the master to go louder");
                 }
                 msg
             }),
-            None => export::export_stems(&project, &path, &options, report)
-                .map(|files| format!("Exported {} stems to {}", files.len(), path.display())),
+            None => export::export_stems(&project, &path, &options, report).map(|files| {
+                trf!(
+                    "Exported {len} stems to {display}",
+                    len = files.len(),
+                    display = path.display()
+                )
+            }),
         };
-        let _ = tx.send(result.map_err(|e| format!("Export failed: {e:#}")));
+        let _ = tx.send(result.map_err(|e| trf!("Export failed: {e}", e = format!("{:#}", e))));
     });
     app.export.open = false;
     app.export.job = Some(Job { progress, done: rx });
@@ -230,7 +238,9 @@ pub fn window(app: &mut App, ctx: &Context) {
         let stems = export::stem_tracks(p).len();
         let mut open = true;
         let mut go = false;
-        egui::Window::new("Export")
+        egui::Window::new(tr("Export"))
+        // The same window whatever the language.
+        .id(egui::Id::new("Export window"))
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
@@ -241,7 +251,7 @@ pub fn window(app: &mut App, ctx: &Context) {
                     .num_columns(2)
                     .spacing([12.0, 8.0])
                     .show(ui, |ui| {
-                        ui.label("Export");
+                        ui.label(tr("Export"));
                         egui::ComboBox::from_id_salt("what")
                             .width(240.0)
                             .selected_text(e.what.label(p))
@@ -251,7 +261,7 @@ pub fn window(app: &mut App, ctx: &Context) {
                                 }
                             });
                         ui.end_row();
-                        ui.label("File type");
+                        ui.label(tr("File type"));
                         ui.horizontal(|ui| {
                             for t in FileType::ALL {
                                 ui.radio_value(&mut e.file_type, t, t.label());
@@ -266,7 +276,7 @@ pub fn window(app: &mut App, ctx: &Context) {
                             e.sample_rate = 48000;
                         }
                         ui.end_row();
-                        ui.label("Sample rate");
+                        ui.label(tr("Sample rate"));
                         egui::ComboBox::from_id_salt("rate")
                             .selected_text(format!("{} Hz", e.sample_rate))
                             .show_ui(ui, |ui| {
@@ -278,7 +288,7 @@ pub fn window(app: &mut App, ctx: &Context) {
                             });
                         ui.end_row();
                         if !e.file_type.has_sample_format() {
-                            ui.label("Bitrate");
+                            ui.label(tr("Bitrate"));
                             egui::ComboBox::from_id_salt("bitrate")
                                 .selected_text(format!("{} kbps", e.mp3_kbps))
                                 .show_ui(ui, |ui| {
@@ -287,9 +297,9 @@ pub fn window(app: &mut App, ctx: &Context) {
                                     }
                                 })
                                 .response
-                                .on_hover_text("Higher bitrates sound closer to the mix and make larger files; 320 kbps is the most MP3 allows");
+                                .on_hover_text(tr("Higher bitrates sound closer to the mix and make larger files; 320 kbps is the most MP3 allows"));
                         } else {
-                        ui.label("Format");
+                        ui.label(tr("Format"));
                         ui.horizontal(|ui| {
                             egui::ComboBox::from_id_salt("format")
                                 .selected_text(e.format.label())
@@ -300,25 +310,25 @@ pub fn window(app: &mut App, ctx: &Context) {
                                         });
                                     }
                                 });
-                            ui.add_enabled(!e.format.is_float(), egui::Checkbox::new(&mut e.dither, "Dither"))
-                                .on_hover_text("Adds faint noise before rounding to 16 or 24 bits, so quiet fades don't turn into distortion");
+                            ui.add_enabled(!e.format.is_float(), egui::Checkbox::new(&mut e.dither, tr("Dither")))
+                                .on_hover_text(tr("Adds faint noise before rounding to 16 or 24 bits, so quiet fades don't turn into distortion"));
                         });
                         }
                         ui.end_row();
-                        ui.label("Normalize");
+                        ui.label(tr("Normalize"));
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut e.normalize, "");
                             ui.add_enabled_ui(e.normalize, |ui| {
                                 // Show the mode that applies: stems always use peak, but the
                                 // loudness choice is kept for when the export kind changes back.
                                 let loudness = e.loudness();
-                                if ui.radio(!loudness, "Peak").clicked() {
+                                if ui.radio(!loudness, tr("Peak")).clicked() {
                                     e.by_loudness = false;
                                 }
                                 ui.add_enabled_ui(e.what != What::Stems, |ui| {
                                     if ui
-                                        .radio(loudness, "Loudness")
-                                        .on_disabled_hover_text("Stems are normalised by peak, so their balance stays the same")
+                                        .radio(loudness, tr("Loudness"))
+                                        .on_disabled_hover_text(tr("Stems are normalised by peak, so their balance stays the same"))
                                         .clicked()
                                     {
                                         e.by_loudness = true;
@@ -327,10 +337,10 @@ pub fn window(app: &mut App, ctx: &Context) {
                             });
                         })
                         .response
-                        .on_hover_text("Peak scales the export so its loudest sample hits a level. Loudness measures it (EBU R128) and brings it to a LUFS target. Stems share one gain, so their balance stays the same.");
+                        .on_hover_text(tr("Peak scales the export so its loudest sample hits a level. Loudness measures it (EBU R128) and brings it to a LUFS target. Stems share one gain, so their balance stays the same."));
                         ui.end_row();
                         if e.normalize && e.loudness() {
-                            ui.label("Target");
+                            ui.label(tr("Target"));
                             ui.horizontal(|ui| {
                                 ui.add(
                                     egui::DragValue::new(&mut e.lufs)
@@ -340,7 +350,7 @@ pub fn window(app: &mut App, ctx: &Context) {
                                         .suffix(" LUFS"),
                                 );
                                 egui::ComboBox::from_id_salt("lufs")
-                                    .selected_text("Presets")
+                                    .selected_text(tr("Presets"))
                                     .show_ui(ui, |ui| {
                                         for (label, lufs) in LOUDNESS_TARGETS {
                                             ui.selectable_value(&mut e.lufs, lufs, label);
@@ -348,7 +358,7 @@ pub fn window(app: &mut App, ctx: &Context) {
                                     });
                             });
                             ui.end_row();
-                            ui.label("Peak ceiling");
+                            ui.label(tr("Peak ceiling"));
                             ui.add(
                                 egui::DragValue::new(&mut e.ceiling_db)
                                     .range(-6.0..=0.0)
@@ -356,10 +366,10 @@ pub fn window(app: &mut App, ctx: &Context) {
                                     .fixed_decimals(1)
                                     .suffix(" dBFS"),
                             )
-                            .on_hover_text("Loudness normalisation never lifts the peak above this");
+                            .on_hover_text(tr("Loudness normalisation never lifts the peak above this"));
                             ui.end_row();
                         } else if e.normalize {
-                            ui.label("Peak");
+                            ui.label(tr("Peak"));
                             ui.add(
                                 egui::DragValue::new(&mut e.normalize_db)
                                     .range(-24.0..=0.0)
@@ -369,36 +379,35 @@ pub fn window(app: &mut App, ctx: &Context) {
                             );
                             ui.end_row();
                         }
-                        ui.label("Range");
+                        ui.label(tr("Range"));
                         if matches!(e.what, What::Clip(_)) {
-                            ui.label("The clip");
+                            ui.label(tr("The clip"));
                         } else {
                             ui.horizontal(|ui| {
-                                ui.radio_value(&mut e.loop_only, false, "Whole song");
+                                ui.radio_value(&mut e.loop_only, false, tr("Whole song"));
                                 ui.add_enabled_ui(has_loop, |ui| {
-                                    ui.radio_value(&mut e.loop_only, true, "Loop region")
+                                    ui.radio_value(&mut e.loop_only, true, tr("Loop region"))
                                 });
                             });
                         }
                         ui.end_row();
-                        ui.label("Tail");
+                        ui.label(tr("Tail"));
                         ui.add(egui::Slider::new(&mut e.tail, 0.0..=10.0).suffix(" s"));
                         ui.end_row();
                     });
                 let note = match e.what {
-                    What::Mix => "Everything you hear, through the master bus.".to_string(),
-                    What::Stems => format!(
-                        "{stems} file{} into a folder, one per audible track, all starting at zero. \
-                         Master effects and volume are left out.",
-                        if stems == 1 { "" } else { "s" }
-                    ),
-                    What::Track(_) => "The track as it sounds soloed, through the master bus.".into(),
-                    What::Clip(_) => "Only this clip, through its track and the master bus.".into(),
+                    What::Mix => tr("Everything you hear, through the master bus.").to_string(),
+                    What::Stems => match stems {
+                        1 => tr("1 file into a folder, one per audible track, all starting at zero. Master effects and volume are left out.").into(),
+                        _ => trf!("{stems} files into a folder, one per audible track, all starting at zero. Master effects and volume are left out.", stems = stems),
+                    },
+                    What::Track(_) => tr("The track as it sounds soloed, through the master bus.").into(),
+                    What::Clip(_) => tr("Only this clip, through its track and the master bus.").into(),
                 };
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(note).small().color(theme::TEXT_DIM));
                 ui.add_space(8.0);
-                let label = if e.what == What::Stems { "Choose Folder…" } else { "Export…" };
+                let label = if e.what == What::Stems { tr("Choose Folder…") } else { tr("Export…") };
                 if ui.button(label).clicked() {
                     go = true;
                 }
@@ -417,12 +426,14 @@ pub fn window(app: &mut App, ctx: &Context) {
                 app.export.job = None;
             }
             Err(mpsc::TryRecvError::Disconnected) => {
-                app.status = "Export failed".into();
+                app.status = tr("Export failed").into();
                 app.export.job = None;
             }
             Err(mpsc::TryRecvError::Empty) => {
                 let progress = f32::from_bits(job.progress.load(Ordering::Relaxed));
-                egui::Window::new("Exporting")
+                egui::Window::new(tr("Exporting"))
+                    // The same window whatever the language.
+                    .id(egui::Id::new("Exporting window"))
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])

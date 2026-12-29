@@ -1,6 +1,7 @@
 //! The bottom editor: a piano roll and synth panel for MIDI clips, and gain, fades and processing for
 //! audio clips.
 
+use crate::i18n::tr;
 use audio3ditor_core::edit;
 use audio3ditor_types::{
     AudioClip, ClipKind, FadeCurve, Id, LfoTarget, MAX_BPM, MIN_BPM, MidiClip, Note, Synth, TrackKind,
@@ -100,7 +101,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             if let Some(t) = track {
                 let mut side_ui = ui.new_child(egui::UiBuilder::new().max_rect(side));
                 let name = &app.session.project.tracks[t].name;
-                side_ui.label(RichText::new(format!("{name} · Instrument")).strong());
+                side_ui.label(RichText::new(trf!("{name} · Instrument", name = name)).strong());
                 plugins::instrument_panel(app, &mut side_ui, t);
             }
         }
@@ -115,18 +116,18 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             });
             if let Some(t) = track {
                 let name = &app.session.project.tracks[t].name;
-                ui.label(RichText::new(format!("{name} · Instrument")).strong());
+                ui.label(RichText::new(trf!("{name} · Instrument", name = name)).strong());
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(300.0);
                         plugins::instrument_panel(app, ui, t);
                     });
-                    ui.label(RichText::new("Double-click the track's lane to create a MIDI clip, then select it to edit its notes.").color(theme::TEXT_DIM));
+                    ui.label(RichText::new(tr("Double-click the track's lane to create a MIDI clip, then select it to edit its notes.")).color(theme::TEXT_DIM));
                 });
             } else {
                 ui.centered_and_justified(|ui| {
                     ui.label(
-                        RichText::new("Select a clip to edit it. Double-click an instrument lane to create a MIDI clip.")
+                        RichText::new(tr("Select a clip to edit it. Double-click an instrument lane to create a MIDI clip."))
                             .color(theme::TEXT_DIM),
                     );
                 });
@@ -147,7 +148,7 @@ pub fn synth_panel(ui: &mut Ui, synth: &mut Synth, status: &mut String) {
     };
     let percent = |v: f32| format!("{:.0}%", v * 100.0);
     ui.horizontal(|ui| {
-        ui.menu_button("Presets", |ui| presets_menu(ui, synth, status));
+        ui.menu_button(tr("Presets"), |ui| presets_menu(ui, synth, status));
         widgets::knob(ui, &mut synth.gain_db, -36.0..=0.0, d.gain_db, "Level", |v| {
             format!("{v:.1} dB")
         });
@@ -168,7 +169,7 @@ pub fn synth_panel(ui: &mut Ui, synth: &mut Synth, status: &mut String) {
                 "Detune",
                 |v| format!("{v:.0} ct"),
             )
-            .on_hover_text("Adds a copy this many cents sharp; 0 turns it off");
+            .on_hover_text(tr("Adds a copy this many cents sharp; 0 turns it off"));
             widgets::knob(ui, &mut synth.noise, 0.0..=1.0, d.noise, "Noise", percent);
         });
 
@@ -180,9 +181,9 @@ pub fn synth_panel(ui: &mut Ui, synth: &mut Synth, status: &mut String) {
         });
         ui.horizontal_wrapped(|ui| {
             widgets::knob(ui, &mut synth.osc2_mix, 0.0..=1.0, d.osc2_mix, "Mix", percent)
-                .on_hover_text("0% plays only oscillator 1, 100% only oscillator 2");
+                .on_hover_text(tr("0% plays only oscillator 1, 100% only oscillator 2"));
             ui.vertical(|ui| {
-                ui.label(RichText::new("Octave").small().color(theme::TEXT_DIM));
+                ui.label(RichText::new(tr("Octave")).small().color(theme::TEXT_DIM));
                 ui.add(
                     egui::DragValue::new(&mut synth.osc2_octave)
                         .range(-2..=2)
@@ -218,9 +219,11 @@ pub fn synth_panel(ui: &mut Ui, synth: &mut Synth, status: &mut String) {
                 format!("{v:.2}")
             });
             widgets::knob(ui, &mut synth.filter_env, -6.0..=6.0, d.filter_env, "Env", |v| {
-                format!("{v:+.1} oct")
+                trf!("{v} oct", v = format!("{:+.1}", v))
             })
-            .on_hover_text("How far the filter envelope moves the cutoff, in octaves; 0 turns it off");
+            .on_hover_text(tr(
+                "How far the filter envelope moves the cutoff, in octaves; 0 turns it off",
+            ));
         });
         ui.horizontal_wrapped(|ui| {
             widgets::knob(
@@ -264,7 +267,7 @@ pub fn synth_panel(ui: &mut Ui, synth: &mut Synth, status: &mut String) {
             }
         });
         ui.horizontal(|ui| {
-            ui.label("To");
+            ui.label(tr("To"));
             for target in LfoTarget::ALL {
                 if ui
                     .selectable_value(&mut synth.lfo_target, target, target.label())
@@ -292,11 +295,11 @@ pub fn synth_panel(ui: &mut Ui, synth: &mut Synth, status: &mut String) {
                 "Depth",
                 |v| match target {
                     LfoTarget::Pitch => format!("{v:.2} st"),
-                    LfoTarget::Cutoff => format!("{v:.2} oct"),
+                    LfoTarget::Cutoff => trf!("{v} oct", v = format!("{:.2}", v)),
                     LfoTarget::Volume => format!("{:.0}%", v * 100.0),
                 },
             )
-            .on_hover_text("0 turns the LFO off. Each note starts it from the beginning.");
+            .on_hover_text(tr("0 turns the LFO off. Each note starts it from the beginning."));
         });
     });
 }
@@ -312,33 +315,33 @@ fn presets_menu(ui: &mut Ui, synth: &mut Synth, status: &mut String) {
     for (name, preset) in presets::factory() {
         if ui.button(name).clicked() {
             *synth = preset;
-            *status = format!("Loaded the {name} preset");
+            *status = trf!("Loaded the {name} preset", name = name);
             ui.close_menu();
         }
     }
     ui.separator();
-    if ui.button("Load Preset…").clicked() {
+    if ui.button(tr("Load Preset…")).clicked() {
         ui.close_menu();
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Load synth preset")
-            .add_filter("Synth preset", &[presets::PRESET_EXTENSION])
+            .set_title(tr("Load synth preset"))
+            .add_filter(tr("Synth preset"), &[presets::PRESET_EXTENSION])
             .pick_file()
         {
             match presets::load_preset(&path) {
                 Ok((name, preset)) => {
                     *synth = preset;
-                    *status = format!("Loaded the {name} preset");
+                    *status = trf!("Loaded the {name} preset", name = name);
                 }
-                Err(e) => *status = format!("Couldn't load the preset: {e:#}"),
+                Err(e) => *status = trf!("Couldn't load the preset: {e}", e = format!("{:#}", e)),
             }
         }
     }
-    if ui.button("Save Preset…").clicked() {
+    if ui.button(tr("Save Preset…")).clicked() {
         ui.close_menu();
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Save synth preset")
+            .set_title(tr("Save synth preset"))
             .set_file_name(format!("Preset.{}", presets::PRESET_EXTENSION))
-            .add_filter("Synth preset", &[presets::PRESET_EXTENSION])
+            .add_filter(tr("Synth preset"), &[presets::PRESET_EXTENSION])
             .save_file()
         {
             let path = path.with_extension(presets::PRESET_EXTENSION);
@@ -346,8 +349,8 @@ fn presets_menu(ui: &mut Ui, synth: &mut Synth, status: &mut String) {
                 .file_stem()
                 .map_or_else(|| "Preset".into(), |s| s.to_string_lossy().into_owned());
             *status = match presets::save_preset(&path, &name, synth) {
-                Ok(()) => format!("Saved the {name} preset"),
-                Err(e) => format!("Couldn't save the preset: {e:#}"),
+                Ok(()) => trf!("Saved the {name} preset", name = name),
+                Err(e) => trf!("Couldn't save the preset: {e}", e = format!("{:#}", e)),
             };
         }
     }
@@ -376,10 +379,10 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
         let bpm = tempo.bpm_at(start);
         let duration = a.duration(bpm);
         ui.horizontal(|ui| {
-            ui.label("Name");
+            ui.label(tr("Name"));
             ui.add(egui::TextEdit::singleline(&mut clip.name).desired_width(180.0));
             ui.separator();
-            ui.label("Gain");
+            ui.label(tr("Gain"));
             ui.add(
                 egui::Slider::new(&mut a.gain_db, -24.0..=24.0)
                     .suffix(" dB")
@@ -387,19 +390,19 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
             );
             ui.separator();
             let half = duration / 2.0;
-            ui.label("Fade in");
+            ui.label(tr("Fade in"));
             ui.add(
                 egui::Slider::new(&mut a.fade_in, 0.0..=half)
                     .suffix(" s")
                     .fixed_decimals(2),
             );
-            ui.label("Fade out");
+            ui.label(tr("Fade out"));
             ui.add(
                 egui::Slider::new(&mut a.fade_out, 0.0..=half)
                     .suffix(" s")
                     .fixed_decimals(2),
             );
-            ui.label("Curve");
+            ui.label(tr("Curve"));
             egui::ComboBox::from_id_salt(("fade-curve", id))
                 .selected_text(a.fade_curve.label())
                 .show_ui(ui, |ui| {
@@ -408,40 +411,42 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
                     }
                 })
                 .response
-                .on_hover_text(
+                .on_hover_text(tr(
                     "The shape of the fades, and of the crossfades where the clip overlaps another",
-                );
+                ));
         });
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(format!(
-                    "Starts at beat {:.2} · {:.2} s long · {:.2} s into the source",
-                    start, duration, a.offset
+                RichText::new(trf!(
+                    "Starts at beat {start} · {duration} s long · {offset} s into the source",
+                    start = format!("{:.2}", start),
+                    duration = format!("{:.2}", duration),
+                    offset = format!("{:.2}", a.offset)
                 ))
                 .color(theme::TEXT_DIM),
             );
             ui.separator();
-            if ui.button("Normalize").clicked() {
+            if ui.button(tr("Normalize")).clicked() {
                 action = Some(0);
             }
-            if ui.button("Reverse").clicked() {
+            if ui.button(tr("Reverse")).clicked() {
                 action = Some(1);
             }
             let can_split =
                 playhead > start && tempo.beats_to_secs(playhead) < tempo.beats_to_secs(start) + duration;
             if ui
-                .add_enabled(can_split, egui::Button::new("Split at Playhead"))
+                .add_enabled(can_split, egui::Button::new(tr("Split at Playhead")))
                 .clicked()
             {
                 action = Some(2);
             }
-            if ui.button("Delete").clicked() {
+            if ui.button(tr("Delete")).clicked() {
                 action = Some(3);
             }
         });
         ui.horizontal(|ui| {
             let following = a.source_bpm.is_some();
-            ui.label("Stretch");
+            ui.label(tr("Stretch"));
             let mut stretch = a.stretch_at(bpm);
             ui.add_enabled(
                 !following,
@@ -451,13 +456,13 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
                     .fixed_decimals(3)
                     .prefix("× "),
             )
-            .on_hover_text("How much longer the clip plays, at the same pitch · or ⌥-drag its right edge in the timeline")
+            .on_hover_text(tr("How much longer the clip plays, at the same pitch · or ⌥-drag its right edge in the timeline"))
             .changed()
             .then(|| a.stretch = stretch);
             let mut follow = following;
             if ui
-                .checkbox(&mut follow, "Follow tempo")
-                .on_hover_text("Stretch the clip to the song's tempo, from the tempo its source was played at")
+                .checkbox(&mut follow, tr("Follow tempo"))
+                .on_hover_text(tr("Stretch the clip to the song's tempo, from the tempo its source was played at"))
                 .changed()
             {
                 action = Some(if follow { 4 } else { 5 });
@@ -470,10 +475,10 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
                         .fixed_decimals(1)
                         .suffix(" BPM"),
                 )
-                .on_hover_text("The tempo the source was played at");
+                .on_hover_text(tr("The tempo the source was played at"));
             }
             ui.separator();
-            ui.label("Pitch");
+            ui.label(tr("Pitch"));
             let mut semitones = a.pitch.round();
             let mut cents = ((a.pitch - semitones) * 100.0).round();
             let changed = ui
@@ -483,15 +488,15 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
                         .speed(0.1)
                         .suffix(" st"),
                 )
-                .on_hover_text("Semitones, without changing the speed")
+                .on_hover_text(tr("Semitones, without changing the speed"))
                 .changed()
                 | ui.add(egui::DragValue::new(&mut cents).range(-50.0..=50.0).speed(0.5).suffix(" ct"))
-                    .on_hover_text("Cents")
+                    .on_hover_text(tr("Cents"))
                     .changed();
             if changed {
                 a.pitch = (semitones + cents / 100.0).clamp(-AudioClip::MAX_PITCH, AudioClip::MAX_PITCH);
             }
-            if a.is_altered(bpm) && ui.button("Reset").clicked() {
+            if a.is_altered(bpm) && ui.button(tr("Reset")).clicked() {
                 (a.stretch, a.pitch, a.source_bpm) = (1.0, 0.0, None);
             }
         });
@@ -602,22 +607,22 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
         ui.horizontal(|ui| {
             if drum_track
                 && ui
-                    .button("Steps")
-                    .on_hover_text("Show this drum clip as a grid of pads by steps")
+                    .button(tr("Steps"))
+                    .on_hover_text(tr("Show this drum clip as a grid of pads by steps"))
                     .clicked()
             {
                 show_steps = true;
             }
             ui.add(egui::TextEdit::singleline(&mut clip.name).desired_width(140.0));
-            ui.label("Length");
+            ui.label(tr("Length"));
             ui.add(
                 egui::DragValue::new(&mut m.length)
                     .range(0.25..=4096.0)
                     .speed(0.25)
-                    .suffix(" beats"),
+                    .suffix(tr(" beats")),
             );
             ui.separator();
-            ui.label("New notes");
+            ui.label(tr("New notes"));
             egui::ComboBox::from_id_salt("note-length")
                 .width(58.0)
                 .selected_text(length_label(app.piano.note_length))
@@ -626,13 +631,13 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
                         ui.selectable_value(&mut app.piano.note_length, l, length_label(l));
                     }
                 });
-            ui.label("Velocity");
+            ui.label(tr("Velocity"));
             match app.piano.selected.first().and_then(|&i| m.notes.get(i)) {
                 Some(n) => {
                     let mut v = n.velocity;
                     if ui
                         .add(egui::DragValue::new(&mut v).range(1..=127))
-                        .on_hover_text("The selected notes' velocity")
+                        .on_hover_text(tr("The selected notes' velocity"))
                         .changed()
                     {
                         velocity = Some(v);
@@ -640,15 +645,15 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
                 }
                 None => {
                     ui.add(egui::DragValue::new(&mut app.piano.velocity).range(1..=127))
-                        .on_hover_text("New notes' velocity");
+                        .on_hover_text(tr("New notes' velocity"));
                 }
             }
             ui.separator();
             if ui
-                .button("Quantize")
-                .on_hover_text(
+                .button(tr("Quantize"))
+                .on_hover_text(tr(
                     "Snap the selected notes (or every note) to the grid, with the swing set next to it",
-                )
+                ))
                 .clicked()
             {
                 quantize = true;
@@ -658,18 +663,18 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
                     .range(50.0..=75.0)
                     .speed(0.25)
                     .fixed_decimals(0)
-                    .prefix("Swing ")
+                    .prefix(tr("Swing "))
                     .suffix("%"),
             )
-            .on_hover_text(
+            .on_hover_text(tr(
                 "How Quantize splits each pair of grid steps: 50% is straight, 67% a triplet feel",
-            );
+            ));
             for (label, by) in [("−12", -12), ("−1", -1), ("+1", 1), ("+12", 12)] {
-                if ui.small_button(label).on_hover_text("Transpose").clicked() {
+                if ui.small_button(label).on_hover_text(tr("Transpose")).clicked() {
                     transpose = by;
                 }
             }
-            ui.menu_button("Tools", |ui| tool = tools_menu(ui, &mut app.piano.tools));
+            ui.menu_button(tr("Tools"), |ui| tool = tools_menu(ui, &mut app.piano.tools));
         });
     }
     if show_steps {
@@ -1213,15 +1218,17 @@ fn tools_menu(ui: &mut Ui, t: &mut NoteTools) -> Option<Tool> {
         }
     };
     ui.label(
-        RichText::new("Applies to the selected notes, or to every note when none is selected")
-            .small()
-            .color(theme::TEXT_DIM),
+        RichText::new(tr(
+            "Applies to the selected notes, or to every note when none is selected",
+        ))
+        .small()
+        .color(theme::TEXT_DIM),
     );
     ui.horizontal(|ui| {
         pick(
             ui,
-            "Humanize",
-            "Moves notes and changes their velocity a little, at random",
+            tr("Humanize"),
+            tr("Moves notes and changes their velocity a little, at random"),
             Tool::Humanize,
         );
         ui.add(
@@ -1233,15 +1240,15 @@ fn tools_menu(ui: &mut Ui, t: &mut NoteTools) -> Option<Tool> {
         ui.add(
             egui::DragValue::new(&mut t.humanize_velocity)
                 .range(0..=64)
-                .prefix("vel ±"),
+                .prefix(tr("vel ±")),
         );
     });
     ui.separator();
     ui.horizontal(|ui| {
         pick(
             ui,
-            "Set Velocity",
-            "Every note at this velocity",
+            tr("Set Velocity"),
+            tr("Every note at this velocity"),
             Tool::Velocity(VelocityChange::Set(t.velocity)),
         );
         ui.add(egui::DragValue::new(&mut t.velocity).range(1..=127));
@@ -1249,8 +1256,8 @@ fn tools_menu(ui: &mut Ui, t: &mut NoteTools) -> Option<Tool> {
     ui.horizontal(|ui| {
         pick(
             ui,
-            "Scale Velocity",
-            "Multiplies every velocity",
+            tr("Scale Velocity"),
+            tr("Multiplies every velocity"),
             Tool::Velocity(VelocityChange::Scale(t.scale)),
         );
         ui.add(
@@ -1264,8 +1271,8 @@ fn tools_menu(ui: &mut Ui, t: &mut NoteTools) -> Option<Tool> {
         let (from, to) = t.ramp;
         pick(
             ui,
-            "Velocity Ramp",
-            "From the first velocity at the earliest note to the second at the latest",
+            tr("Velocity Ramp"),
+            tr("From the first velocity at the earliest note to the second at the latest"),
             Tool::Velocity(VelocityChange::Ramp(from, to)),
         );
         ui.add(egui::DragValue::new(&mut t.ramp.0).range(1..=127));
@@ -1275,14 +1282,14 @@ fn tools_menu(ui: &mut Ui, t: &mut NoteTools) -> Option<Tool> {
     ui.separator();
     pick(
         ui,
-        "Legato",
-        "Each note lasts until the next one starts",
+        tr("Legato"),
+        tr("Each note lasts until the next one starts"),
         Tool::Legato,
     );
     pick(
         ui,
-        "Fixed Length",
-        "Every note as long as the New notes length",
+        tr("Fixed Length"),
+        tr("Every note as long as the New notes length"),
         Tool::Length,
     );
     tool
@@ -1295,6 +1302,6 @@ fn length_label(beats: f64) -> &'static str {
         b if b <= 0.5 => "1/8",
         b if b <= 1.0 => "1/4",
         b if b <= 2.0 => "1/2",
-        _ => "1 bar",
+        _ => tr("1 bar"),
     }
 }
