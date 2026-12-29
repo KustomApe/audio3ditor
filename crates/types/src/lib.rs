@@ -947,6 +947,61 @@ impl GainPoint {
     pub const MAX_DB: f32 = 12.0;
 }
 
+/// Which channels of the audio input a track takes: `first` (from 0) alone, or with the one after
+/// it as a stereo pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackInput {
+    pub first: u16,
+    pub stereo: bool,
+}
+
+impl Default for TrackInput {
+    /// Channels 1 and 2, as a stereo pair.
+    fn default() -> Self {
+        Self {
+            first: 0,
+            stereo: true,
+        }
+    }
+}
+
+impl TrackInput {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The channels of an input of `available` channels it takes: one, or two for a stereo pair.
+    /// Past the input's last channel it takes the last, so it never comes up silent.
+    pub fn channels(self, available: usize) -> Vec<usize> {
+        let last = available.max(1) - 1;
+        let first = (self.first as usize).min(last);
+        if self.stereo && first < last {
+            vec![first, first + 1]
+        } else {
+            vec![first]
+        }
+    }
+
+    /// The choices for an input of `available` channels: the stereo pairs, then each channel.
+    pub fn choices(available: usize) -> Vec<TrackInput> {
+        let n = available.max(1) as u16;
+        let pairs = (0..n.saturating_sub(1))
+            .step_by(2)
+            .map(|first| TrackInput { first, stereo: true });
+        let monos = (0..n).map(|first| TrackInput { first, stereo: false });
+        pairs.chain(monos).collect()
+    }
+
+    /// Such as "1+2" for a stereo pair or "3" for one channel, counting from 1.
+    pub fn label(self) -> String {
+        if self.stereo {
+            format!("{}+{}", self.first + 1, self.first + 2)
+        } else {
+            format!("{}", self.first + 1)
+        }
+    }
+}
+
 /// The repeat of a clip that plays once.
 fn once() -> f64 {
     1.0
@@ -1320,6 +1375,9 @@ pub struct Track {
     /// While armed, play the input through the track.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub monitor: bool,
+    /// The channels of the audio input an audio track records and monitors.
+    #[serde(default, skip_serializing_if = "TrackInput::is_default")]
+    pub input: TrackInput,
     pub clips: Vec<Clip>,
     pub effects: Vec<Effect>,
     #[serde(default)]
@@ -1764,6 +1822,11 @@ impl Track {
 
     fn is_default_height(h: &f32) -> bool {
         *h == 1.0
+    }
+
+    /// Whether it records from the audio input: an armed audio track that isn't frozen.
+    pub fn records_audio(&self) -> bool {
+        self.armed && self.kind == TrackKind::Audio && self.frozen.is_none()
     }
 }
 
@@ -2286,6 +2349,7 @@ impl Project {
             solo: false,
             armed: false,
             monitor: false,
+            input: TrackInput::default(),
             clips: Vec::new(),
             effects: Vec::new(),
             synth: Synth::default(),
@@ -2298,13 +2362,10 @@ impl Project {
         id
     }
 
-    /// The track that plays the input: the first armed audio track that monitors it and isn't
-    /// frozen.
-    pub fn monitored_track(&self) -> Option<Id> {
-        self.tracks
-            .iter()
-            .find(|t| t.armed && t.monitor && t.kind == TrackKind::Audio && t.frozen.is_none())
-            .map(|t| t.id)
+    /// The tracks that play the input, each its own channels of it: the armed audio tracks that
+    /// monitor it and aren't frozen.
+    pub fn monitored_tracks(&self) -> impl Iterator<Item = &Track> {
+        self.tracks.iter().filter(|t| t.monitor && t.records_audio())
     }
 
     pub fn bus(&self, id: Id) -> Option<&Bus> {
@@ -2545,6 +2606,39 @@ mod tests {
             (-12.0, -6.0, 0.0)
         );
         assert_eq!(a.envelope_db(1.0), -12.0);
+    }
+
+    #[test]
+    fn tracks_take_a_channel_or_a_pair_of_the_input() {
+        let pair = TrackInput::default();
+        assert_eq!(
+            (pair.channels(8), pair.channels(1), pair.label()),
+            (vec![0, 1], vec![0], "1+2".into())
+        );
+        let third = TrackInput {
+            first: 2,
+            stereo: false,
+        };
+        assert_eq!(
+            (third.channels(8), third.channels(2), third.label()),
+            (vec![2], vec![1], "3".into())
+        );
+        let labels: Vec<String> = TrackInput::choices(3)
+            .into_iter()
+            .map(TrackInput::label)
+            .collect();
+        assert_eq!(labels, ["1+2", "1", "2", "3"]);
+        // Left out of a saved track when it is the usual pair.
+        let mut p = Project::default();
+        let t = p.add_track(TrackKind::Audio);
+        assert!(
+            !serde_json::to_string(p.track(t).unwrap())
+                .unwrap()
+                .contains("input")
+        );
+        p.track_mut(t).unwrap().input = third;
+        let json = serde_json::to_string(p.track(t).unwrap()).unwrap();
+        assert_eq!(serde_json::from_str::<Track>(&json).unwrap().input, third);
     }
 
     #[test]

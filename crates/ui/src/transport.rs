@@ -61,14 +61,16 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             .selected(recording);
         if ui
             .add(rec)
-            .on_hover_text(tr("Record onto the armed or selected audio track (R)"))
+            .on_hover_text(tr(
+                "Record onto the armed audio tracks, each from its input, or the selected track (R)",
+            ))
             .clicked()
         {
             app.toggle_record();
         }
         if app.input_open() {
-            let level = app.input_meter;
-            widgets::meter(ui, vec2(10.0, 28.0), [level, level]).on_hover_text(tr("Input level"));
+            let level = app.input_level();
+            widgets::meter(ui, vec2(10.0, 28.0), level).on_hover_text(tr("Input level"));
         }
         ui.add_space(8.0);
 

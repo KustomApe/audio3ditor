@@ -144,6 +144,8 @@ Files are WAV, AIFF or FLAC, at 16 or 24-bit or 32-bit float (FLAC at 16 or 24-b
 
 Press R on an audio track to arm it (for MIDI on an instrument track, see "MIDI keyboard" below), start recording with ⏺ or the R key, and stop with Space. With no armed track, Audio3ditor records into the selected audio track, or into a new track if none is selected. The first time, macOS asks for permission to use the microphone.
 
+**Input channels and recording several tracks**: the button such as "1+2" in an audio track's header (right of I) and in the mixer chooses the input channels the track takes: a stereo pair (1+2, 3+4 …) or one channel (1, 2, 3 …). It is 1+2 unless you change it, and 1 on a device with a single input channel. Arm several audio tracks and record, and each records its own channels at the same time, such as vocals on 1 and guitar on 2. Monitoring plays each track's own channels too, and the input meter right of ⏺ shows the level of the channels the armed tracks take.
+
 While a track is armed the input device is open, and a meter right of ⏺ shows its level. Press **I** in the track header or the mixer to monitor the input: you hear the microphone or guitar through the track's effects, volume, pan and sends, even when stopped, and the track's meter shows it. Monitoring needs the input and the output at the same sample rate. Listen on headphones rather than speakers, or it feeds back.
 
 A recording goes where the song was when you played it. Audio3ditor lines it up from the output's and the input's timestamps, so the delay of the buffers is made up for. If it still sounds late against the click, set **Recording offset** in Audio Settings to move recordings that many milliseconds earlier.

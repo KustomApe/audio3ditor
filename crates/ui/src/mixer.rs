@@ -64,6 +64,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     .map(|b| (b.id, b.name.clone()))
                     .collect();
                 let count = app.session.project.tracks.len();
+                let input_count = app.input_channel_count();
                 // The tracks a compressor can listen to: on a track, those that don't loop back.
                 let all_tracks: Vec<(Id, String)> = app
                     .session
@@ -133,6 +134,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                 .on_hover_text(tr(
                                     "Monitor the input: hear it through the track while it is armed",
                                 ));
+                                ui.menu_button(RichText::new(track.input.label()).small(), |ui| {
+                                    widgets::input_choices(ui, &mut track.input, input_count);
+                                })
+                                .response
+                                .on_hover_text(tr("Input channels"));
                             }
                         });
                         ui.separator();

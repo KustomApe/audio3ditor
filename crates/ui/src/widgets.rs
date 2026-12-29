@@ -164,3 +164,27 @@ pub fn knob(
     }
     response.on_hover_text(tr("Drag up or down · Shift for fine · double-click to reset"))
 }
+
+/// The items of a menu choosing which channels of an `available`-channel audio input a track
+/// takes. Returns whether one was chosen.
+pub fn input_choices(ui: &mut Ui, input: &mut audio3ditor_types::TrackInput, available: usize) -> bool {
+    let mut chosen = false;
+    ui.label(
+        egui::RichText::new(tr("Input channels"))
+            .small()
+            .color(theme::TEXT_DIM),
+    );
+    for choice in audio3ditor_types::TrackInput::choices(available) {
+        let label = if choice.stereo {
+            trf!("{channels} (stereo)", channels = choice.label())
+        } else {
+            choice.label()
+        };
+        if ui.selectable_label(*input == choice, label).clicked() {
+            *input = choice;
+            chosen = true;
+            ui.close_menu();
+        }
+    }
+    chosen
+}

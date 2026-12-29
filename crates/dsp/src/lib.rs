@@ -312,10 +312,13 @@ impl Engine {
         while done < frames {
             let n = (frames - done).min(MAX_BLOCK);
             let t0 = start + done as f64 / self.sample_rate;
-            let live = live.map(|v| Live {
-                l: &v.l[done..done + n],
-                r: &v.r[done..done + n],
-                ..v
+            let live = live.map(|v| {
+                let channels = v.channels.max(1);
+                let to = ((done + n) * channels).min(v.samples.len());
+                Live {
+                    samples: &v.samples[(done * channels).min(to)..to],
+                    channels,
+                }
             });
             self.render_block(project, t0, n, meters, playing, live);
             out_l[done..done + n].copy_from_slice(&self.mix_l[..n]);
@@ -394,11 +397,8 @@ impl Engine {
                     render_live_notes(track, &self.notes, sr, l, r);
                     instrument_post(track, state, srf, l, r);
                 }
-                if let Some(v) = live.filter(|v| v.track == track.id) {
-                    for i in 0..n {
-                        l[i] += v.l[i];
-                        r[i] += v.r[i];
-                    }
+                if let Some(v) = live.filter(|_| track.monitor && track.records_audio()) {
+                    v.add_to(track, l, r);
                 }
                 state.rack.process(project, track, l, r, srf, clock, &self.keys);
             }
@@ -1020,12 +1020,26 @@ fn add_click(
     }
 }
 
-/// Input played through a track as it arrives, such as a microphone being monitored.
+/// The audio input as it arrives, interleaved frames of `channels` channels, played through the
+/// tracks that monitor it (see [`Project::monitored_tracks`]), each its own channels of it.
 #[derive(Debug, Clone, Copy)]
 pub struct Live<'a> {
-    pub track: Id,
-    pub l: &'a [f32],
-    pub r: &'a [f32],
+    pub samples: &'a [f32],
+    pub channels: usize,
+}
+
+impl Live<'_> {
+    /// Adds the channels `track` takes to `l` and `r`: a stereo pair to each side, one channel to
+    /// both.
+    fn add_to(&self, track: &Track, l: &mut [f32], r: &mut [f32]) {
+        let channels = self.channels.max(1);
+        let picked = track.input.channels(channels);
+        let (a, b) = (picked[0], *picked.last().expect("one at least"));
+        for (i, frame) in self.samples.chunks_exact(channels).take(l.len()).enumerate() {
+            l[i] += frame[a];
+            r[i] += frame[b];
+        }
+    }
 }
 
 /// When a live note on `track` has died away, in seconds after it was pressed.
@@ -1277,32 +1291,44 @@ mod tests {
         let gain = db_to_gain(-6.0);
         // The clip plays from beat 2, one second in at 120 BPM.
         let at = p.beats_to_secs(2.0) + 0.1;
-        let input = vec![0.25f32; 256];
-        let live = |track, playing| {
+        // Three channels of input: 0.25, 0.5 and 0.125.
+        use audio3ditor_types::TrackInput;
+        let input: Vec<f32> = [0.25f32, 0.5, 0.125].repeat(256);
+        let live = |playing| {
             (
                 playing,
                 Some(Live {
-                    track,
-                    l: &input,
-                    r: &input,
+                    samples: &input,
+                    channels: 3,
                 }),
             )
         };
         let render = |e: &mut Engine, p: &Project, (playing, live): (bool, Option<Live>)| {
             let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
             e.render_live(p, at, &mut l, &mut r, None, playing, live);
-            l[200]
+            (l[200], r[200])
         };
         let mut e = Engine::new(48_000);
-        // Stopped, only the input sounds, through the track's fader.
-        assert!((render(&mut e, &p, live(track, false)) - 0.25 * gain).abs() < 1e-4);
+        // Not armed and monitoring, nothing.
+        assert_eq!(render(&mut e, &p, live(false)), (0.0, 0.0));
+        let t = p.track_mut(track).unwrap();
+        (t.armed, t.monitor) = (true, true);
+        // Stopped, only the input sounds, channels 1 and 2 through the track's fader.
+        let (l, r) = render(&mut e, &p, live(false));
+        assert!((l - 0.25 * gain).abs() < 1e-4 && (r - 0.5 * gain).abs() < 1e-4);
         // Playing, the clip too.
-        assert!((render(&mut e, &p, live(track, true)) - 0.75 * gain).abs() < 1e-4);
-        assert!((render(&mut e, &p, (true, None)) - 0.5 * gain).abs() < 1e-4);
-        // Muted, or for another track, nothing.
-        assert_eq!(render(&mut e, &p, live(track + 100, false)), 0.0);
+        assert!((render(&mut e, &p, live(true)).0 - 0.75 * gain).abs() < 1e-4);
+        assert!((render(&mut e, &p, (true, None)).0 - 0.5 * gain).abs() < 1e-4);
+        // Another track takes channel 3 alone, to both sides.
+        let other = p.add_track(TrackKind::Audio);
+        let t = p.track_mut(other).unwrap();
+        (t.armed, t.monitor) = (true, true);
+        t.input = TrackInput {
+            first: 2,
+            stereo: false,
+        };
         p.track_mut(track).unwrap().mute = true;
-        assert_eq!(render(&mut e, &p, live(track, true)), 0.0);
+        assert_eq!(render(&mut e, &p, live(false)), (0.125, 0.125));
     }
 
     #[test]
