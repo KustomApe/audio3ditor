@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
-use audio3ditor_types::{AudioData, ClipKind, Id, Note, PluginEngine, Project, TempoChange, TrackKind};
+use audio3ditor_types::{
+    AudioData, ClipKind, Id, MAX_BEATS_PER_BAR, Note, PluginEngine, Project, TempoChange, TrackKind,
+};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_AAC, CODEC_TYPE_NULL, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
@@ -124,11 +126,15 @@ pub fn decode_audio(path: &Path) -> Result<AudioData> {
     })
 }
 
-/// The notes of each MIDI track that has any, with the track's name, and the file's tempo: the
-/// first, and where it changes after that.
+/// The notes of each MIDI track that has any, with the track's name, and the file's tempo and
+/// time signature: the first, and where they change after that.
 pub struct MidiImport {
     pub bpm: Option<f64>,
     pub tempo_changes: Vec<TempoChange>,
+    /// Beats (quarter notes) per bar.
+    pub beats_per_bar: Option<u32>,
+    /// Where the time signature changes, by beat.
+    pub meter_changes: Vec<(f64, u32)>,
     pub tracks: Vec<(String, Vec<Note>)>,
 }
 
@@ -141,6 +147,7 @@ pub fn import_midi(path: &Path) -> Result<MidiImport> {
     };
     let tpb = tpb.as_int().max(1) as f64;
     let mut tempos: Vec<TempoChange> = Vec::new();
+    let mut meters: Vec<(f64, u32)> = Vec::new();
     let mut tracks = Vec::new();
     for (i, track) in smf.tracks.iter().enumerate() {
         let mut name = format!("MIDI {}", i + 1);
@@ -158,6 +165,12 @@ pub fn import_midi(path: &Path) -> Result<MidiImport> {
                         beat: tick as f64 / tpb,
                         bpm,
                     });
+                }
+                TrackEventKind::Meta(MetaMessage::TimeSignature(num, den, ..)) => {
+                    // Bars are counted in quarter notes: 6/8 is three beats a bar.
+                    let quarters = num as f64 * 4.0 / 2f64.powi(den.min(6) as i32);
+                    let beats = (quarters.round() as u32).clamp(1, MAX_BEATS_PER_BAR);
+                    meters.push((tick as f64 / tpb, beats));
                 }
                 TrackEventKind::Meta(MetaMessage::TrackName(n)) => {
                     if let Ok(s) = std::str::from_utf8(n) {
@@ -218,9 +231,30 @@ pub fn import_midi(path: &Path) -> Result<MidiImport> {
         current = Some(t.bpm);
         changes
     });
+    // As for the tempo: in time order, the last on one beat winning, repeats dropped.
+    meters.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut meter_changes: Vec<(f64, u32)> = Vec::new();
+    for m in meters {
+        match meter_changes.last_mut() {
+            Some(last) if (last.0 - m.0).abs() < 1e-9 => last.1 = m.1,
+            _ => meter_changes.push(m),
+        }
+    }
+    let beats_per_bar = meter_changes.first().map(|m| m.1);
+    if !meter_changes.is_empty() {
+        meter_changes.remove(0);
+    }
+    let mut current = beats_per_bar;
+    meter_changes.retain(|m| {
+        let changes = Some(m.1) != current;
+        current = Some(m.1);
+        changes
+    });
     Ok(MidiImport {
         bpm,
         tempo_changes,
+        beats_per_bar,
+        meter_changes,
         tracks,
     })
 }
@@ -333,24 +367,27 @@ fn midi_bytes(project: &Project, tracks: &[MidiTrack], from: f64) -> Result<Vec<
         let us = (60_000_000.0 / bpm.max(1.0)).round() as u32;
         TrackEventKind::Meta(MetaMessage::Tempo(u24::new(us.min(0xFF_FFFF))))
     };
+    let meter = |beats: u32| {
+        TrackEventKind::Meta(MetaMessage::TimeSignature(
+            beats.clamp(1, 255) as u8,
+            2, // a quarter note per beat
+            24,
+            8,
+        ))
+    };
     let mut conductor = vec![
         (
             0,
             TrackEventKind::Meta(MetaMessage::TrackName(project.name.as_bytes())),
         ),
         (0, tempo(project.bpm_at(from))),
-        (
-            0,
-            TrackEventKind::Meta(MetaMessage::TimeSignature(
-                project.beats_per_bar.clamp(1, 255) as u8,
-                2, // a quarter note per beat
-                24,
-                8,
-            )),
-        ),
+        (0, meter(project.beats_per_bar_at(from))),
     ];
     for change in project.tempo_changes.iter().filter(|c| c.beat > from) {
         conductor.push((tick(change.beat - from), tempo(change.bpm)));
+    }
+    for (beat, n) in project.meter_beats().into_iter().filter(|m| m.0 > from) {
+        conductor.push((tick(beat - from), meter(n)));
     }
     let mut smf = Smf {
         header: Header::new(Format::Parallel, Timing::Metrical(u15::new(MIDI_TICKS_PER_BEAT))),
@@ -633,6 +670,32 @@ mod tests {
         let import = import_midi(&file).unwrap();
         assert_eq!(import.bpm, Some(140.0));
         assert_eq!(import.tempo_changes, vec![TempoChange { beat: 4.0, bpm: 70.0 }]);
+    }
+
+    #[test]
+    fn midi_files_keep_time_signature_changes() {
+        let mut p = Project::default();
+        // 4/4, then 3/4 from bar 3 (beat 8), then 6/4 from bar 5 (beat 14).
+        p.set_meter(2, 3);
+        p.set_meter(4, 6);
+        let t = p.add_track(TrackKind::Instrument);
+        let note = Note {
+            pitch: 60,
+            velocity: 90,
+            start: 0.0,
+            length: 1.0,
+        };
+        let clip = edit::add_midi_clip(&mut p, t, 11.0, 8.0, vec![note]).unwrap();
+        let file = temp_dir("midi-meter").join("song.mid");
+        export_midi(&p, MidiScope::All, &file).unwrap();
+        let import = import_midi(&file).unwrap();
+        assert_eq!(import.beats_per_bar, Some(4));
+        assert_eq!(import.meter_changes, vec![(8.0, 3), (14.0, 6)]);
+        // A clip starts from its own beat, in the time signature there.
+        export_midi(&p, MidiScope::Clip(clip), &file).unwrap();
+        let import = import_midi(&file).unwrap();
+        assert_eq!(import.beats_per_bar, Some(3));
+        assert_eq!(import.meter_changes, vec![(3.0, 6)]);
     }
 
     #[test]

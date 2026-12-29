@@ -832,7 +832,7 @@ fn add_metronome(project: &Project, t0: f64, sr: f64, level: f32, l: &mut [f32],
         if at >= t1 {
             break;
         }
-        let downbeat = settings.accent && beat % project.beats_per_bar.max(1) as i64 == 0;
+        let downbeat = settings.accent && project.bar_at(beat as f64).start == beat as f64;
         let from = (((at - t0) * sr).ceil().max(0.0) as usize).min(n);
         let to = (((at + CLICK - t0) * sr).ceil().max(0.0) as usize).min(n);
         for i in from..to {
@@ -891,6 +891,32 @@ mod tests {
             assert!(zero_crossings(&p, 0.0) > zero_crossings(&p, 0.5), "{sound:?}");
             p.click.accent = false;
             assert_eq!(zero_crossings(&p, 0.0), zero_crossings(&p, 0.5), "{sound:?}");
+        }
+    }
+
+    #[test]
+    fn the_metronome_accents_the_first_beat_of_every_bar() {
+        let mut p = Project {
+            metronome: true,
+            ..Project::default()
+        };
+        p.click.accent = true;
+        // 4/4 for a bar, then 3/4: bars start on beats 0, 4, 7 and 10.
+        p.set_meter(1, 3);
+        let crossings = |p: &Project, beat: f64| {
+            let mut e = Engine::new(48_000);
+            let (mut l, mut r) = (vec![0.0; 2400], vec![0.0; 2400]);
+            e.render(p, p.beats_to_secs(beat), &mut l, &mut r, None);
+            l.windows(2).filter(|w| (w[0] > 0.0) != (w[1] > 0.0)).count()
+        };
+        let accent = crossings(&p, 0.0);
+        let plain = crossings(&p, 1.0);
+        assert!(accent > plain);
+        for beat in [4.0, 7.0, 10.0] {
+            assert_eq!(crossings(&p, beat), accent, "beat {beat}");
+        }
+        for beat in [5.0, 6.0, 8.0, 9.0] {
+            assert_eq!(crossings(&p, beat), plain, "beat {beat}");
         }
     }
 

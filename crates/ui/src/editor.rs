@@ -507,7 +507,11 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
 }
 
 fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
-    let bpb = app.session.project.beats_per_bar.max(1) as f64;
+    // Bars from the clip's start, as long as the bar it starts in.
+    let bpb = {
+        let p = &app.session.project;
+        p.clip(clip_id).map_or(4, |c| p.beats_per_bar_at(c.start)) as f64
+    };
     // Toolbar.
     let mut quantize = false;
     let mut transpose = 0;

@@ -195,6 +195,13 @@ pub fn insert_time(project: &mut Project, at: f64, beats: f64) {
             c.beat += beats;
         }
     }
+    // A change on `at` itself stays, so the inserted bars are in the time signature there.
+    let meters: Vec<(f64, u32)> = project
+        .meter_beats()
+        .into_iter()
+        .map(|(b, n)| (if b > at + 1e-9 { b + beats } else { b }, n))
+        .collect();
+    project.set_meter_beats(&meters);
     let l = &mut project.looping;
     if l.start >= at {
         l.start += beats;
@@ -246,6 +253,24 @@ pub fn delete_time(project: &mut Project, start: f64, end: f64) {
     for lane in project.lanes_mut() {
         delete_automation_time(lane, start, end);
     }
+    // What follows the span keeps its time signature, as it keeps its tempo below.
+    let meter_after = project.beats_per_bar_at(end);
+    let mut meters: Vec<(f64, u32)> = Vec::new();
+    let mut crossed = false;
+    for (b, n) in project.meter_beats() {
+        if b < start - 1e-9 {
+            meters.push((b, n));
+        } else if b < end - 1e-9 {
+            crossed = true;
+        } else {
+            meters.push((b - gap, n));
+        }
+    }
+    if crossed {
+        let i = meters.partition_point(|m| m.0 < start - 1e-9);
+        meters.insert(i, (start, meter_after));
+    }
+    project.set_meter_beats(&meters);
     // What follows the span keeps its tempo: the one in force at its end starts where it began.
     let after = project.bpm_at(end);
     let changed = project
@@ -823,12 +848,18 @@ fn midi_mut(project: &mut Project, clip: Id) -> Option<&mut MidiClip> {
     }
 }
 
-/// Lengthens a MIDI clip to the end of the bar its last note ends in, when a note ends past it.
-fn fit_notes(m: &mut MidiClip, beats_per_bar: u32) {
-    let bar = beats_per_bar.max(1) as f64;
+/// Lengthens MIDI clip `clip` to the end of the song's bar its last note ends in, when a note
+/// ends past it.
+fn fit_notes(project: &mut Project, clip: Id) {
+    let Some(c) = project.clip(clip) else { return };
+    let ClipKind::Midi(m) = &c.kind else { return };
     let end = m.notes.iter().map(Note::end).fold(0.0, f64::max);
-    if end > m.length {
-        m.length = (end / bar).ceil() * bar;
+    if end <= m.length {
+        return;
+    }
+    let length = project.bar_at(c.start + end - 1e-9).end() - c.start;
+    if let Some(m) = midi_mut(project, clip) {
+        m.length = length;
     }
 }
 
@@ -955,7 +986,6 @@ pub fn notes_in(project: &Project, clip: Id, (from, to): (f64, f64), (low, high)
 /// other: the move stops where the earliest note reaches the clip's start or a note the end of
 /// the MIDI range. The clip grows to fit notes moved past its end.
 pub fn move_notes(project: &mut Project, clip: Id, only: &[usize], beats: f64, semitones: i32) {
-    let bpb = project.beats_per_bar;
     let Some(m) = midi_mut(project, clip) else { return };
     let chosen = |i: usize| only.is_empty() || only.contains(&i);
     let notes: Vec<&Note> = m
@@ -978,21 +1008,18 @@ pub fn move_notes(project: &mut Project, clip: Id, only: &[usize], beats: f64, s
             n.pitch = (n.pitch as i32 + semitones) as u8;
         }
     }
-    fit_notes(m, bpb);
+    fit_notes(project, clip);
 }
 
 /// Lengthens (or with a negative `by`, shortens) each note by `by` beats, down to the shortest a
 /// note gets. The clip grows to fit.
 pub fn resize_notes(project: &mut Project, clip: Id, only: &[usize], by: f64) {
-    let bpb = project.beats_per_bar;
     with_notes(project, clip, only, |_, notes| {
         for n in notes {
             n.length = (n.length + by).max(MIN_NOTE);
         }
     });
-    if let Some(m) = midi_mut(project, clip) {
-        fit_notes(m, bpb);
-    }
+    fit_notes(project, clip);
 }
 
 /// Deletes the notes at the indices in `only`; the indices of the notes after them change.
@@ -1108,7 +1135,6 @@ pub fn copy_notes(project: &Project, clip: Id, only: &[usize]) -> Vec<Note> {
 /// Adds copied notes to `clip`, the earliest at beat `at` of the clip, and returns their indices.
 /// The clip grows to fit them.
 pub fn paste_notes(project: &mut Project, clip: Id, notes: &[Note], at: f64) -> Vec<usize> {
-    let bpb = project.beats_per_bar;
     let Some(m) = midi_mut(project, clip) else {
         return Vec::new();
     };
@@ -1117,8 +1143,9 @@ pub fn paste_notes(project: &mut Project, clip: Id, notes: &[Note], at: f64) -> 
         start: n.start + at.max(0.0),
         ..*n
     }));
-    fit_notes(m, bpb);
-    (first..m.notes.len()).collect()
+    let last = m.notes.len();
+    fit_notes(project, clip);
+    (first..last).collect()
 }
 
 /// Plays instrument track `track` with `plugin`, or with the built-in synth when `None`. A track
@@ -1289,7 +1316,7 @@ pub fn loop_marker(project: &mut Project, marker: Id) -> bool {
     let Some(start) = project.markers.iter().find(|m| m.id == marker).map(|m| m.beat) else {
         return false;
     };
-    let bar = project.beats_per_bar.max(1) as f64;
+    let bar = project.beats_per_bar_at(start) as f64;
     let end = next_marker(project, start).unwrap_or_else(|| project.end_beats().max(start + bar));
     project.looping = LoopRegion {
         enabled: true,
@@ -1810,6 +1837,43 @@ mod tests {
         assert!(!json.contains("automation"), "{json}");
         let back: Project = serde_json::from_str(&json).unwrap();
         assert!(back.buses[0].automation.is_empty() && back.master.automation.is_empty());
+    }
+
+    #[test]
+    fn time_signature_changes_follow_inserted_and_deleted_time() {
+        let mut p = Project::default();
+        // 4/4, 3/4 from bar 2 (beat 4), 5/4 from bar 4 (beat 10).
+        p.set_meter(1, 3);
+        p.set_meter(3, 5);
+        assert_eq!(p.meter_beats(), vec![(4.0, 3), (10.0, 5)]);
+        // Two bars of 3/4 inserted at beat 4 push the later change two bars on.
+        insert_time(&mut p, 4.0, 6.0);
+        assert_eq!(p.meter_beats(), vec![(4.0, 3), (16.0, 5)]);
+        assert_eq!(p.meter_changes[1].bar, 5);
+        // Deleting across the 5/4 change keeps 5/4 for what followed it.
+        delete_time(&mut p, 13.0, 21.0);
+        assert_eq!(p.meter_beats(), vec![(4.0, 3), (13.0, 5)]);
+        assert_eq!(p.beats_per_bar_at(14.0), 5);
+    }
+
+    #[test]
+    fn notes_past_a_clip_lengthen_it_to_the_song_bar_line() {
+        let mut p = Project::default();
+        p.set_meter(1, 3);
+        let t = p.add_track(TrackKind::Instrument);
+        let note = Note {
+            pitch: 60,
+            velocity: 90,
+            start: 0.0,
+            length: 1.0,
+        };
+        let clip = add_midi_clip(&mut p, t, 4.0, 3.0, vec![note]).unwrap();
+        // A note ending at beat 4.5 of the clip (8.5 of the song) is in the bar of 3 from beat 7.
+        paste_notes(&mut p, clip, &[note], 3.5);
+        let ClipKind::Midi(m) = &p.clip(clip).unwrap().kind else {
+            panic!()
+        };
+        assert_eq!(m.length, 6.0);
     }
 
     #[test]

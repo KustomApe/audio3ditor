@@ -1609,6 +1609,36 @@ pub struct Project {
     /// Where the tempo changes from `bpm`, after beat 0 and in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tempo_changes: Vec<TempoChange>,
+    /// Where the time signature changes from `beats_per_bar`, after the first bar and in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub meter_changes: Vec<MeterChange>,
+}
+
+/// The most beats a bar can have.
+pub const MAX_BEATS_PER_BAR: u32 = 16;
+
+/// A change of time signature: from bar `bar` (counted from 0) on, each bar has `beats_per_bar`
+/// beats. Changes fall on bar lines, so they're counted in bars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeterChange {
+    pub bar: u32,
+    pub beats_per_bar: u32,
+}
+
+/// One bar of the song.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bar {
+    /// Counted from 0.
+    pub index: u32,
+    /// The beat it starts on.
+    pub start: f64,
+    pub beats: u32,
+}
+
+impl Bar {
+    pub fn end(&self) -> f64 {
+        self.start + self.beats as f64
+    }
 }
 
 impl Default for Project {
@@ -1617,6 +1647,7 @@ impl Default for Project {
             name: "Untitled".into(),
             bpm: DEFAULT_BPM,
             beats_per_bar: 4,
+            meter_changes: Vec::new(),
             tracks: Vec::new(),
             buses: Vec::new(),
             master: Master::default(),
@@ -1684,6 +1715,132 @@ impl Project {
 
     /// Changes the tempo from `beat` on to `bpm`: the tempo at the start when `beat` is 0 or less,
     /// replacing a change already on that beat.
+    /// Each stretch of bars in one time signature, in order: its first bar, the beat that bar
+    /// starts on and its beats per bar.
+    fn meter_segments(&self) -> impl Iterator<Item = (u32, f64, u32)> + '_ {
+        let first = (0, 0.0, self.beats_per_bar.max(1));
+        std::iter::once(first).chain(self.meter_changes.iter().scan(first, |prev, c| {
+            let start = prev.1 + c.bar.saturating_sub(prev.0) as f64 * prev.2 as f64;
+            *prev = (c.bar, start, c.beats_per_bar.max(1));
+            Some(*prev)
+        }))
+    }
+
+    /// The bar `beat` is in.
+    pub fn bar_at(&self, beat: f64) -> Bar {
+        let beat = beat.max(0.0);
+        let mut seg = (0, 0.0, self.beats_per_bar.max(1));
+        for s in self.meter_segments() {
+            if s.1 > beat + 1e-9 {
+                break;
+            }
+            seg = s;
+        }
+        let n = ((beat - seg.1) / seg.2 as f64 + 1e-9).floor().max(0.0) as u32;
+        Bar {
+            index: seg.0 + n,
+            start: seg.1 + n as f64 * seg.2 as f64,
+            beats: seg.2,
+        }
+    }
+
+    /// Bar `index`.
+    pub fn bar(&self, index: u32) -> Bar {
+        let mut seg = (0, 0.0, self.beats_per_bar.max(1));
+        for s in self.meter_segments() {
+            if s.0 > index {
+                break;
+            }
+            seg = s;
+        }
+        Bar {
+            index,
+            start: seg.1 + (index - seg.0) as f64 * seg.2 as f64,
+            beats: seg.2,
+        }
+    }
+
+    /// How many beats the bar at `beat` has.
+    pub fn beats_per_bar_at(&self, beat: f64) -> u32 {
+        self.bar_at(beat).beats
+    }
+
+    /// The bar line nearest `beat`.
+    pub fn nearest_bar_line(&self, beat: f64) -> f64 {
+        let bar = self.bar_at(beat);
+        if beat - bar.start <= bar.end() - beat {
+            bar.start
+        } else {
+            bar.end()
+        }
+    }
+
+    /// Sets the time signature from bar `bar` on: the first bar's is `beats_per_bar`; a later one
+    /// is added, or replaces the change on that bar.
+    pub fn set_meter(&mut self, bar: u32, beats_per_bar: u32) {
+        let beats_per_bar = beats_per_bar.clamp(1, MAX_BEATS_PER_BAR);
+        if bar == 0 {
+            self.beats_per_bar = beats_per_bar;
+            return;
+        }
+        let i = self.meter_changes.partition_point(|c| c.bar < bar);
+        match self.meter_changes.get_mut(i) {
+            Some(c) if c.bar == bar => c.beats_per_bar = beats_per_bar,
+            _ => self.meter_changes.insert(i, MeterChange { bar, beats_per_bar }),
+        }
+    }
+
+    /// The bar the time signature in force at `beat` starts on: 0, or a change's.
+    pub fn meter_start(&self, beat: f64) -> u32 {
+        let bar = self.bar_at(beat).index;
+        self.meter_changes
+            .iter()
+            .rev()
+            .find(|c| c.bar <= bar)
+            .map_or(0, |c| c.bar)
+    }
+
+    /// Deletes the change of time signature on bar `bar`.
+    pub fn delete_meter(&mut self, bar: u32) {
+        self.meter_changes.retain(|c| c.bar != bar);
+    }
+
+    /// The changes of time signature by the beats they start on.
+    pub fn meter_beats(&self) -> Vec<(f64, u32)> {
+        self.meter_segments()
+            .skip(1)
+            .map(|(_, beat, n)| (beat, n))
+            .collect()
+    }
+
+    /// Sets the changes of time signature from the beats they start on, in order. Each goes to
+    /// the bar line nearest its beat in the time signature before it; of several on one bar the
+    /// last counts, and one on the first bar sets `beats_per_bar`.
+    pub fn set_meter_beats(&mut self, changes: &[(f64, u32)]) {
+        self.meter_changes.clear();
+        let mut prev = (0u32, 0.0f64, self.beats_per_bar.max(1));
+        for &(beat, n) in changes {
+            let n = n.clamp(1, MAX_BEATS_PER_BAR);
+            let bars = ((beat - prev.1) / prev.2 as f64).round().max(0.0) as u32;
+            let bar = prev.0 + bars;
+            if bar == prev.0 {
+                // On the same bar as the last: this one counts instead.
+                match self.meter_changes.last_mut() {
+                    Some(c) if c.bar == bar => c.beats_per_bar = n,
+                    _ => self.beats_per_bar = n,
+                }
+                prev.2 = n;
+                continue;
+            }
+            let start = prev.1 + bars as f64 * prev.2 as f64;
+            self.meter_changes.push(MeterChange {
+                bar,
+                beats_per_bar: n,
+            });
+            prev = (bar, start, n);
+        }
+    }
+
     pub fn set_tempo(&mut self, beat: f64, bpm: f64) {
         let bpm = bpm.clamp(MIN_BPM, MAX_BPM);
         if beat <= 1e-9 {
@@ -2177,6 +2334,39 @@ mod tests {
             AutomationParam::Effect { slot: 0, param: 2 }
         );
         assert!(!t.automates_effects());
+    }
+
+    #[test]
+    fn bars_follow_time_signature_changes() {
+        let mut p = Project::default();
+        assert_eq!(p.bar_at(5.5).index, 1);
+        // 4/4, then 3/4 from bar 3, then 2/4 from bar 5.
+        p.set_meter(2, 3);
+        p.set_meter(4, 2);
+        let starts: Vec<f64> = (0..7).map(|i| p.bar(i).start).collect();
+        assert_eq!(starts, vec![0.0, 4.0, 8.0, 11.0, 14.0, 16.0, 18.0]);
+        let b = p.bar_at(12.5);
+        assert_eq!((b.index, b.start, b.beats), (3, 11.0, 3));
+        assert_eq!(p.bar_at(14.0).index, 4, "a bar line belongs to the bar it starts");
+        assert_eq!(p.nearest_bar_line(9.4), 8.0);
+        assert_eq!(p.nearest_bar_line(9.6), 11.0);
+        assert_eq!(p.meter_start(12.0), 2);
+        assert_eq!(p.meter_start(3.0), 0);
+        // Set from beats, each goes to the nearest bar line, and the first bar's sets the start.
+        p.set_meter_beats(&[(0.0, 6), (12.9, 5), (13.0, 7)]);
+        assert_eq!(p.beats_per_bar, 6);
+        assert_eq!(
+            p.meter_changes,
+            vec![MeterChange {
+                bar: 2,
+                beats_per_bar: 7
+            }]
+        );
+        p.delete_meter(2);
+        assert!(p.meter_changes.is_empty());
+        // Older projects have no changes and still load.
+        let json = serde_json::to_string(&Project::default()).unwrap();
+        assert!(!json.contains("meter_changes"));
     }
 
     #[test]

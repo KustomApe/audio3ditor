@@ -3,8 +3,8 @@
 use audio3ditor_core::edit;
 use audio3ditor_core::io::MidiScope;
 use audio3ditor_types::{
-    Automatable, AutomationParam, ClipKind, FadeCurve, Id, MAX_BPM, MIN_BPM, Project, Strip, TRACK_COLORS,
-    TrackKind, db_to_gain,
+    Automatable, AutomationParam, ClipKind, FadeCurve, Id, MAX_BEATS_PER_BAR, MAX_BPM, MIN_BPM, Project,
+    Strip, TRACK_COLORS, TrackKind, db_to_gain,
 };
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
@@ -447,8 +447,8 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                     let p = &app.session.project;
                     if let Some(i) = geo.track_at(pos.y, p.tracks.len()) {
                         if p.tracks[i].kind == TrackKind::Instrument && p.tracks[i].frozen.is_none() {
-                            let bar = p.beats_per_bar.max(1) as f64;
-                            let start = (geo.beat(pos.x) / bar).floor().max(0.0) * bar;
+                            let here = p.bar_at(geo.beat(pos.x));
+                            let (start, bar) = (here.start, here.beats as f64);
                             let track = p.tracks[i].id;
                             let clip =
                                 edit::add_midi_clip(&mut app.session.project, track, start, bar, Vec::new());
@@ -721,6 +721,29 @@ fn ruler_menu(app: &mut App, ui: &mut Ui) {
         edit::add_marker(p, beat);
         ui.close_menu();
     }
+    // The time signature from the bar the menu was opened in.
+    let bar = p.bar_at(beat);
+    let changed_here = p.meter_changes.iter().any(|c| c.bar == bar.index);
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label(format!("Bar {}: beats a bar", bar.index + 1));
+        let mut n = bar.beats;
+        if ui
+            .add(
+                egui::DragValue::new(&mut n)
+                    .range(1..=MAX_BEATS_PER_BAR)
+                    .suffix("/4"),
+            )
+            .on_hover_text("Changes the time signature from this bar on")
+            .changed()
+        {
+            p.set_meter(bar.index, n);
+        }
+    });
+    if changed_here && ui.button("Delete Time Signature Change").clicked() {
+        p.delete_meter(bar.index);
+        ui.close_menu();
+    }
     if tempo.is_none() && beat > 0.0 && ui.button("Add Tempo Change Here").clicked() {
         let bpm = p.bpm_at(beat);
         p.set_tempo(beat, bpm);
@@ -799,9 +822,10 @@ fn bar_step(ppb: f32, bpb: f64) -> f64 {
     step
 }
 
-fn draw_grid(painter: &egui::Painter, geo: &Geometry, rect: Rect, bpb: f64) {
+fn draw_grid(painter: &egui::Painter, geo: &Geometry, rect: Rect, project: &Project) {
     let first = geo.beat(rect.left()).floor().max(0.0);
     let last = geo.beat(rect.right()).ceil();
+    let bpb = project.beats_per_bar_at(first) as f64;
     let sub = if geo.ppb > 90.0 {
         0.25
     } else if geo.ppb > 14.0 {
@@ -813,8 +837,9 @@ fn draw_grid(painter: &egui::Painter, geo: &Geometry, rect: Rect, bpb: f64) {
     let mut b = first;
     while b <= last {
         let x = geo.x(b);
-        let is_bar = (b / bpb).fract().abs() < 1e-9;
-        let is_major = is_bar && ((b / bpb) / step).fract().abs() < 1e-9;
+        let bar = project.bar_at(b);
+        let is_bar = (bar.start - b).abs() < 1e-9;
+        let is_major = is_bar && (bar.index as f64 / step).fract().abs() < 1e-9;
         let color = if is_major {
             theme::GRID_BAR
         } else if is_bar || (b.fract().abs() < 1e-9) {
@@ -828,7 +853,8 @@ fn draw_grid(painter: &egui::Painter, geo: &Geometry, rect: Rect, bpb: f64) {
                 Stroke::new(1.0_f32, color),
             );
         }
-        b += sub;
+        // Zoomed out, a line a bar: from bar line to bar line, however long the bars are.
+        b = if sub >= bpb { bar.end() } else { b + sub };
     }
 }
 
@@ -836,7 +862,6 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
     let painter = ui.painter_at(geo.lanes);
     let p = &app.session.project;
     let tempo = p.tempo();
-    let bpb = p.beats_per_bar.max(1) as f64;
     for (i, track) in p.tracks.iter().enumerate() {
         let lane = geo.lane(i);
         let fill = if Some(track.id) == app.selected_track {
@@ -848,7 +873,7 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
         };
         painter.rect_filled(lane, CornerRadius::ZERO, fill);
     }
-    draw_grid(&painter, geo, geo.lanes, bpb);
+    draw_grid(&painter, geo, geo.lanes, p);
     for i in 0..=p.tracks.len() {
         let y = geo.lane(i).top();
         painter.line_segment(
@@ -1020,7 +1045,6 @@ fn draw_ruler(app: &App, ui: &Ui, geo: &Geometry) {
     let painter = ui.painter_at(geo.ruler);
     painter.rect_filled(geo.ruler, CornerRadius::ZERO, theme::PANEL);
     let p = &app.session.project;
-    let bpb = p.beats_per_bar.max(1) as f64;
     let l = p.looping;
     if l.end > l.start {
         let r = Rect::from_min_max(
@@ -1068,12 +1092,13 @@ fn draw_ruler(app: &App, ui: &Ui, geo: &Geometry) {
             theme::TEXT,
         );
     }
-    let step = bar_step(geo.ppb, bpb);
-    let first_bar = (geo.beat(geo.ruler.left()) / bpb).floor().max(0.0);
-    let last_bar = (geo.beat(geo.ruler.right()) / bpb).ceil();
-    let mut bar = (first_bar / step).floor() * step;
-    while bar <= last_bar {
-        let x = geo.x(bar * bpb);
+    let left = geo.beat(geo.ruler.left()).max(0.0);
+    let step = bar_step(geo.ppb, p.beats_per_bar_at(left) as f64) as u32;
+    let first = p.bar_at(left).index / step * step;
+    let last = p.bar_at(geo.beat(geo.ruler.right()).max(0.0)).index + 1;
+    let mut index = first;
+    while index <= last {
+        let x = geo.x(p.bar(index).start);
         painter.line_segment(
             [pos2(x, geo.ruler.bottom() - 12.0), pos2(x, geo.ruler.bottom())],
             Stroke::new(1.0_f32, theme::TEXT_DIM),
@@ -1081,11 +1106,27 @@ fn draw_ruler(app: &App, ui: &Ui, geo: &Geometry) {
         painter.text(
             pos2(x + 3.0, geo.ruler.bottom() - 8.0),
             Align2::LEFT_CENTER,
-            format!("{}", bar as u64 + 1),
+            format!("{}", index as u64 + 1),
             FontId::proportional(11.0),
             theme::TEXT_DIM,
         );
-        bar += step;
+        index += step;
+    }
+    // The time signature at the start and wherever it changes, beside the bar number.
+    let meters =
+        std::iter::once((0, p.beats_per_bar)).chain(p.meter_changes.iter().map(|c| (c.bar, c.beats_per_bar)));
+    for (bar, n) in meters {
+        let x = geo.x(p.bar(bar).start);
+        if x < geo.ruler.left() - 40.0 || x > geo.ruler.right() {
+            continue;
+        }
+        painter.text(
+            pos2(x + 3.0, geo.ruler.bottom() - 20.0),
+            Align2::LEFT_CENTER,
+            format!("{n}/4"),
+            FontId::proportional(10.0),
+            if bar > 0 { theme::ACCENT } else { theme::TEXT_DIM },
+        );
     }
     painter.line_segment(
         [geo.ruler.left_bottom(), geo.ruler.right_bottom()],
