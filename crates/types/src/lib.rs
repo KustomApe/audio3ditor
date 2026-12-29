@@ -929,6 +929,22 @@ pub struct AudioClip {
     /// where it has a fraction.
     #[serde(default = "once", skip_serializing_if = "plays_once")]
     pub repeat: f64,
+    /// Changes of the clip's level through it, in order; none for a steady level.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub envelope: Vec<GainPoint>,
+}
+
+/// A point of an audio clip's gain envelope: the level `db` at `at` seconds of its source, so it
+/// stays with the sound however the clip is trimmed or split.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GainPoint {
+    pub at: f64,
+    pub db: f32,
+}
+
+impl GainPoint {
+    pub const MIN_DB: f32 = -48.0;
+    pub const MAX_DB: f32 = 12.0;
 }
 
 /// The repeat of a clip that plays once.
@@ -962,6 +978,22 @@ impl AudioClip {
             pitch: 0.0,
             source_bpm: None,
             repeat: 1.0,
+            envelope: Vec::new(),
+        }
+    }
+
+    /// The envelope's level at `at` seconds of the source, in dB: straight lines in dB between
+    /// its points, the first point's level before it and the last's after; 0 with no points.
+    pub fn envelope_db(&self, at: f64) -> f32 {
+        let points = &self.envelope;
+        let i = points.partition_point(|p| p.at <= at);
+        match (i.checked_sub(1).map(|j| points[j]), points.get(i).copied()) {
+            (None, None) => 0.0,
+            (Some(p), None) | (None, Some(p)) => p.db,
+            (Some(a), Some(b)) => {
+                let t = ((at - a.at) / (b.at - a.at).max(1e-12)) as f32;
+                a.db + (b.db - a.db) * t
+            }
         }
     }
 
@@ -2501,6 +2533,18 @@ mod tests {
         assert!(!json.contains("repeat"), "left out when it plays once");
         let midi: MidiClip = serde_json::from_str(r#"{"length":4.0,"notes":[]}"#).unwrap();
         assert_eq!(midi.repeat, 1.0);
+    }
+
+    #[test]
+    fn gain_envelopes_run_straight_in_db_between_points() {
+        let mut a = AudioClip::new(1, 4.0);
+        assert_eq!(a.envelope_db(1.0), 0.0);
+        a.envelope = vec![GainPoint { at: 1.0, db: -12.0 }, GainPoint { at: 3.0, db: 0.0 }];
+        assert_eq!(
+            (a.envelope_db(0.0), a.envelope_db(2.0), a.envelope_db(9.0)),
+            (-12.0, -6.0, 0.0)
+        );
+        assert_eq!(a.envelope_db(1.0), -12.0);
     }
 
     #[test]

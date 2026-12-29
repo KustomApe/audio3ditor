@@ -136,6 +136,10 @@ macro_rules! trf {
 
 /// The Japanese for each English text on screen.
 const JA: &[(&str, &str)] = &[
+    (
+        "Gain envelope · click to add a point",
+        "ゲインエンベロープ · クリックでポイントを追加",
+    ),
     ("Unroll Loop", "ループを個別のクリップに展開"),
     (
         "Turn each time the clip repeats into a clip of its own",

@@ -4,8 +4,8 @@ use crate::i18n::tr;
 use audio3ditor_core::edit;
 use audio3ditor_core::io::MidiScope;
 use audio3ditor_types::{
-    Automatable, AutomationParam, ClipKind, FadeCurve, Id, MAX_BEATS_PER_BAR, MAX_BPM, MIN_BPM, Project,
-    Strip, TRACK_COLORS, TrackKind, db_to_gain,
+    AudioClip, Automatable, AutomationParam, ClipKind, FadeCurve, GainPoint, Id, MAX_BEATS_PER_BAR, MAX_BPM,
+    MIN_BPM, Project, Strip, TRACK_COLORS, TrackKind, db_to_gain,
 };
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
@@ -1058,6 +1058,13 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
                                 ink,
                             );
                         }
+                        if !a.envelope.is_empty() {
+                            let line = envelope_line(a, part, left, secs_per_px);
+                            part_painter.add(egui::Shape::line(
+                                line,
+                                Stroke::new(1.5_f32, theme::TEXT.gamma_multiply(0.85)),
+                            ));
+                        }
                         let first = left <= r.left() + 0.5;
                         let last = n + 1 == times.len() && right >= r.right() - 0.5;
                         let fade_in = if first { a.fade_in.max(cross_in) } else { a.fade_in };
@@ -1611,6 +1618,28 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
         app.selected_track = Some(id);
         crate::export::open(app, crate::export::What::Track(id));
     }
+}
+
+/// The height in `rect` of a gain envelope's level `db`.
+pub(crate) fn envelope_y(rect: Rect, db: f32) -> f32 {
+    let range = GainPoint::MAX_DB - GainPoint::MIN_DB;
+    rect.top() + (GainPoint::MAX_DB - db.clamp(GainPoint::MIN_DB, GainPoint::MAX_DB)) / range * rect.height()
+}
+
+/// Audio clip `a`'s gain envelope drawn over `rect`, its content starting at `left` with
+/// `secs_per_px` seconds of the source to a pixel: from edge to edge through its points.
+pub(crate) fn envelope_line(a: &AudioClip, rect: Rect, left: f32, secs_per_px: f64) -> Vec<Pos2> {
+    let x = |at: f64| left + ((at - a.offset) / secs_per_px) as f32;
+    let end = a.offset + a.length;
+    let mut line = vec![pos2(x(a.offset), envelope_y(rect, a.envelope_db(a.offset)))];
+    line.extend(
+        a.envelope
+            .iter()
+            .filter(|p| p.at > a.offset && p.at < end)
+            .map(|p| pos2(x(p.at), envelope_y(rect, p.db))),
+    );
+    line.push(pos2(x(end), envelope_y(rect, a.envelope_db(end))));
+    line
 }
 
 /// A clip's name, with how many times it repeats and how an audio clip is stretched or shifted

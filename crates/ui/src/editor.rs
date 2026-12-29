@@ -4,12 +4,12 @@
 use crate::i18n::tr;
 use audio3ditor_core::edit;
 use audio3ditor_types::{
-    AudioClip, ClipKind, FadeCurve, Id, LfoTarget, MAX_BPM, MIN_BPM, MidiClip, Note, Project, Scale,
-    ScaleMode, Synth, TrackKind, Waveform, db_to_gain, guess_bpm, note_name,
+    AudioClip, ClipKind, FadeCurve, GainPoint, Id, LfoTarget, MAX_BPM, MIN_BPM, MidiClip, Note, Project,
+    Scale, ScaleMode, Synth, TrackKind, Waveform, db_to_gain, guess_bpm, note_name,
 };
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2,
-    vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
+    pos2, vec2,
 };
 
 use crate::{App, plugins, steps, theme, timeline, waveform, widgets};
@@ -539,7 +539,7 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
         .find_clip(id)
         .map_or(theme::ACCENT, |(t, _)| theme::track_color(p.tracks[t].color));
     let rect = ui.available_rect_before_wrap().shrink(2.0);
-    ui.allocate_rect(rect, Sense::hover());
+    let response = ui.allocate_rect(rect, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::same(4), theme::BG);
     painter.line_segment(
@@ -582,7 +582,97 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
             Stroke::new(1.5_f32, theme::PLAYHEAD),
         );
     }
+
+    // The gain envelope: click to add a point, drag one to move it, double- or right-click it to
+    // remove it.
+    let x_of = |at: f64| rect.left() + ((at - a.offset) / secs_per_px) as f32;
+    let (from, to) = (a.offset, a.offset + a.length);
+    let at_of = |x: f32| (from + (x - rect.left()) as f64 * secs_per_px).clamp(from, to);
+    let db_of = |y: f32| {
+        let range = GainPoint::MAX_DB - GainPoint::MIN_DB;
+        let db = GainPoint::MAX_DB - (y - rect.top()) / rect.height() * range;
+        // A pull towards 0 dB, so a point can go back to it.
+        if db.abs() < 0.4 { 0.0 } else { db }
+    };
+    let points: Vec<Pos2> = a
+        .envelope
+        .iter()
+        .map(|g| pos2(x_of(g.at), timeline::envelope_y(rect, g.db)))
+        .collect();
+    let envelope = Stroke::new(1.5_f32, theme::TEXT);
+    if points.is_empty() {
+        let y = timeline::envelope_y(rect, 0.0);
+        painter.line_segment(
+            [pos2(rect.left(), y), pos2(rect.right(), y)],
+            Stroke::new(1.0_f32, theme::TEXT.gamma_multiply(0.35)),
+        );
+        painter.text(
+            pos2(rect.left() + 6.0, y - 3.0),
+            Align2::LEFT_BOTTOM,
+            tr("Gain envelope · click to add a point"),
+            FontId::proportional(10.0),
+            theme::TEXT_DIM,
+        );
+    } else {
+        painter.add(egui::Shape::line(
+            timeline::envelope_line(a, rect, rect.left(), secs_per_px),
+            envelope,
+        ));
+    }
+    let hit = |pos: Pos2| {
+        points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i, p.distance(pos)))
+            .filter(|&(_, d)| d <= POINT_GRAB)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    };
+    let hovered = response.hover_pos().and_then(hit);
+    for (i, p) in points.iter().enumerate() {
+        let active = hovered == Some(i) || app.envelope_drag == Some(i);
+        painter.circle(*p, if active { 4.5 } else { 3.5 }, color, envelope);
+        if active {
+            let db = a.envelope[i].db;
+            painter.text(
+                *p + vec2(6.0, -6.0),
+                Align2::LEFT_BOTTOM,
+                format!("{db:+.1} dB"),
+                FontId::proportional(10.0),
+                theme::TEXT,
+            );
+        }
+    }
+    if hovered.is_some() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+    } else if response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+    }
+    let pointer = response.interact_pointer_pos();
+    let project = &mut app.session.project;
+    if response.drag_started() {
+        let origin = ui.input(|i| i.pointer.press_origin());
+        app.envelope_drag = origin.and_then(hit);
+    }
+    if let (Some(i), Some(pos), true) = (app.envelope_drag, pointer, response.dragged()) {
+        edit::move_gain_point(project, id, i, at_of(pos.x), db_of(pos.y));
+    }
+    if response.drag_stopped() {
+        app.envelope_drag = None;
+    }
+    if let Some(pos) = pointer {
+        if response.secondary_clicked() || response.double_clicked() {
+            if let Some(i) = hit(pos) {
+                edit::remove_gain_point(project, id, i);
+            }
+        } else if response.clicked() && hit(pos).is_none() {
+            edit::add_gain_point(project, id, at_of(pos.x), db_of(pos.y));
+        }
+    }
 }
+
+/// How near, in pixels, the pointer must be to take hold of a gain envelope point.
+const POINT_GRAB: f32 = 7.0;
 
 fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
     // Bars from the clip's start, as long as the bar it starts in.
