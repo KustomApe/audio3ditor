@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod demo;
 pub mod edit;
 pub mod export;
+pub mod history;
 pub mod io;
 mod m4a;
 pub mod mixing;
@@ -18,6 +19,8 @@ pub mod update;
 use std::path::PathBuf;
 
 use audio3ditor_types::Project;
+
+pub use history::Change;
 
 pub const APP_NAME: &str = "Audio3ditor";
 const HISTORY: usize = 200;
@@ -32,8 +35,10 @@ pub struct Session {
     pub path: Option<PathBuf>,
     pub dirty: bool,
     base: Project,
-    undo: Vec<Project>,
-    redo: Vec<Project>,
+    /// Each project before an undo step, with what the step changed.
+    undo: Vec<(Project, Change)>,
+    /// Each project after an undone step, with what the step changed.
+    redo: Vec<(Project, Change)>,
 }
 
 impl Default for Session {
@@ -79,8 +84,9 @@ impl Session {
         if same_project(&self.project, &self.base) {
             return false;
         }
-        self.undo
-            .push(std::mem::replace(&mut self.base, self.project.clone()));
+        let change = history::describe(&self.base, &self.project);
+        let before = std::mem::replace(&mut self.base, self.project.clone());
+        self.undo.push((before, change));
         if self.undo.len() > HISTORY {
             self.undo.remove(0);
         }
@@ -99,11 +105,11 @@ impl Session {
 
     pub fn undo(&mut self) -> bool {
         self.commit();
-        let Some(previous) = self.undo.pop() else {
+        let Some((previous, change)) = self.undo.pop() else {
             return false;
         };
-        self.redo
-            .push(std::mem::replace(&mut self.project, previous.clone()));
+        let after = std::mem::replace(&mut self.project, previous.clone());
+        self.redo.push((after, change));
         self.base = previous;
         self.dirty = true;
         true
@@ -111,11 +117,40 @@ impl Session {
 
     pub fn redo(&mut self) -> bool {
         self.commit();
-        let Some(next) = self.redo.pop() else { return false };
-        self.undo.push(std::mem::replace(&mut self.base, next.clone()));
+        let Some((next, change)) = self.redo.pop() else {
+            return false;
+        };
+        let before = std::mem::replace(&mut self.base, next.clone());
+        self.undo.push((before, change));
         self.project = next;
         self.dirty = true;
         true
+    }
+
+    /// The steps of the undo history, oldest first, and how many of them are done: the rest are
+    /// undone and can be redone. Changes not yet committed count as a step done.
+    pub fn history(&self) -> (Vec<Change>, usize) {
+        let mut steps: Vec<Change> = self.undo.iter().map(|(_, c)| *c).collect();
+        if !same_project(&self.project, &self.base) {
+            steps.push(history::describe(&self.base, &self.project));
+        }
+        let done = steps.len();
+        steps.extend(self.redo.iter().rev().map(|(_, c)| *c));
+        (steps, done)
+    }
+
+    /// Undoes or redoes steps until `done` of the history's steps are done. Returns whether
+    /// anything changed.
+    pub fn go_to(&mut self, done: usize) -> bool {
+        self.commit();
+        let mut moved = false;
+        while self.undo.len() > done && self.undo() {
+            moved = true;
+        }
+        while self.undo.len() < done && self.redo() {
+            moved = true;
+        }
+        moved
     }
 
     pub fn mark_saved(&mut self, path: PathBuf) {
@@ -171,6 +206,41 @@ mod tests {
         assert!(!s.can_redo(), "a new change clears redo");
         assert!(s.undo());
         assert_eq!(s.project.bpm, 120.0);
+    }
+
+    #[test]
+    fn names_the_steps_and_jumps_through_them() {
+        let mut s = Session::default();
+        let track = s.project.add_track(TrackKind::Instrument);
+        s.commit();
+        let clip = crate::edit::add_midi_clip(&mut s.project, track, 0.0, 4.0, Vec::new()).unwrap();
+        s.commit();
+        s.project.clip_mut(clip).unwrap().start = 4.0;
+        s.commit();
+        s.project.bpm = 90.0;
+        let (steps, done) = s.history();
+        assert_eq!(
+            steps,
+            [
+                Change::AddTrack,
+                Change::AddClips,
+                Change::MoveClips,
+                Change::Tempo
+            ]
+        );
+        assert_eq!(done, 4, "the tempo isn't committed yet, but counts");
+
+        assert!(s.go_to(1));
+        assert_eq!((s.project.tracks.len(), s.project.tracks[0].clips.len()), (1, 0));
+        assert_eq!(s.history(), (steps.clone(), 1));
+        assert!(s.go_to(3));
+        assert_eq!(s.project.clip(clip).unwrap().start, 4.0);
+        assert_eq!(s.project.bpm, 120.0);
+        assert!(!s.go_to(3));
+        assert!(s.go_to(0));
+        assert!(s.project.tracks.is_empty());
+        assert!(s.go_to(99), "as far as there is to go");
+        assert_eq!(s.project.bpm, 90.0);
     }
 
     #[test]

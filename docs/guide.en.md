@@ -50,6 +50,8 @@ Drop files on the window to import them: audio files, `.mid` files and `.a3d` pr
 
 **Inserting and deleting bars**: **Edit ▸ Time ▸ Insert** adds the chosen number of bars at the start of the playhead's bar on every track, moving later clips along (a clip across that point is split there). **Delete Loop Range** removes the loop range from every track and closes the gap, cutting clips at its edges. Markers and the loop region move with both (markers inside a deleted range are removed). A frozen track's render moves too when it lies after the edit; an edit that cuts through it unfreezes the track. ⌘Z undoes them.
 
+**Undo history**: **View ▸ Undo History** opens a window listing every step so far, such as "Move Clips" or "Edit Notes". Click one to undo or redo straight to just after it. Undone steps are dimmed, and a new edit from there drops them. The last 200 steps are kept.
+
 ## Piano roll
 
 Select a MIDI clip and open the Editor tab. Click an empty spot to add a note, drag a note to move it, drag its right edge to change its length, and right-click or double-click it to delete it.
