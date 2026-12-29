@@ -16,7 +16,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, anyhow, bail};
 use arc_swap::ArcSwap;
 use audio3ditor_dsp::{CountIn, Engine, Live, Meters, add_count_in};
-use audio3ditor_types::{AudioData, Id, Project};
+use audio3ditor_types::{AudioData, Controller, Id, Project};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, SizedSample, StreamInstant};
 
@@ -471,10 +471,12 @@ impl Callback {
             .map_or(0.0, |d| d.as_secs_f64());
         let now = Instant::now();
         while let Ok(e) = self.notes.pop() {
-            if e.velocity > 0 {
-                self.engine.note_on(e.track, e.pitch, e.velocity);
-            } else {
-                self.engine.note_off(e.pitch);
+            match e.event {
+                MidiEvent::Note { pitch, velocity } if velocity > 0 => {
+                    self.engine.note_on(e.track, pitch, velocity)
+                }
+                MidiEvent::Note { pitch, .. } => self.engine.note_off(pitch),
+                MidiEvent::Control(c, value) => self.engine.control(e.track, c, value),
             }
             if t.is_playing() {
                 // Where the song was heard when the key was pressed: this buffer plays `lead`
@@ -482,8 +484,7 @@ impl Callback {
                 let waited = now.saturating_duration_since(e.at).as_secs_f64();
                 let count_left = f64::from_bits(t.count_left.load(Ordering::Relaxed));
                 let _ = self.played.push(Played {
-                    pitch: e.pitch,
-                    velocity: e.velocity,
+                    event: e.event,
                     pos: t.position() - count_left - lead - waited,
                 });
             }
@@ -621,29 +622,57 @@ fn build_output<T: SizedSample + cpal::FromSample<f32>>(
         .context("couldn't open the audio output")
 }
 
-/// A key pressed (`velocity` above 0) or let go (0) on a MIDI input, to play on `track`.
+/// What is played on a MIDI input.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MidiEvent {
+    /// A key pressed (`velocity` above 0) or let go (0).
+    Note { pitch: u8, velocity: u8 },
+    /// A controller moved to a value in its range (see [`Controller`]).
+    Control(Controller, f32),
+}
+
+/// A MIDI event on an input, to play on `track`.
 #[derive(Debug, Clone, Copy)]
 pub struct NoteEvent {
     pub track: Id,
-    pub pitch: u8,
-    pub velocity: u8,
+    pub event: MidiEvent,
     at: Instant,
 }
 
-/// A key pressed (or let go, `velocity` 0) while the song played, at `pos` seconds of the song as
-/// it was heard then.
+/// A MIDI event played while the song played, at `pos` seconds of the song as it was heard then.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Played {
-    pub pitch: u8,
-    pub velocity: u8,
+    pub event: MidiEvent,
     pub pos: f64,
 }
 
-/// The note in a MIDI message: its pitch and velocity, 0 when the key is let go.
-pub fn parse_note(message: &[u8]) -> Option<(u8, u8)> {
+/// The note or controller in a MIDI message: a key and its velocity, 0 when it is let go; the
+/// pitch bend, the modulation wheel (CC 1) or the sustain pedal (CC 64).
+pub fn parse_midi(message: &[u8]) -> Option<MidiEvent> {
+    let note = |pitch: u8, velocity: u8| {
+        Some(MidiEvent::Note {
+            pitch: pitch & 0x7F,
+            velocity: velocity & 0x7F,
+        })
+    };
     match *message {
-        [status, pitch, velocity, ..] if status & 0xF0 == 0x90 => Some((pitch & 0x7F, velocity & 0x7F)),
-        [status, pitch, _, ..] if status & 0xF0 == 0x80 => Some((pitch & 0x7F, 0)),
+        [status, pitch, velocity, ..] if status & 0xF0 == 0x90 => note(pitch, velocity),
+        [status, pitch, _, ..] if status & 0xF0 == 0x80 => note(pitch, 0),
+        [status, lsb, msb, ..] if status & 0xF0 == 0xE0 => {
+            let bend = (((msb as i32 & 0x7F) << 7) | (lsb as i32 & 0x7F)) - 8192;
+            Some(MidiEvent::Control(
+                Controller::PitchBend,
+                (bend as f32 / 8192.0).clamp(-1.0, 1.0),
+            ))
+        }
+        [status, cc, value, ..] if status & 0xF0 == 0xB0 => {
+            let c = match cc {
+                1 => Controller::Modulation,
+                64 => Controller::Sustain,
+                _ => return None,
+            };
+            Some(MidiEvent::Control(c, (value & 0x7F) as f32 / 127.0))
+        }
         _ => None,
     }
 }
@@ -696,19 +725,19 @@ impl MidiIn {
                 &found,
                 "Audio3ditor input",
                 move |_, message, _| {
-                    let Some((pitch, velocity)) = parse_note(message) else {
+                    let Some(event) = parse_midi(message) else {
                         return;
                     };
                     let track = target.load(Ordering::Relaxed);
                     // Let go of keys even with no track, so none is left sounding.
-                    if track == NO_TRACK && velocity > 0 {
+                    if track == NO_TRACK && matches!(event, MidiEvent::Note { velocity, .. } if velocity > 0)
+                    {
                         return;
                     }
                     if let Ok(mut sink) = sink.lock() {
                         let _ = sink.push(NoteEvent {
                             track,
-                            pitch,
-                            velocity,
+                            event,
                             at: Instant::now(),
                         });
                     }
@@ -1202,15 +1231,22 @@ mod tests {
     }
 
     #[test]
-    fn reads_notes_from_midi_messages() {
+    fn reads_notes_and_controllers_from_midi_messages() {
         // Note on, on any channel; note on at velocity 0 and note off both let go.
-        assert_eq!(parse_note(&[0x90, 60, 100]), Some((60, 100)));
-        assert_eq!(parse_note(&[0x9F, 61, 1]), Some((61, 1)));
-        assert_eq!(parse_note(&[0x90, 60, 0]), Some((60, 0)));
-        assert_eq!(parse_note(&[0x83, 62, 64]), Some((62, 0)));
-        // Controllers, pitch bend, clock and short messages are not notes.
-        assert_eq!(parse_note(&[0xB0, 64, 127]), None);
-        assert_eq!(parse_note(&[0xE0, 0, 64]), None);
+        let note = |pitch, velocity| Some(MidiEvent::Note { pitch, velocity });
+        let parse_note = parse_midi;
+        assert_eq!(parse_note(&[0x90, 60, 100]), note(60, 100));
+        assert_eq!(parse_note(&[0x9F, 61, 1]), note(61, 1));
+        assert_eq!(parse_note(&[0x90, 60, 0]), note(60, 0));
+        assert_eq!(parse_note(&[0x83, 62, 64]), note(62, 0));
+        // The pitch bend, centred at 8192, and the modulation wheel and sustain pedal.
+        let control = |c, v| Some(MidiEvent::Control(c, v));
+        assert_eq!(parse_midi(&[0xE0, 0, 64]), control(Controller::PitchBend, 0.0));
+        assert_eq!(parse_midi(&[0xE3, 0, 0]), control(Controller::PitchBend, -1.0));
+        assert_eq!(parse_midi(&[0xB0, 64, 127]), control(Controller::Sustain, 1.0));
+        assert_eq!(parse_midi(&[0xB0, 1, 0]), control(Controller::Modulation, 0.0));
+        // Other controllers, clock and short messages are left out.
+        assert_eq!(parse_midi(&[0xB0, 7, 100]), None);
         assert_eq!(parse_note(&[0xF8]), None);
         assert_eq!(parse_note(&[0x90, 60]), None);
     }

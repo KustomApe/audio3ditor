@@ -136,6 +136,13 @@ macro_rules! trf {
 
 /// The Japanese for each English text on screen.
 const JA: &[(&str, &str)] = &[
+    ("Pitch Bend", "ピッチベンド"),
+    ("Modulation", "モジュレーション"),
+    ("Sustain Pedal", "サステインペダル"),
+    (
+        "What the lane under the notes shows",
+        "ノートの下のレーンに表示するもの",
+    ),
     ("Input channels", "入力チャンネル"),
     ("{channels} (stereo)", "{channels} (ステレオ)"),
     (

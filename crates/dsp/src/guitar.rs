@@ -28,6 +28,12 @@ pub fn release(g: &Guitar) -> f64 {
 /// The string `t` seconds after it was picked at `velocity` (0–1), held `gate` seconds; before the
 /// amp.
 pub fn voice(g: &Guitar, pitch: u8, velocity: f64, t: f64, gate: f64, sr: f64) -> f64 {
+    voice_bent(g, pitch, velocity, t, gate, sr, t)
+}
+
+/// [`voice`] bent: by `t` the string has gone through `bent` seconds of its unbent cycles (see
+/// [`crate::synth::Expression::bent`]).
+pub fn voice_bent(g: &Guitar, pitch: u8, velocity: f64, t: f64, gate: f64, sr: f64, bent: f64) -> f64 {
     if t < 0.0 {
         return 0.0;
     }
@@ -54,7 +60,7 @@ pub fn voice(g: &Guitar, pitch: u8, velocity: f64, t: f64, gate: f64, sr: f64) -
     let pick = (g.pick_position as f64).clamp(0.02, 0.5);
 
     // sin(kθ) and sin(kπp) by the Chebyshev recurrence sin((k+1)x) = 2cos(x)sin(kx) - sin((k-1)x).
-    let theta = TAU * hz * t;
+    let theta = TAU * hz * bent;
     let (s1, c1) = theta.sin_cos();
     let (p1, pc) = (PI * pick).sin_cos();
     let (mut s_prev, mut s) = (0.0, s1);

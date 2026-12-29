@@ -4,9 +4,9 @@
 use std::sync::Arc;
 
 use audio3ditor_types::{
-    AudioClip, AudioData, AutomationLane, AutomationParam, AutomationPoint, Clip, ClipKind, EffectKind,
-    GainPoint, Id, LoopRegion, MAX_BPM, MIN_BPM, Marker, MidiClip, Note, PluginInstance, Project, Scale,
-    Source, Strip, Track, TrackKind, gain_to_db,
+    AudioClip, AudioData, AutomationLane, AutomationParam, AutomationPoint, Clip, ClipKind, ControlPoint,
+    Controller, Controls, EffectKind, GainPoint, Id, LoopRegion, MAX_BPM, MIN_BPM, Marker, MidiClip, Note,
+    PluginInstance, Project, Scale, Source, Strip, Track, TrackKind, gain_to_db,
 };
 
 /// The shortest a clip may be trimmed to, in beats.
@@ -103,6 +103,8 @@ pub struct RecordedNotes {
     held: Vec<(u8, u8, f64)>,
     /// Pitch, velocity, and when they were pressed and let go.
     notes: Vec<(u8, u8, f64, f64)>,
+    /// The controllers moved: which, to what, and when.
+    controls: Vec<(Controller, f32, f64)>,
 }
 
 impl RecordedNotes {
@@ -112,6 +114,14 @@ impl RecordedNotes {
             to,
             held: Vec::new(),
             notes: Vec::new(),
+            controls: Vec::new(),
+        }
+    }
+
+    /// Controller `c` moved to `value` at `pos`.
+    pub fn control(&mut self, c: Controller, value: f32, pos: f64) {
+        if pos >= self.from && pos < self.to {
+            self.controls.push((c, value, pos));
         }
     }
 
@@ -166,7 +176,14 @@ impl RecordedNotes {
             .map(|&(p, v, on, off)| (p, v, project.secs_to_beats(on), project.secs_to_beats(off)))
             .collect();
         let first = beats.iter().map(|n| n.2).reduce(f64::min)?;
+        // To the last key let go, or the pedal coming up after it so the notes it holds sound.
         let last = beats.iter().map(|n| n.3).fold(first, f64::max);
+        let last = self
+            .controls
+            .iter()
+            .filter(|c| c.0 == Controller::Sustain)
+            .map(|c| project.secs_to_beats(c.2))
+            .fold(last, f64::max);
         let start = project.bar_at(first).start;
         let bar = project.bar_at(last);
         let end = if bar.start < last - 1e-9 {
@@ -184,7 +201,21 @@ impl RecordedNotes {
             })
             .collect();
         notes.sort_by(|a, b| a.start.total_cmp(&b.start));
-        add_midi_clip(project, track, start, end - start, notes)
+        let mut controls = Controls::default();
+        for &(c, value, pos) in &self.controls {
+            let at = project.secs_to_beats(pos) - start;
+            if at >= 0.0 && at < end - start {
+                controls.lane_mut(c).push(ControlPoint { at, value });
+            }
+        }
+        for c in Controller::ALL {
+            controls.lane_mut(c).sort_by(|a, b| a.at.total_cmp(&b.at));
+        }
+        let clip = add_midi_clip(project, track, start, end - start, notes)?;
+        if let Some(ClipKind::Midi(m)) = project.clip_mut(clip).map(|c| &mut c.kind) {
+            m.controls = controls;
+        }
+        Some(clip)
     }
 }
 
@@ -325,6 +356,8 @@ pub fn split_clip(project: &mut Project, clip: Id, at: f64) -> Option<Id> {
             for n in &mut l.notes {
                 n.length = n.length.min(cut - n.start);
             }
+            r.controls = l.controls.shifted(-cut, r.length);
+            l.controls = l.controls.shifted(0.0, cut);
         }
         _ => unreachable!("a clone has the same kind"),
     }
@@ -888,6 +921,7 @@ pub fn trim_start(project: &mut Project, clip: Id, start: f64) {
         }
         ClipKind::Midi(m) => {
             m.length -= delta;
+            m.controls = m.controls.shifted(-delta, m.length);
             for n in &mut m.notes {
                 n.start -= delta;
             }
@@ -1096,6 +1130,61 @@ pub fn remove_gain_point(project: &mut Project, clip: Id, index: usize) {
     if let Some(ClipKind::Audio(a)) = project.clip_mut(clip).map(|c| &mut c.kind) {
         if index < a.envelope.len() {
             a.envelope.remove(index);
+        }
+    }
+}
+
+/// Adds a point to MIDI clip `clip`'s controller `c`, at `at` beats of it with `value`. Returns
+/// its index among the points, which stay in order; a point already at `at` takes the value.
+pub fn add_control_point(
+    project: &mut Project,
+    clip: Id,
+    c: Controller,
+    at: f64,
+    value: f32,
+) -> Option<usize> {
+    let ClipKind::Midi(m) = &mut project.clip_mut(clip)?.kind else {
+        return None;
+    };
+    let point = ControlPoint {
+        at: at.clamp(0.0, m.length),
+        value: value.clamp(c.min(), 1.0),
+    };
+    let lane = m.controls.lane_mut(c);
+    if let Some(i) = lane.iter().position(|p| (p.at - point.at).abs() < 1e-9) {
+        lane[i].value = point.value;
+        return Some(i);
+    }
+    let i = lane.partition_point(|p| p.at <= point.at);
+    lane.insert(i, point);
+    Some(i)
+}
+
+/// Moves point `index` of MIDI clip `clip`'s controller `c` to `at` beats and `value`, staying
+/// between the points either side of it.
+pub fn move_control_point(project: &mut Project, clip: Id, c: Controller, index: usize, at: f64, value: f32) {
+    let Some(ClipKind::Midi(m)) = project.clip_mut(clip).map(|c| &mut c.kind) else {
+        return;
+    };
+    let length = m.length;
+    let lane = m.controls.lane_mut(c);
+    let low = index
+        .checked_sub(1)
+        .and_then(|i| lane.get(i))
+        .map_or(0.0, |p| p.at);
+    let high = lane.get(index + 1).map_or(length, |p| p.at);
+    if let Some(p) = lane.get_mut(index) {
+        p.at = at.clamp(low, high);
+        p.value = value.clamp(c.min(), 1.0);
+    }
+}
+
+/// Removes point `index` of MIDI clip `clip`'s controller `c`.
+pub fn remove_control_point(project: &mut Project, clip: Id, c: Controller, index: usize) {
+    if let Some(ClipKind::Midi(m)) = project.clip_mut(clip).map(|c| &mut c.kind) {
+        let lane = m.controls.lane_mut(c);
+        if index < lane.len() {
+            lane.remove(index);
         }
     }
 }
@@ -2347,6 +2436,57 @@ mod tests {
         trim_start(&mut p, clip, 2.0);
         reverse_clip(&mut p, clip);
         assert_eq!(points(&p), [(1.0, -6.0), (1.0, 3.0)]);
+    }
+
+    #[test]
+    fn records_and_splits_the_controllers_played() {
+        let mut p = Project::default();
+        let track = p.add_track(TrackKind::Instrument);
+        // 120 BPM: two beats a second. The pedal goes down at beat 2 and up at beat 6.
+        let mut rec = RecordedNotes::new(0.0, f64::INFINITY);
+        rec.key(60, 100, 1.0);
+        rec.control(Controller::Sustain, 1.0, 1.0);
+        rec.key(60, 0, 1.5);
+        rec.control(Controller::PitchBend, 0.5, 2.0);
+        rec.control(Controller::Sustain, 0.0, 3.0);
+        let clip = rec.finish(&mut p, track, 3.5).unwrap();
+        let ClipKind::Midi(m) = &p.clip(clip).unwrap().kind else {
+            panic!()
+        };
+        let point = |at, value| ControlPoint { at, value };
+        assert_eq!(m.controls.sustain, [point(2.0, 1.0), point(6.0, 0.0)]);
+        assert_eq!(m.controls.pitch_bend, [point(4.0, 0.5)]);
+        // The key let go at beat 3 is held by the pedal to beat 6.
+        assert_eq!(m.controls.released(3.0), Some(6.0));
+        assert_eq!(m.controls.released(7.0), Some(7.0));
+
+        // Split at beat 5: the right-hand clip starts with the pedal still down.
+        let right = split_clip(&mut p, clip, 5.0).unwrap();
+        let ClipKind::Midi(r) = &p.clip(right).unwrap().kind else {
+            panic!()
+        };
+        assert_eq!(r.controls.sustain, [point(0.0, 1.0), point(1.0, 0.0)]);
+        assert_eq!(r.controls.pitch_bend, [point(0.0, 0.5)]);
+        let ClipKind::Midi(l) = &p.clip(clip).unwrap().kind else {
+            panic!()
+        };
+        assert_eq!(l.controls.sustain, [point(2.0, 1.0)]);
+
+        // Points drawn in the lane stay in order, within the clip and its controller's range.
+        assert_eq!(
+            add_control_point(&mut p, right, Controller::Modulation, 2.0, 2.0),
+            Some(0)
+        );
+        assert_eq!(
+            add_control_point(&mut p, right, Controller::Modulation, 1.0, 0.25),
+            Some(0)
+        );
+        move_control_point(&mut p, right, Controller::Modulation, 0, 9.0, -1.0);
+        remove_control_point(&mut p, right, Controller::Modulation, 1);
+        let ClipKind::Midi(r) = &p.clip(right).unwrap().kind else {
+            panic!()
+        };
+        assert_eq!(r.controls.modulation, [point(2.0, 0.0)]);
     }
 
     #[test]

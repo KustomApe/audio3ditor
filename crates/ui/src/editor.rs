@@ -4,8 +4,8 @@
 use crate::i18n::tr;
 use audio3ditor_core::edit;
 use audio3ditor_types::{
-    AudioClip, ClipKind, FadeCurve, GainPoint, Id, LfoTarget, MAX_BPM, MIN_BPM, MidiClip, Note, Project,
-    Scale, ScaleMode, Synth, TrackKind, Waveform, db_to_gain, guess_bpm, note_name,
+    AudioClip, ClipKind, Controller, FadeCurve, GainPoint, Id, LfoTarget, MAX_BPM, MIN_BPM, MidiClip, Note,
+    Project, Scale, ScaleMode, Synth, TrackKind, Waveform, db_to_gain, guess_bpm, note_name,
 };
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
@@ -1042,7 +1042,37 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
         }
     }
 
+    // The lane under the notes: a controller's, or the velocities.
+    let choice = Rect::from_min_max(pos2(area.left(), lane.top()), lane.left_bottom());
+    ui.scope_builder(egui::UiBuilder::new().max_rect(choice.shrink(2.0)), |ui| {
+        ui.menu_button(RichText::new(lane_label(app.piano.lane)).size(10.0), |ui| {
+            for c in std::iter::once(None).chain(Controller::ALL.map(Some)) {
+                if ui.selectable_label(app.piano.lane == c, lane_label(c)).clicked() {
+                    app.piano.lane = c;
+                    ui.close_menu();
+                }
+            }
+        })
+        .response
+        .on_hover_text(tr("What the lane under the notes shows"));
+    });
+    if let Some(c) = app.piano.lane {
+        let snap_to = |b: f64| snap(b);
+        controller_lane(
+            app,
+            ui,
+            clip_id,
+            c,
+            lane,
+            &lane_response,
+            &x_of,
+            &beat_of,
+            &snap_to,
+        );
+    }
+
     // The velocity lane: a bar per note, dragged up or down.
+    let velocities = app.piano.lane.is_none();
     let velocity_of = |y: f32| {
         ((lane.bottom() - 2.0 - y) / (lane.height() - 4.0) * 127.0)
             .round()
@@ -1069,12 +1099,12 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
             })
             .map(|(i, _, _)| i)
     };
-    if let Some(pos) = lane_response.hover_pos() {
+    if let Some(pos) = lane_response.hover_pos().filter(|_| velocities) {
         if app.note_drag.is_some() || bar_at(pos).is_some() {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
         }
     }
-    if lane_response.drag_started() {
+    if velocities && lane_response.drag_started() {
         let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(lane.center());
         app.note_drag = bar_at(origin).map(|anchor| NoteDrag::Velocity {
             anchor,
@@ -1091,7 +1121,7 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
     if lane_response.drag_stopped() {
         app.note_drag = None;
     }
-    if lane_response.clicked() {
+    if velocities && lane_response.clicked() {
         if let Some(pos) = lane_response.interact_pointer_pos() {
             if let Some(anchor) = bar_at(pos) {
                 set_velocity(app, clip_id, anchor, &before, velocity_of(pos.y));
@@ -1209,19 +1239,10 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
         );
     }
     let lp = ui.painter_at(lane);
-    lp.rect_filled(lane, CornerRadius::ZERO, theme::LANE);
-    ui.painter_at(Rect::from_min_max(
-        pos2(area.left(), lane.top()),
-        lane.left_bottom(),
-    ))
-    .text(
-        pos2(area.left() + 4.0, lane.center().y),
-        Align2::LEFT_CENTER,
-        "Velocity",
-        FontId::proportional(9.0),
-        theme::TEXT_DIM,
-    );
-    for (i, n) in m.notes.iter().enumerate() {
+    if velocities {
+        lp.rect_filled(lane, CornerRadius::ZERO, theme::LANE);
+    }
+    for (i, n) in m.notes.iter().enumerate().filter(|_| velocities) {
         let x = x_of(n.start);
         if x < lane.left() - 2.0 || x > lane.right() {
             continue;
@@ -1485,5 +1506,149 @@ fn length_label(beats: f64) -> &'static str {
         b if b <= 1.0 => "1/4",
         b if b <= 2.0 => "1/2",
         _ => tr("1 bar"),
+    }
+}
+
+/// The name of what the lane under the notes shows: `c`'s values, or the velocities.
+fn lane_label(c: Option<Controller>) -> &'static str {
+    match c {
+        None => tr("Velocity"),
+        Some(Controller::PitchBend) => tr("Pitch Bend"),
+        Some(Controller::Modulation) => tr("Modulation"),
+        Some(Controller::Sustain) => tr("Sustain Pedal"),
+    }
+}
+
+/// The lane of MIDI clip `clip_id`'s controller `c` under its notes: a line holding each value to
+/// the next point. Click to add a point (on the grid), drag one to move it, double- or
+/// right-click it to remove it.
+#[allow(clippy::too_many_arguments)]
+fn controller_lane(
+    app: &mut App,
+    ui: &mut Ui,
+    clip_id: Id,
+    c: Controller,
+    lane: Rect,
+    response: &egui::Response,
+    x_of: &dyn Fn(f64) -> f32,
+    beat_of: &dyn Fn(f32) -> f64,
+    snap: &dyn Fn(f64) -> f64,
+) {
+    let Some(ClipKind::Midi(m)) = app.session.project.clip(clip_id).map(|c| &c.kind) else {
+        return;
+    };
+    let (length, points) = (m.length, m.controls.lane(c).to_vec());
+    let low = c.min();
+    let span = lane.height() - 4.0;
+    let y_of = |v: f32| lane.bottom() - 2.0 - (v - low) / (1.0 - low) * span;
+    let value_of = |y: f32| {
+        let v = (low + (lane.bottom() - 2.0 - y) / span * (1.0 - low)).clamp(low, 1.0);
+        match c {
+            // The pedal is up or down; the bend pulls to its middle.
+            Controller::Sustain => {
+                if v >= 0.5 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Controller::PitchBend if v.abs() < 0.04 => 0.0,
+            _ => v,
+        }
+    };
+    let at_of = |x: f32| snap(beat_of(x)).clamp(0.0, length);
+    let dots: Vec<Pos2> = points.iter().map(|p| pos2(x_of(p.at), y_of(p.value))).collect();
+    let hit = |pos: Pos2| {
+        dots.iter()
+            .enumerate()
+            .map(|(i, d)| (i, d.distance(pos)))
+            .filter(|&(_, d)| d <= 7.0)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    };
+
+    let pointer = response.interact_pointer_pos();
+    let project = &mut app.session.project;
+    if response.drag_started() {
+        let origin = ui.input(|i| i.pointer.press_origin());
+        app.piano.control_drag = origin.and_then(hit);
+    }
+    if let (Some(i), Some(pos), true) = (app.piano.control_drag, pointer, response.dragged()) {
+        edit::move_control_point(project, clip_id, c, i, at_of(pos.x), value_of(pos.y));
+    }
+    if response.drag_stopped() {
+        app.piano.control_drag = None;
+    }
+    if let Some(pos) = pointer {
+        if response.secondary_clicked() || response.double_clicked() {
+            if let Some(i) = hit(pos) {
+                edit::remove_control_point(project, clip_id, c, i);
+            }
+        } else if response.clicked() && hit(pos).is_none() {
+            edit::add_control_point(project, clip_id, c, at_of(pos.x), value_of(pos.y));
+        }
+    }
+    let hovered = response.hover_pos().and_then(hit);
+    if hovered.is_some() || app.piano.control_drag.is_some() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+    } else if response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+    }
+
+    // Drawing, as the points are now.
+    let Some(ClipKind::Midi(m)) = app.session.project.clip(clip_id).map(|c| &c.kind) else {
+        return;
+    };
+    let points = m.controls.lane(c);
+    let color = theme::ACCENT;
+    let painter = ui.painter_at(lane);
+    painter.rect_filled(lane, CornerRadius::ZERO, theme::LANE);
+    let rest = y_of(0.0);
+    painter.line_segment(
+        [pos2(lane.left(), rest), pos2(lane.right(), rest)],
+        Stroke::new(1.0_f32, theme::GRID_BEAT),
+    );
+    let end = x_of(length);
+    painter.rect_filled(
+        Rect::from_min_max(pos2(end, lane.top()), lane.max),
+        CornerRadius::ZERO,
+        theme::BG.gamma_multiply(0.6),
+    );
+    let mut line = vec![pos2(x_of(0.0), rest)];
+    let mut value = 0.0;
+    for p in points.iter().filter(|p| p.at <= length) {
+        let x = x_of(p.at);
+        line.push(pos2(x, y_of(value)));
+        line.push(pos2(x, y_of(p.value)));
+        value = p.value;
+    }
+    line.push(pos2(end, y_of(value)));
+    painter.add(egui::Shape::line(line, Stroke::new(1.5_f32, color)));
+    for (i, p) in points.iter().enumerate() {
+        let at = pos2(x_of(p.at), y_of(p.value));
+        let active = hovered == Some(i) || app.piano.control_drag == Some(i);
+        painter.circle(
+            at,
+            if active { 4.0 } else { 3.0 },
+            theme::LANE,
+            Stroke::new(1.5_f32, color),
+        );
+        if active {
+            let text = match c {
+                Controller::PitchBend => {
+                    format!("{:+.2} st", p.value as f64 * audio3ditor_types::BEND_SEMITONES)
+                }
+                Controller::Sustain if p.value >= 0.5 => "▼".into(),
+                Controller::Sustain => "▲".into(),
+                Controller::Modulation => format!("{:.0}%", p.value * 100.0),
+            };
+            painter.text(
+                at + vec2(6.0, -4.0),
+                Align2::LEFT_BOTTOM,
+                text,
+                FontId::proportional(10.0),
+                theme::TEXT,
+            );
+        }
     }
 }

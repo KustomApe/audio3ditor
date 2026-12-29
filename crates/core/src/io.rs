@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use audio3ditor_types::{
-    AudioData, ClipKind, Id, MAX_BEATS_PER_BAR, Note, PluginEngine, Project, TempoChange, TrackKind,
+    AudioData, ClipKind, ControlPoint, Controller, Controls, Id, MAX_BEATS_PER_BAR, Note, PluginEngine,
+    Project, TempoChange, TrackKind,
 };
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_AAC, CODEC_TYPE_NULL, DecoderOptions};
@@ -126,8 +127,9 @@ pub fn decode_audio(path: &Path) -> Result<AudioData> {
     })
 }
 
-/// The notes of each MIDI track that has any, with the track's name, and the file's tempo and
-/// time signature: the first, and where they change after that.
+/// The notes of each MIDI track that has any, with the track's name and its pitch bend,
+/// modulation and sustain pedal, and the file's tempo and time signature: the first, and where
+/// they change after that.
 pub struct MidiImport {
     pub bpm: Option<f64>,
     pub tempo_changes: Vec<TempoChange>,
@@ -135,7 +137,7 @@ pub struct MidiImport {
     pub beats_per_bar: Option<u32>,
     /// Where the time signature changes, by beat.
     pub meter_changes: Vec<(f64, u32)>,
-    pub tracks: Vec<(String, Vec<Note>)>,
+    pub tracks: Vec<(String, Vec<Note>, Controls)>,
 }
 
 pub fn import_midi(path: &Path) -> Result<MidiImport> {
@@ -154,6 +156,7 @@ pub fn import_midi(path: &Path) -> Result<MidiImport> {
         let mut tick: u64 = 0;
         let mut open: Vec<(u8, u8, u8, u64)> = Vec::new();
         let mut notes = Vec::new();
+        let mut controls = Controls::default();
         for event in track {
             tick += event.delta.as_int() as u64;
             match event.kind {
@@ -181,6 +184,23 @@ pub fn import_midi(path: &Path) -> Result<MidiImport> {
                 }
                 TrackEventKind::Midi { channel, message } => {
                     let ch = channel.as_int();
+                    let at = tick as f64 / tpb;
+                    let control = match message {
+                        MidiMessage::PitchBend { bend } => Some((
+                            Controller::PitchBend,
+                            ((bend.0.as_int() as f32 - 8192.0) / 8192.0).clamp(-1.0, 1.0),
+                        )),
+                        MidiMessage::Controller { controller, value } => match controller.as_int() {
+                            1 => Some((Controller::Modulation, value.as_int() as f32 / 127.0)),
+                            64 => Some((Controller::Sustain, value.as_int() as f32 / 127.0)),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some((c, value)) = control {
+                        controls.lane_mut(c).push(ControlPoint { at, value });
+                        continue;
+                    }
                     let key = match message {
                         MidiMessage::NoteOn { key, vel } if vel.as_int() > 0 => {
                             open.push((ch, key.as_int(), vel.as_int(), tick));
@@ -204,7 +224,10 @@ pub fn import_midi(path: &Path) -> Result<MidiImport> {
         }
         if !notes.is_empty() {
             notes.sort_by(|a, b| a.start.total_cmp(&b.start));
-            tracks.push((name, notes));
+            for c in Controller::ALL {
+                controls.lane_mut(c).sort_by(|a, b| a.at.total_cmp(&b.at));
+            }
+            tracks.push((name, notes, controls));
         }
     }
     if tracks.is_empty() {
@@ -276,11 +299,13 @@ pub enum MidiScope {
     Clip(Id),
 }
 
-/// A track of an exported MIDI file: its name, channel and notes in beats from the file's start.
+/// A track of an exported MIDI file: its name, channel, and notes and controller changes in beats
+/// from the file's start.
 struct MidiTrack {
     name: String,
     channel: u8,
     notes: Vec<Note>,
+    controls: Vec<(f64, Controller, f32)>,
 }
 
 /// The notes of `scope` as they play: notes past their clip's end are left out and notes that
@@ -307,6 +332,7 @@ fn midi_tracks(project: &Project, scope: MidiScope) -> Vec<MidiTrack> {
             continue;
         }
         let mut notes = Vec::new();
+        let mut controls = Vec::new();
         for clip in &track.clips {
             let ClipKind::Midi(m) = &clip.kind else {
                 continue;
@@ -331,6 +357,18 @@ fn midi_tracks(project: &Project, scope: MidiScope) -> Vec<MidiTrack> {
                         ..*n
                     });
                 }
+                for c in Controller::ALL {
+                    let lane = m.controls.lane(c);
+                    controls.extend(
+                        lane.iter()
+                            .filter(|p| p.at < cut)
+                            .map(|p| (from + p.at, c, p.value)),
+                    );
+                    // Back to rest at the end, as playback is after the clip.
+                    if lane.last().is_some_and(|p| p.value != 0.0) {
+                        controls.push((from + cut, c, 0.0));
+                    }
+                }
                 time += 1.0;
             }
         }
@@ -339,7 +377,12 @@ fn midi_tracks(project: &Project, scope: MidiScope) -> Vec<MidiTrack> {
                 MidiScope::Clip(id) => project.clip(id).map_or(track.name.clone(), |c| c.name.clone()),
                 _ => track.name.clone(),
             };
-            out.push(MidiTrack { name, channel, notes });
+            out.push(MidiTrack {
+                name,
+                channel,
+                notes,
+                controls,
+            });
         }
     }
     out
@@ -365,8 +408,8 @@ pub fn export_midi(project: &Project, scope: MidiScope, path: &Path) -> Result<u
 
 /// The file of `tracks`, whose beat 0 is beat `from` of the song.
 fn midi_bytes(project: &Project, tracks: &[MidiTrack], from: f64) -> Result<Vec<u8>> {
-    use midly::num::{u4, u7, u15, u24};
-    use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
+    use midly::num::{u4, u7, u14, u15, u24};
+    use midly::{Format, Header, MetaMessage, MidiMessage, PitchBend, Smf, Timing, TrackEventKind};
 
     let tpb = MIDI_TICKS_PER_BEAT as f64;
     let tick = |beats: f64| (beats.max(0.0) * tpb).round() as u64;
@@ -433,6 +476,25 @@ fn midi_bytes(project: &Project, tracks: &[MidiTrack], from: f64) -> Result<Vec<
             TrackEventKind::Meta(MetaMessage::TrackName(track.name.as_bytes())),
         )];
         events.extend(offs);
+        for &(at, c, value) in &track.controls {
+            let message = match c {
+                Controller::PitchBend => {
+                    let bend = (8192.0 + value.clamp(-1.0, 1.0) * 8192.0)
+                        .round()
+                        .clamp(0.0, 16383.0);
+                    MidiMessage::PitchBend {
+                        bend: PitchBend(u14::new(bend as u16)),
+                    }
+                }
+                Controller::Modulation | Controller::Sustain => MidiMessage::Controller {
+                    controller: u7::new(if c == Controller::Modulation { 1 } else { 64 }),
+                    value: u7::new((value.clamp(0.0, 1.0) * 127.0).round() as u8),
+                },
+            };
+            let at = tick(at);
+            end = end.max(at);
+            events.push((at, TrackEventKind::Midi { channel, message }));
+        }
         events.extend(ons);
         smf.tracks.push(midi_track(events, end));
     }
@@ -726,6 +788,11 @@ mod tests {
             note(67, 5.0, 1.0), // past the clip's end
         ];
         let clip = edit::add_midi_clip(&mut p, lead, 4.0, 4.0, notes).unwrap();
+        let point = |at, value| ControlPoint { at, value };
+        if let ClipKind::Midi(m) = &mut p.clip_mut(clip).unwrap().kind {
+            m.controls.sustain = vec![point(0.0, 1.0), point(2.0, 0.0)];
+            m.controls.pitch_bend = vec![point(1.0, -1.0), point(1.5, 0.5)];
+        }
         p.add_track(TrackKind::Instrument); // no notes, left out
 
         let dir = temp_dir("midi-export");
@@ -739,6 +806,12 @@ mod tests {
             import.tracks[0].1,
             vec![note(60, 4.0, 1.0), note(60, 5.0, 0.5), note(64, 7.5, 0.5)]
         );
+        // The controllers, where they were and back to rest at the clip's end; a bend of 0.5 is
+        // as near as 14 bits come.
+        let controls = &import.tracks[0].2;
+        assert_eq!(controls.sustain, [point(4.0, 1.0), point(6.0, 0.0)]);
+        let bends: Vec<(f64, f32)> = controls.pitch_bend.iter().map(|p| (p.at, p.value)).collect();
+        assert_eq!(bends, [(5.0, -1.0), (5.5, 0.5), (8.0, 0.0)]);
 
         let file = dir.join("clip.mid");
         export_midi(&p, MidiScope::Clip(clip), &file).unwrap();
