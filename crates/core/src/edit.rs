@@ -104,6 +104,104 @@ pub fn add_midi_clip(
     Some(id)
 }
 
+/// The keys played during a MIDI recording, in seconds of the song: those pressed from `from` up to
+/// `to` are kept.
+#[derive(Debug, Clone)]
+pub struct RecordedNotes {
+    from: f64,
+    to: f64,
+    /// Keys still held: pitch, velocity and when they were pressed.
+    held: Vec<(u8, u8, f64)>,
+    /// Pitch, velocity, and when they were pressed and let go.
+    notes: Vec<(u8, u8, f64, f64)>,
+}
+
+impl RecordedNotes {
+    pub fn new(from: f64, to: f64) -> Self {
+        Self {
+            from,
+            to,
+            held: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    /// A key pressed (`velocity` above 0) or let go at `pos`.
+    pub fn key(&mut self, pitch: u8, velocity: u8, pos: f64) {
+        self.release(pitch, pos);
+        if velocity > 0 && pos >= self.from && pos < self.to {
+            self.held.push((pitch, velocity, pos));
+        }
+    }
+
+    fn release(&mut self, pitch: u8, pos: f64) {
+        let Some(i) = self.held.iter().position(|h| h.0 == pitch) else {
+            return;
+        };
+        let (pitch, velocity, on) = self.held.remove(i);
+        // Let go after the loop went round: held to the end of it.
+        let off = if pos > on {
+            pos.min(self.to)
+        } else if self.to.is_finite() {
+            self.to
+        } else {
+            on
+        };
+        self.notes.push((pitch, velocity, on, off));
+    }
+
+    /// The part of the song kept, in seconds.
+    pub fn range(&self) -> (f64, f64) {
+        (self.from, self.to)
+    }
+
+    /// How many notes have been played so far.
+    pub fn len(&self) -> usize {
+        self.notes.len() + self.held.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Lets go of the keys still held at `pos`, and puts the notes on `track` in a clip from the
+    /// start of the bar the first begins in to the bar line after the last ends. Returns the clip,
+    /// or none when nothing was played.
+    pub fn finish(mut self, project: &mut Project, track: Id, pos: f64) -> Option<Id> {
+        while let Some(&(pitch, ..)) = self.held.first() {
+            self.release(pitch, pos);
+        }
+        let beats: Vec<(u8, u8, f64, f64)> = self
+            .notes
+            .iter()
+            .map(|&(p, v, on, off)| (p, v, project.secs_to_beats(on), project.secs_to_beats(off)))
+            .collect();
+        let first = beats.iter().map(|n| n.2).reduce(f64::min)?;
+        let last = beats.iter().map(|n| n.3).fold(first, f64::max);
+        let start = project.bar_at(first).start;
+        let bar = project.bar_at(last);
+        let end = if bar.start < last - 1e-9 {
+            bar.end()
+        } else {
+            bar.start
+        };
+        let mut notes: Vec<Note> = beats
+            .into_iter()
+            .map(|(pitch, velocity, on, off)| Note {
+                pitch,
+                velocity,
+                start: on - start,
+                length: (off - on).max(MIN_NOTE_BEATS),
+            })
+            .collect();
+        notes.sort_by(|a, b| a.start.total_cmp(&b.start));
+        add_midi_clip(project, track, start, end - start, notes)
+    }
+}
+
+/// The shortest note a recording keeps, in beats: a key let go as soon as it was pressed.
+const MIN_NOTE_BEATS: f64 = 1.0 / 64.0;
+
 pub fn delete_clip(project: &mut Project, clip: Id) -> bool {
     match project.find_clip(clip) {
         Some((t, c)) => {
@@ -1869,6 +1967,43 @@ mod tests {
         assert!(!json.contains("automation"), "{json}");
         let back: Project = serde_json::from_str(&json).unwrap();
         assert!(back.buses[0].automation.is_empty() && back.master.automation.is_empty());
+    }
+
+    #[test]
+    fn records_the_keys_played_into_a_clip_of_whole_bars() {
+        let mut p = Project::default();
+        let track = p.add_track(TrackKind::Instrument);
+        // 120 BPM: two beats a second.
+        let mut rec = RecordedNotes::new(0.0, f64::INFINITY);
+        rec.key(60, 100, 1.0);
+        rec.key(64, 90, 2.25);
+        rec.key(60, 0, 1.5);
+        assert_eq!(rec.len(), 2);
+        let clip = rec.finish(&mut p, track, 3.0).unwrap();
+        let c = p.clip(clip).unwrap();
+        let ClipKind::Midi(m) = &c.kind else { panic!() };
+        assert_eq!((c.start, m.length), (0.0, 8.0));
+        let notes: Vec<(u8, u8, f64, f64)> = m
+            .notes
+            .iter()
+            .map(|n| (n.pitch, n.velocity, n.start, n.length))
+            .collect();
+        assert_eq!(notes, [(60, 100, 2.0, 1.0), (64, 90, 4.5, 1.5)]);
+
+        // Inside a loop from beat 4 to 8: a key held over the loop's end stops there, and one
+        // pressed before it is left out.
+        let mut rec = RecordedNotes::new(2.0, 4.0);
+        rec.key(62, 80, 1.0);
+        rec.key(60, 100, 3.9);
+        rec.key(60, 0, 2.1);
+        rec.key(62, 0, 2.2);
+        let clip = rec.finish(&mut p, track, 3.0).unwrap();
+        let c = p.clip(clip).unwrap();
+        let ClipKind::Midi(m) = &c.kind else { panic!() };
+        assert_eq!((c.start, m.length, m.notes.len()), (4.0, 4.0, 1));
+        assert!((m.notes[0].start - 3.8).abs() < 1e-9 && (m.notes[0].length - 0.2).abs() < 1e-9);
+
+        assert_eq!(RecordedNotes::new(0.0, 1.0).finish(&mut p, track, 1.0), None);
     }
 
     #[test]

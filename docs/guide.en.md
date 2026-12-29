@@ -128,7 +128,7 @@ Files are WAV, AIFF or FLAC, at 16 or 24-bit or 32-bit float (FLAC at 16 or 24-b
 
 ## Recording
 
-Press R on an audio track to arm it, start recording with ⏺ or the R key, and stop with Space. With no armed track, Audio3ditor records into the selected audio track, or into a new track if none is selected. The first time, macOS asks for permission to use the microphone.
+Press R on an audio track to arm it (for MIDI on an instrument track, see "MIDI keyboard" below), start recording with ⏺ or the R key, and stop with Space. With no armed track, Audio3ditor records into the selected audio track, or into a new track if none is selected. The first time, macOS asks for permission to use the microphone.
 
 While a track is armed the input device is open, and a meter right of ⏺ shows its level. Press **I** in the track header or the mixer to monitor the input: you hear the microphone or guitar through the track's effects, volume, pan and sends, even when stopped, and the track's meter shows it. Monitoring needs the input and the output at the same sample rate. Listen on headphones rather than speakers, or it feeds back.
 
@@ -138,9 +138,11 @@ A recording goes where the song was when you played it. Audio3ditor lines it up 
 - **Punch in and out**: turn on **Punch** in the transport to record only inside the loop range (Shift-drag in the ruler). With the playhead before the range, playback starts there so you can play along into it.
 - **Loop recording**: record with Loop on to go round the loop range and record a take on each pass. The last take goes on the track you recorded on, and each earlier one on a muted copy of the track just below it ("Vocals take 1" and so on). Solo them to compare.
 
+**MIDI keyboard**: a MIDI keyboard plays the armed (R) instrument track, or else the selected instrument track, through its synth, drum kit or guitar, straight away and even when stopped. Arm an instrument track (or select one with no audio track armed) and press ⏺ to record MIDI: the notes you play become a MIDI clip from the start of the bar of the first to the bar line after the last. Notes go where the song was when you heard it, and the count-in and punch in and out work as for audio. Recording MIDI with Loop on gathers every pass into one clip. Edit the recording in the piano roll afterwards. The sustain pedal and pitch bend aren't read yet.
+
 ## Audio settings
 
-File ▸ Audio Settings… (⌘,) picks the output device for playback, the input device for recording, the sample rate and the buffer size. Smaller buffers respond sooner but need more of the CPU: raise the size if playback crackles. The settings are kept for the next launch. When the chosen device is missing, or is unplugged while playing, Audio3ditor switches to the system's default device.
+File ▸ Audio Settings… (⌘,) picks the output device for playback, the input device for recording, the MIDI input (all of them unless you choose one), the sample rate and the buffer size. Press **Refresh Devices** after plugging in a MIDI keyboard. Smaller buffers respond sooner but need more of the CPU: raise the size if playback crackles. The settings are kept for the next launch. When the chosen device is missing, or is unplugged while playing, Audio3ditor switches to the system's default device.
 
 ## Keyboard shortcuts
 

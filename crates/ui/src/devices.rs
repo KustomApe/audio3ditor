@@ -2,7 +2,7 @@
 //! buffer size. The choices are saved between launches, and the output is opened again when they
 //! change or when its device goes away.
 
-use audio3ditor_audio::{DeviceInfo, DeviceSettings, device_info, device_names};
+use audio3ditor_audio::{DeviceInfo, DeviceSettings, device_info, device_names, midi_port_names};
 use egui::{Context, RichText};
 
 use crate::{App, theme};
@@ -12,6 +12,7 @@ const INPUT_KEY: &str = "audio_input";
 const RATE_KEY: &str = "audio_sample_rate";
 const BUFFER_KEY: &str = "audio_buffer_frames";
 const OFFSET_KEY: &str = "record_offset_ms";
+const MIDI_KEY: &str = "midi_input";
 /// The recording offsets offered, in milliseconds.
 const OFFSETS: std::ops::RangeInclusive<f64> = -100.0..=500.0;
 
@@ -48,12 +49,24 @@ pub fn save_offset(ms: f64, storage: &mut dyn eframe::Storage) {
     storage.set_string(OFFSET_KEY, ms.to_string());
 }
 
+/// The MIDI input chosen, or none for all of them.
+pub fn load_midi(storage: Option<&dyn eframe::Storage>) -> Option<String> {
+    storage
+        .and_then(|s| s.get_string(MIDI_KEY))
+        .filter(|v| !v.is_empty())
+}
+
+pub fn save_midi(port: Option<&str>, storage: &mut dyn eframe::Storage) {
+    storage.set_string(MIDI_KEY, port.unwrap_or_default().to_string());
+}
+
 /// The window's state: open or not, and the devices found when it opened.
 #[derive(Default)]
 pub struct Window {
     pub open: bool,
     outputs: Vec<String>,
     inputs: Vec<String>,
+    midi_ports: Vec<String>,
     info: DeviceInfo,
     /// When the output last failed and was reopened, in seconds of UI time.
     last_retry: f64,
@@ -69,6 +82,7 @@ impl Window {
     fn refresh(&mut self, settings: &DeviceSettings) {
         self.outputs = device_names(false);
         self.inputs = device_names(true);
+        self.midi_ports = midi_port_names();
         self.info = device_info(false, settings.output.as_deref()).unwrap_or_default();
     }
 }
@@ -93,6 +107,8 @@ pub fn window(app: &mut App, ctx: &Context) {
         return;
     }
     let before = app.devices.clone();
+    let midi_before = app.midi_port.clone();
+    let mut refreshed = false;
     let mut open = true;
     egui::Window::new("Audio Settings")
         .collapsible(false)
@@ -136,6 +152,19 @@ pub fn window(app: &mut App, ctx: &Context) {
                     .response
                     .on_hover_text("Smaller buffers respond sooner but need more of the CPU; raise it if playback crackles");
                     ui.end_row();
+                    ui.label("MIDI input");
+                    egui::ComboBox::from_id_salt("midi")
+                        .width(240.0)
+                        .selected_text(app.midi_port.clone().unwrap_or_else(|| "All inputs".into()))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut app.midi_port, None, "All inputs");
+                            for name in &w.midi_ports {
+                                ui.selectable_value(&mut app.midi_port, Some(name.clone()), name);
+                            }
+                        })
+                        .response
+                        .on_hover_text("The keyboard plays the armed instrument track, or the selected one");
+                    ui.end_row();
                     ui.label("Recording offset");
                     ui.add(
                         egui::DragValue::new(&mut app.record_offset_ms)
@@ -162,11 +191,26 @@ pub fn window(app: &mut App, ctx: &Context) {
                         .color(theme::TEXT_DIM),
                 );
             }
+            let listening = app.midi.as_ref().map(|m| m.ports.join(", ")).unwrap_or_default();
+            ui.label(
+                RichText::new(if listening.is_empty() {
+                    "No MIDI input connected".to_string()
+                } else {
+                    format!("MIDI from {listening}")
+                })
+                .small()
+                .color(theme::TEXT_DIM),
+            );
             if ui.button("Refresh Devices").clicked() {
                 w.refresh(d);
+                refreshed = true;
             }
         });
     app.device_window.open = open;
+    if refreshed || app.midi_port != midi_before {
+        // A keyboard plugged in since is listened to from now on.
+        app.open_midi();
+    }
     if app.devices != before {
         if app.devices.input != before.input {
             app.close_input();

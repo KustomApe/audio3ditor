@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
-use audio3ditor_audio::{Input, Output, Punch};
+use audio3ditor_audio::{Input, MidiIn, Output, Punch};
 use audio3ditor_core::io::{self, AUDIO_EXTENSIONS, MIDI_EXTENSIONS, MidiScope, PROJECT_EXTENSION};
 use audio3ditor_core::{APP_NAME, Session, bounce, demo, edit};
 use audio3ditor_dsp::CountIn;
@@ -94,6 +94,8 @@ enum Pending {
 
 struct Recording {
     track: Id,
+    /// The keys played, when recording MIDI onto an instrument track.
+    notes: Option<edit::RecordedNotes>,
 }
 
 struct Loaded {
@@ -150,6 +152,10 @@ pub struct App {
     /// The input couldn't be opened; not tried again until nothing wants it or the device changes.
     input_failed: bool,
     pub(crate) input_meter: f32,
+    /// The MIDI inputs, listened to while the output is open.
+    pub(crate) midi: Option<MidiIn>,
+    /// The MIDI input to listen to, or all of them.
+    pub(crate) midi_port: Option<String>,
     pub(crate) selected_track: Option<Id>,
     pub(crate) selection: selection::Selection,
     /// While a marquee is dragged: the clips selected before it began, and its rectangle.
@@ -226,6 +232,8 @@ impl App {
             input: None,
             input_failed: false,
             input_meter: 0.0,
+            midi: None,
+            midi_port: devices::load_midi(cc.storage),
             selected_track: None,
             selection: Default::default(),
             marquee: None,
@@ -289,6 +297,7 @@ impl App {
             punch: false,
             device_window: Default::default(),
         };
+        app.open_midi();
         app.updater.start_if_due();
         app.selected_track = app.session.project.tracks.first().map(|t| t.id);
         if let Some(path) = open {
@@ -335,6 +344,7 @@ impl App {
         }
         // The input records against and is monitored by the output: it opens again with it.
         self.close_input();
+        self.midi = None;
         // Close the old stream first, so the device is free to open again.
         self.output = None;
         match Output::start(self.session.project.clone(), &self.devices) {
@@ -345,6 +355,7 @@ impl App {
                 }
                 self.status = format!("Output: {} · {} Hz", o.device_name, o.sample_rate);
                 self.output = Some(o);
+                self.open_midi();
             }
             Err(e) => {
                 self.idle_position = position;
@@ -382,17 +393,19 @@ impl App {
             self.stop();
             return;
         }
+        // An armed audio track, then an armed instrument track, then the selected track.
         let project = &mut self.session.project;
-        let armed = project
-            .tracks
-            .iter()
-            .find(|t| t.armed && t.kind == TrackKind::Audio && t.frozen.is_none())
-            .map(|t| t.id);
-        let selected = self.selected_track.filter(|id| {
+        let armed = |kind| {
             project
-                .track(*id)
-                .is_some_and(|t| t.kind == TrackKind::Audio && t.frozen.is_none())
-        });
+                .tracks
+                .iter()
+                .find(|t| t.armed && t.kind == kind && t.frozen.is_none())
+                .map(|t| t.id)
+        };
+        let armed = armed(TrackKind::Audio).or(armed(TrackKind::Instrument));
+        let selected = self
+            .selected_track
+            .filter(|id| project.track(*id).is_some_and(|t| t.frozen.is_none()));
         let track = match armed.or(selected) {
             Some(t) => t,
             None => {
@@ -421,8 +434,21 @@ impl App {
             to,
             offset: self.record_offset_ms / 1000.0,
         };
-        if self.output.is_none() {
+        let Some(output) = self.output.as_mut() else {
             self.status = "No audio output device".into();
+            return;
+        };
+        if let Some(t) = project.track(track).filter(|t| t.kind == TrackKind::Instrument) {
+            self.status = format!("Recording MIDI onto {}", t.name);
+            output.played();
+            output.transport.seek(at);
+            output.transport.play_after(count);
+            self.idle_position = at;
+            self.recording = Some(Recording {
+                track,
+                notes: Some(edit::RecordedNotes::new(from, to)),
+            });
+            self.selected_track = Some(track);
             return;
         }
         if self.input.is_none() {
@@ -437,13 +463,52 @@ impl App {
         output.transport.play_after(count);
         self.idle_position = at;
         self.status = format!("Recording from {} · {} Hz", input.device_name, input.sample_rate);
-        self.recording = Some(Recording { track });
+        self.recording = Some(Recording { track, notes: None });
         self.selected_track = Some(track);
     }
 
-    /// Whether the input should be open: while recording, or while an audio track is armed.
+    /// Listens to the MIDI inputs chosen in the settings.
+    pub(crate) fn open_midi(&mut self) {
+        self.midi = None;
+        if let Some(o) = &self.output {
+            self.midi = Some(MidiIn::open(o, self.midi_port.as_deref()));
+        }
+    }
+
+    /// The track the MIDI keyboard plays: the one recording MIDI, else an armed instrument track,
+    /// else the selected one.
+    fn midi_track(&self) -> Option<Id> {
+        if let Some(r) = self.recording.as_ref().filter(|r| r.notes.is_some()) {
+            return Some(r.track);
+        }
+        let p = &self.session.project;
+        let playable = |t: &audio3ditor_types::Track| t.kind == TrackKind::Instrument && t.frozen.is_none();
+        p.tracks
+            .iter()
+            .find(|t| t.armed && playable(t))
+            .map(|t| t.id)
+            .or(self
+                .selected_track
+                .filter(|id| p.track(*id).is_some_and(playable)))
+    }
+
+    /// Takes the keys played on the MIDI keyboard into the recording, if one is going.
+    fn receive_midi(&mut self) {
+        if let Some(midi) = &self.midi {
+            midi.set_track(self.midi_track());
+        }
+        let Some(output) = &mut self.output else { return };
+        let played = output.played();
+        if let Some(notes) = self.recording.as_mut().and_then(|r| r.notes.as_mut()) {
+            for p in played {
+                notes.key(p.pitch, p.velocity, p.pos);
+            }
+        }
+    }
+
+    /// Whether the input should be open: while recording audio, or while an audio track is armed.
     fn wants_input(&self) -> bool {
-        self.recording.is_some()
+        self.recording.as_ref().is_some_and(|r| r.notes.is_none())
             || self
                 .session
                 .project
@@ -497,6 +562,23 @@ impl App {
 
     fn finish_recording(&mut self) {
         let Some(rec) = self.recording.take() else { return };
+        if let Some(mut notes) = rec.notes {
+            if let Some(output) = &mut self.output {
+                for p in output.played() {
+                    notes.key(p.pitch, p.velocity, p.pos);
+                }
+            }
+            let count = notes.len();
+            let pos = self.position_secs();
+            let clip = notes.finish(&mut self.session.project, rec.track, pos);
+            self.selection.set(clip);
+            self.status = match count {
+                0 => "Nothing was played".into(),
+                1 => "Recorded 1 note".into(),
+                n => format!("Recorded {n} notes"),
+            };
+            return;
+        }
         let (Some(input), Some(output)) = (&mut self.input, &mut self.output) else {
             return;
         };
@@ -523,6 +605,17 @@ impl App {
     /// The take being recorded: its track, start beat and length in beats.
     pub(crate) fn recording_span(&self) -> Option<(Id, f64, f64)> {
         let r = self.recording.as_ref()?;
+        if let Some(notes) = &r.notes {
+            // From the start of the recording to the playhead.
+            let p = &self.session.project;
+            let (from, to) = notes.range();
+            let now = self.position_secs().min(to);
+            if self.counting_in() || now <= from {
+                return None;
+            }
+            let beat = p.secs_to_beats(from);
+            return Some((r.track, beat, p.secs_to_beats(now) - beat));
+        }
         let (start, secs) = self.input.as_ref()?.current()?;
         let p = &self.session.project;
         let beat = p.secs_to_beats(start);
@@ -1916,6 +2009,7 @@ impl eframe::App for App {
         self.updater.save(storage);
         devices::save(&self.devices, storage);
         devices::save_offset(self.record_offset_ms, storage);
+        devices::save_midi(self.midi_port.as_deref(), storage);
         storage.set_string(SNAP_TO_EDGES_KEY, self.snap_to_edges.to_string());
         recovery::save_recent(&self.recent, storage);
     }
@@ -1935,6 +2029,7 @@ impl eframe::App for App {
         if let (Some(input), Some(output)) = (&mut self.input, &mut self.output) {
             input.drain(output);
         }
+        self.receive_midi();
         self.receive_loads();
         update::poll(self, ctx);
         devices::recover(self, ctx);

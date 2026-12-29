@@ -117,13 +117,13 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                 RichText::new("S").color(if on { theme::SOLO } else { theme::TEXT }),
                             )
                             .on_hover_text("Solo");
+                            let on = track.armed;
+                            ui.toggle_value(
+                                &mut track.armed,
+                                RichText::new("R").color(if on { theme::RECORD } else { theme::TEXT }),
+                            )
+                            .on_hover_text("Arm for recording");
                             if track.kind == TrackKind::Audio {
-                                let on = track.armed;
-                                ui.toggle_value(
-                                    &mut track.armed,
-                                    RichText::new("R").color(if on { theme::RECORD } else { theme::TEXT }),
-                                )
-                                .on_hover_text("Arm for recording");
                                 let on = track.monitor;
                                 ui.toggle_value(
                                     &mut track.monitor,

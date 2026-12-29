@@ -18,7 +18,7 @@ just install                  # copy the bundle to /Applications
 | `crates/types` | The project model: tracks, clips, notes, synth, plugin and effect settings, sources                  | None                   |
 | `crates/dsp`   | The mixing engine shared by playback and export: clip playback, synth, drum and guitar voices, effects, sends and buses, peak and loudness meters | types                  |
 | `crates/core`  | Editing operations, undo history (`Session`), audio/MIDI import, MIDI export, WAV/AIFF export and stems with peak or loudness normalisation, mixing and mastering presets, project files, plugin install and the download catalogue, demo song | types, dsp             |
-| `crates/audio` | CoreAudio output and input through cpal: the realtime callback, transport and recorder               | types, dsp             |
+| `crates/audio` | CoreAudio output and input through cpal, MIDI input through midir: the realtime callback, transport, recording and monitoring | types, dsp             |
 | `crates/ui`    | The egui window: transport, timeline, piano roll, clip editor, mixer, dialogs                         | all of the above       |
 | `src/`         | The binary: command-line handling and `audio3ditor_ui::run`                                           | ui                     |
 
@@ -30,7 +30,7 @@ The synth is stateless per sample (each voice is a function of the time since it
 
 Instrument plugins are data packages that drive the engine modules in dsp; see [Plugins](plugins.md).
 
-Put pure logic in types, dsp or core with unit tests; keep egui out of them, and keep cpal in audio.
+Put pure logic in types, dsp or core with unit tests; keep egui out of them, and keep cpal and midir in audio.
 
 ## Packaging
 

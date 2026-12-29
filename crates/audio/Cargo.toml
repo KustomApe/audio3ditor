@@ -15,4 +15,5 @@ audio3ditor-dsp.workspace = true
 anyhow.workspace = true
 arc-swap.workspace = true
 cpal.workspace = true
+midir.workspace = true
 rtrb.workspace = true
