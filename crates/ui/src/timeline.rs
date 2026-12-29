@@ -1145,7 +1145,11 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
         }
     }
 
-    if let Some((track, start, length)) = app.recording_span() {
+    for (track, start, length) in app
+        .recording_span()
+        .into_iter()
+        .flat_map(|(tracks, start, length)| tracks.into_iter().map(move |t| (t, start, length)))
+    {
         if let Some(i) = p.tracks.iter().position(|t| t.id == track) {
             let r = clip_rect(geo, geo.lane(i), start, start + length);
             painter.rect_filled(r, CornerRadius::same(3), theme::RECORD.gamma_multiply(0.35));
@@ -1358,6 +1362,7 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     child.set_clip_rect(geo.headers);
     let ui = &mut child;
     let any_solo = app.session.project.any_solo();
+    let input_count = app.input_channel_count();
     let mut select = None;
     let mut delete = None;
     let mut move_by = None;
@@ -1539,6 +1544,27 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                 "I",
                 theme::ACCENT,
                 tr("Monitor the input: hear it through the track while it is armed"),
+            );
+            // Which channels of the input it takes.
+            let r = Rect::from_min_size(pos2(bx, row), vec2(34.0, 18.0));
+            bx += 37.0;
+            let label = track.input.label();
+            let pick = widgets::toggle(ui, r, false, &label, theme::ACCENT, tr("Input channels"));
+            let popup = egui::Id::new(("track-input", track.id));
+            if pick.clicked() {
+                ui.memory_mut(|m| m.toggle_popup(popup));
+            }
+            egui::popup_below_widget(
+                ui,
+                popup,
+                &pick,
+                egui::PopupCloseBehavior::CloseOnClickOutside,
+                |ui| {
+                    ui.set_min_width(110.0);
+                    if widgets::input_choices(ui, &mut track.input, input_count) {
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                },
             );
         }
         if any_solo && !track.solo || track.mute {

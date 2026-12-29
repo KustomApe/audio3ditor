@@ -97,7 +97,9 @@ enum Pending {
 }
 
 struct Recording {
-    track: Id,
+    /// The tracks recorded onto, and for audio the input channels each takes, as positions in
+    /// what the input keeps. A MIDI recording has one track.
+    tracks: Vec<(Id, Vec<usize>)>,
     /// The keys played, when recording MIDI onto an instrument track.
     notes: Option<edit::RecordedNotes>,
 }
@@ -159,7 +161,10 @@ pub struct App {
     input: Option<Input>,
     /// The input couldn't be opened; not tried again until nothing wants it or the device changes.
     input_failed: bool,
-    pub(crate) input_meter: f32,
+    /// The input's level, channel by channel.
+    input_meter: Vec<f32>,
+    /// How many channels the input device has, read when it is needed and the input isn't open.
+    input_channels: Option<usize>,
     /// The MIDI inputs, listened to while the output is open.
     pub(crate) midi: Option<MidiIn>,
     /// The MIDI input to listen to, or all of them.
@@ -257,7 +262,8 @@ impl App {
             recording: None,
             input: None,
             input_failed: false,
-            input_meter: 0.0,
+            input_meter: Vec::new(),
+            input_channels: None,
             midi: None,
             midi_port: devices::load_midi(cc.storage),
             selected_track: None,
@@ -427,26 +433,35 @@ impl App {
             self.stop();
             return;
         }
-        // An armed audio track, then an armed instrument track, then the selected track.
+        // Every armed audio track at once, else an armed instrument track, else the selected
+        // track.
         let project = &mut self.session.project;
-        let armed = |kind| {
-            project
-                .tracks
-                .iter()
-                .find(|t| t.armed && t.kind == kind && t.frozen.is_none())
-                .map(|t| t.id)
-        };
-        let armed = armed(TrackKind::Audio).or(armed(TrackKind::Instrument));
+        let armed_audio: Vec<Id> = project
+            .tracks
+            .iter()
+            .filter(|t| t.records_audio())
+            .map(|t| t.id)
+            .collect();
+        let armed_instrument = project
+            .tracks
+            .iter()
+            .find(|t| t.armed && t.kind == TrackKind::Instrument && t.frozen.is_none())
+            .map(|t| t.id);
         let selected = self
             .selected_track
             .filter(|id| project.track(*id).is_some_and(|t| t.frozen.is_none()));
-        let track = match armed.or(selected) {
+        let track = match armed_audio.first().copied().or(armed_instrument).or(selected) {
             Some(t) => t,
             None => {
                 let t = project.add_track(TrackKind::Audio);
                 project.track_mut(t).unwrap().armed = true;
                 t
             }
+        };
+        let audio_tracks = if armed_audio.is_empty() {
+            vec![track]
+        } else {
+            armed_audio
         };
         // With Loop or Punch on, only the loop range is recorded, playing into it from the playhead
         // when that is before its end; with Loop on, each pass is a take.
@@ -479,7 +494,7 @@ impl App {
             output.transport.play_after(count);
             self.idle_position = at;
             self.recording = Some(Recording {
-                track,
+                tracks: vec![(track, Vec::new())],
                 notes: Some(edit::RecordedNotes::new(from, to)),
             });
             self.selected_track = Some(track);
@@ -492,16 +507,44 @@ impl App {
         let (Some(input), Some(output)) = (&mut self.input, &mut self.output) else {
             return;
         };
-        input.record(output, punch);
+        // The input keeps the channels any of the tracks takes, and each track takes its own.
+        let project = &self.session.project;
+        let picks: Vec<(Id, Vec<usize>)> = audio_tracks
+            .iter()
+            .filter_map(|&t| Some((t, project.track(t)?.input.channels(input.channels))))
+            .collect();
+        let mut keep: Vec<usize> = picks.iter().flat_map(|(_, c)| c.iter().copied()).collect();
+        keep.sort_unstable();
+        keep.dedup();
+        let tracks = picks
+            .into_iter()
+            .map(|(t, channels)| {
+                let at = channels
+                    .iter()
+                    .map(|c| keep.iter().position(|k| k == c).expect("kept"))
+                    .collect();
+                (t, at)
+            })
+            .collect::<Vec<_>>();
+        input.record(output, punch, keep);
         output.transport.seek(at);
         output.transport.play_after(count);
         self.idle_position = at;
-        self.status = trf!(
-            "Recording from {device_name} · {sample_rate} Hz",
-            device_name = input.device_name,
-            sample_rate = input.sample_rate
-        );
-        self.recording = Some(Recording { track, notes: None });
+        self.status = if tracks.len() > 1 {
+            trf!(
+                "Recording {count} tracks from {device_name} · {sample_rate} Hz",
+                count = tracks.len(),
+                device_name = input.device_name,
+                sample_rate = input.sample_rate
+            )
+        } else {
+            trf!(
+                "Recording from {device_name} · {sample_rate} Hz",
+                device_name = input.device_name,
+                sample_rate = input.sample_rate
+            )
+        };
+        self.recording = Some(Recording { tracks, notes: None });
         self.selected_track = Some(track);
     }
 
@@ -517,7 +560,7 @@ impl App {
     /// else the selected one.
     fn midi_track(&self) -> Option<Id> {
         if let Some(r) = self.recording.as_ref().filter(|r| r.notes.is_some()) {
-            return Some(r.track);
+            return r.tracks.first().map(|&(t, _)| t);
         }
         let p = &self.session.project;
         let playable = |t: &audio3ditor_types::Track| t.kind == TrackKind::Instrument && t.frozen.is_none();
@@ -547,12 +590,7 @@ impl App {
     /// Whether the input should be open: while recording audio, or while an audio track is armed.
     fn wants_input(&self) -> bool {
         self.recording.as_ref().is_some_and(|r| r.notes.is_none())
-            || self
-                .session
-                .project
-                .tracks
-                .iter()
-                .any(|t| t.armed && t.kind == TrackKind::Audio && t.frozen.is_none())
+            || self.session.project.tracks.iter().any(|t| t.records_audio())
     }
 
     /// Opens or closes the input as the armed tracks change.
@@ -568,9 +606,10 @@ impl App {
         let Some(output) = self.output.as_mut() else {
             return;
         };
+        self.input_channels = None;
         match Input::open(&self.devices, output) {
             Ok(input) => {
-                if !input.monitors && self.session.project.monitored_track().is_some() {
+                if !input.monitors && self.session.project.monitored_tracks().next().is_some() {
                     self.status = trf!(
                         "The input runs at {input} Hz and the output at {output} Hz, so it can't be monitored",
                         input = input.sample_rate,
@@ -591,12 +630,48 @@ impl App {
             input.close(self.output.as_mut());
         }
         self.input_failed = false;
-        self.input_meter = 0.0;
+        self.input_meter.clear();
     }
 
     /// Whether the input is open, so its level can be shown.
     pub(crate) fn input_open(&self) -> bool {
         self.input.is_some()
+    }
+
+    /// How many channels the audio input has: the open one's, else the chosen device's.
+    pub(crate) fn input_channel_count(&mut self) -> usize {
+        if let Some(input) = &self.input {
+            return input.channels;
+        }
+        let devices = &self.devices;
+        *self
+            .input_channels
+            .get_or_insert_with(|| audio3ditor_audio::input_channels(devices).unwrap_or(2))
+    }
+
+    /// The input's level in the channels the armed audio tracks take, left and right: the first
+    /// channel each takes on the left, the last on the right. All of them with none armed.
+    pub(crate) fn input_level(&self) -> [f32; 2] {
+        let levels = &self.input_meter;
+        let at = |c: usize| levels.get(c).copied().unwrap_or(0.0);
+        let mut level = [0.0f32; 2];
+        let armed: Vec<_> = self
+            .session
+            .project
+            .tracks
+            .iter()
+            .filter(|t| t.records_audio())
+            .collect();
+        if armed.is_empty() {
+            let peak = levels.iter().copied().fold(0.0, f32::max);
+            return [peak, peak];
+        }
+        for t in armed {
+            let channels = t.input.channels(levels.len());
+            level[0] = level[0].max(at(channels[0]));
+            level[1] = level[1].max(at(*channels.last().expect("one at least")));
+        }
+        level
     }
 
     fn finish_recording(&mut self) {
@@ -609,7 +684,7 @@ impl App {
             }
             let count = notes.len();
             let pos = self.position_secs();
-            let clip = notes.finish(&mut self.session.project, rec.track, pos);
+            let clip = notes.finish(&mut self.session.project, rec.tracks[0].0, pos);
             self.selection.set(clip);
             self.status = match count {
                 0 => tr("Nothing was played").into(),
@@ -628,13 +703,26 @@ impl App {
         }
         let project = &mut self.session.project;
         let count = takes.len();
-        let takes = takes
-            .into_iter()
-            .map(|k| (project.secs_to_beats(k.start), k.audio))
-            .collect();
-        let clip = edit::add_takes(project, rec.track, takes);
-        self.selection.set(clip);
-        self.status = if count > 1 {
+        // Each track gets its own channels of every take; the tracks' order stays as it was
+        // although takes add tracks below them.
+        let mut clips = Vec::new();
+        for (track, channels) in &rec.tracks {
+            let mine = takes
+                .iter()
+                .map(|k| {
+                    let audio = AudioData {
+                        sample_rate: k.audio.sample_rate,
+                        channels: channels.iter().map(|&c| k.audio.channels[c].clone()).collect(),
+                    };
+                    (project.secs_to_beats(k.start), audio)
+                })
+                .collect();
+            clips.extend(edit::add_takes(project, *track, mine));
+        }
+        self.selection.set_all(clips);
+        self.status = if rec.tracks.len() > 1 {
+            trf!("Recorded onto {count} tracks", count = rec.tracks.len())
+        } else if count > 1 {
             trf!(
                 "{count} takes recorded: the last on the track, the others on muted tracks below it",
                 count = count
@@ -644,9 +732,10 @@ impl App {
         };
     }
 
-    /// The take being recorded: its track, start beat and length in beats.
-    pub(crate) fn recording_span(&self) -> Option<(Id, f64, f64)> {
+    /// The take being recorded: the tracks it goes on, its start beat and its length in beats.
+    pub(crate) fn recording_span(&self) -> Option<(Vec<Id>, f64, f64)> {
         let r = self.recording.as_ref()?;
+        let tracks = r.tracks.iter().map(|&(t, _)| t).collect();
         if let Some(notes) = &r.notes {
             // From the start of the recording to the playhead.
             let p = &self.session.project;
@@ -656,12 +745,12 @@ impl App {
                 return None;
             }
             let beat = p.secs_to_beats(from);
-            return Some((r.track, beat, p.secs_to_beats(now) - beat));
+            return Some((tracks, beat, p.secs_to_beats(now) - beat));
         }
         let (start, secs) = self.input.as_ref()?.current()?;
         let p = &self.session.project;
         let beat = p.secs_to_beats(start);
-        Some((r.track, beat, p.secs_to_beats(start + secs) - beat))
+        Some((tracks, beat, p.secs_to_beats(start + secs) - beat))
     }
 
     /// Whether the count-in before a recording is still clicking.
@@ -2119,9 +2208,12 @@ impl App {
             v[1] *= DECAY;
         }
         self.master_meter = self.master_meter.map(|v| v * DECAY);
-        self.input_meter *= DECAY;
         if let Some(input) = &self.input {
-            self.input_meter = self.input_meter.max(input.level());
+            let levels = input.levels();
+            self.input_meter.resize(levels.len(), 0.0);
+            for (v, level) in self.input_meter.iter_mut().zip(levels) {
+                *v = (*v * DECAY).max(level);
+            }
         }
         if let Some(o) = &self.output {
             let (tracks, master) = o.meters.take();

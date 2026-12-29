@@ -123,6 +123,14 @@ fn supported(device: &cpal::Device, input: bool) -> Result<Vec<cpal::SupportedSt
     })
 }
 
+/// How many channels the input device chosen in `settings` (or the default one) records, when it
+/// can be opened.
+pub fn input_channels(settings: &DeviceSettings) -> Option<usize> {
+    let (device, _) = find_device(true, settings.input.as_deref()).ok()?;
+    let config = device.default_input_config().ok()?;
+    Some((config.channels() as usize).max(1))
+}
+
 /// The named device, or the default one when it is `None` or no longer connected.
 fn find_device(input: bool, name: Option<&str>) -> Result<(cpal::Device, String)> {
     let host = cpal::default_host();
@@ -302,8 +310,7 @@ impl Output {
             channels,
             l: vec![0.0; 8192],
             r: vec![0.0; 8192],
-            in_l: vec![0.0; 8192],
-            in_r: vec![0.0; 8192],
+            input: vec![0.0; 8192 * 2],
             origin: origin.clone(),
             segments: segments_in,
             pass: 0,
@@ -348,7 +355,8 @@ impl Output {
         self.failed.load(Ordering::Relaxed)
     }
 
-    /// Plays `monitor` through the monitored track (see `Project::monitored_track`), or nothing.
+    /// Plays `monitor` through the tracks that monitor it (see `Project::monitored_tracks`), or
+    /// nothing.
     pub fn set_monitor(&mut self, monitor: Option<Monitor>) {
         // The callback takes them a buffer at a time, so the box never stays full.
         let _ = self.monitors.push(monitor);
@@ -391,11 +399,10 @@ pub struct Monitor {
 const MONITOR_SLACK: usize = 512;
 
 impl Monitor {
-    /// Reads `l.len()` frames of input into `l` and `r` (mono into both), with silence for any not
-    /// captured yet. When the input has run ahead, as two devices' clocks drift apart, it skips to
-    /// keep the delay short.
-    fn read(&mut self, l: &mut [f32], r: &mut [f32]) {
-        let frames = l.len();
+    /// Reads `frames` frames of input into `out`, interleaved, with silence for any not captured
+    /// yet. When the input has run ahead, as two devices' clocks drift apart, it skips to keep the
+    /// delay short.
+    fn read(&mut self, out: &mut [f32], frames: usize) {
         let channels = self.channels.max(1);
         let mut available = self.samples.slots() / channels;
         if available > frames + MONITOR_SLACK {
@@ -406,23 +413,12 @@ impl Monitor {
             available -= skip;
         }
         let n = available.min(frames);
-        l.fill(0.0);
-        r.fill(0.0);
+        let out = &mut out[..frames * channels];
+        out.fill(0.0);
         if let Ok(chunk) = self.samples.read_chunk(n * channels) {
             let (a, b) = chunk.as_slices();
-            let mut samples = a.iter().chain(b).copied();
-            for i in 0..n {
-                let left = samples.next().unwrap_or(0.0);
-                let right = if channels > 1 {
-                    samples.next().unwrap_or(0.0)
-                } else {
-                    left
-                };
-                for _ in 2..channels {
-                    samples.next();
-                }
-                (l[i], r[i]) = (left, right);
-            }
+            out[..a.len()].copy_from_slice(a);
+            out[a.len()..a.len() + b.len()].copy_from_slice(b);
             chunk.commit_all();
         }
     }
@@ -437,8 +433,7 @@ struct Callback {
     l: Vec<f32>,
     r: Vec<f32>,
     /// The monitored input of this callback.
-    in_l: Vec<f32>,
-    in_r: Vec<f32>,
+    input: Vec<f32>,
     origin: Origin,
     segments: rtrb::Producer<Segment>,
     /// The times the loop has gone round.
@@ -494,24 +489,28 @@ impl Callback {
             }
         }
         if self.l.len() < frames {
-            for buf in [&mut self.l, &mut self.r, &mut self.in_l, &mut self.in_r] {
+            for buf in [&mut self.l, &mut self.r] {
                 buf.resize(frames, 0.0);
             }
         }
         let project = self.project.load();
         // The input, read even when no track plays it so that it doesn't fall behind.
-        let live_track = match &mut self.monitor {
+        let in_channels = self.monitor.as_ref().map_or(1, |m| m.channels.max(1));
+        if self.input.len() < frames * in_channels {
+            self.input.resize(frames * in_channels, 0.0);
+        }
+        let monitored = match &mut self.monitor {
             Some(m) => {
-                m.read(&mut self.in_l[..frames], &mut self.in_r[..frames]);
-                project.monitored_track()
+                m.read(&mut self.input, frames);
+                project.monitored_tracks().next().is_some()
             }
-            None => None,
+            None => false,
         };
+        let live_track = monitored.then_some(());
         let live = |from: usize, n: usize| {
-            live_track.map(|track| Live {
-                track,
-                l: &self.in_l[from..from + n],
-                r: &self.in_r[from..from + n],
+            live_track.map(|()| Live {
+                samples: &self.input[from * in_channels..(from + n) * in_channels],
+                channels: in_channels,
             })
         };
         let sr = self.engine.sample_rate() as f64;
@@ -767,20 +766,20 @@ pub struct Takes {
     punch: Punch,
     rate: u32,
     out_rate: f64,
-    keep: usize,
+    keep: Vec<usize>,
     segments: VecDeque<Segment>,
     takes: Vec<Take>,
 }
 
 impl Takes {
-    /// For input at `rate` with `channels` channels (the first two are kept), against an output at
-    /// `out_rate`.
-    pub fn new(punch: Punch, rate: u32, out_rate: u32, channels: usize) -> Self {
+    /// For input at `rate`, keeping its channels `keep` (from 0) in that order, against an output
+    /// at `out_rate`.
+    pub fn new(punch: Punch, rate: u32, out_rate: u32, keep: Vec<usize>) -> Self {
         Self {
             punch,
             rate,
             out_rate: out_rate as f64,
-            keep: channels.clamp(1, 2),
+            keep: if keep.is_empty() { vec![0] } else { keep },
             segments: VecDeque::new(),
             takes: Vec::new(),
         }
@@ -823,12 +822,12 @@ impl Takes {
                     start: pos,
                     audio: AudioData {
                         sample_rate: self.rate,
-                        channels: vec![Vec::new(); self.keep],
+                        channels: vec![Vec::new(); self.keep.len()],
                     },
                 });
             }
             let take = self.takes.last_mut().expect("just pushed");
-            for (ch, out) in take.audio.channels.iter_mut().enumerate() {
+            for (&ch, out) in self.keep.iter().zip(&mut take.audio.channels) {
                 out.push(frame[ch.min(channels - 1)]);
             }
         }
@@ -860,13 +859,13 @@ pub struct Input {
     /// Where each callback's samples start in `samples`: when they were captured, and how many
     /// frames.
     blocks: rtrb::Consumer<(i64, u32)>,
-    channels: usize,
+    pub channels: usize,
     pub sample_rate: u32,
     pub device_name: String,
     /// Whether the output plays the input: only at the output's sample rate.
     pub monitors: bool,
-    /// The loudest sample since the level was last read, as `f32` bits.
-    level: Arc<AtomicU32>,
+    /// The loudest sample of each channel since the levels were last read, as `f32` bits.
+    levels: Arc<[AtomicU32]>,
     takes: Option<Takes>,
 }
 
@@ -886,12 +885,12 @@ impl Input {
         let (blocks_in, blocks) = rtrb::RingBuffer::new(4096);
         let monitors = sample_rate == output.sample_rate;
         let (monitor_in, monitor) = rtrb::RingBuffer::new(8192 * channels);
-        let level = Arc::new(AtomicU32::new(0));
+        let levels: Arc<[AtomicU32]> = (0..channels).map(|_| AtomicU32::new(0)).collect();
         let capture = Capture {
             samples: producer,
             blocks: blocks_in,
             monitor: monitors.then_some(monitor_in),
-            level: level.clone(),
+            levels: levels.clone(),
             origin: output.origin.clone(),
             channels,
         };
@@ -915,7 +914,7 @@ impl Input {
             sample_rate,
             device_name,
             monitors,
-            level,
+            levels,
             takes: None,
         })
     }
@@ -927,20 +926,19 @@ impl Input {
         }
     }
 
-    /// The loudest sample since the last call.
-    pub fn level(&self) -> f32 {
-        f32::from_bits(self.level.swap(0, Ordering::Relaxed))
+    /// The loudest sample of each channel since the last call.
+    pub fn levels(&self) -> Vec<f32> {
+        self.levels
+            .iter()
+            .map(|l| f32::from_bits(l.swap(0, Ordering::Relaxed)))
+            .collect()
     }
 
-    /// Starts recording what `output` plays inside `punch`.
-    pub fn record(&mut self, output: &mut Output, punch: Punch) {
+    /// Starts recording what `output` plays inside `punch`, keeping the input's channels `keep`
+    /// (from 0) in that order.
+    pub fn record(&mut self, output: &mut Output, punch: Punch, keep: Vec<usize>) {
         output.clear_segments();
-        self.takes = Some(Takes::new(
-            punch,
-            self.sample_rate,
-            output.sample_rate,
-            self.channels,
-        ));
+        self.takes = Some(Takes::new(punch, self.sample_rate, output.sample_rate, keep));
     }
 
     pub fn is_recording(&self) -> bool {
@@ -990,7 +988,7 @@ struct Capture {
     samples: rtrb::Producer<f32>,
     blocks: rtrb::Producer<(i64, u32)>,
     monitor: Option<rtrb::Producer<f32>>,
-    level: Arc<AtomicU32>,
+    levels: Arc<[AtomicU32]>,
     origin: Origin,
     channels: usize,
 }
@@ -1003,9 +1001,16 @@ impl Capture {
         let frames = data.len() / self.channels;
         let n = frames * self.channels;
         let sample = |&s: &T| <f32 as cpal::FromSample<T>>::from_sample_(s);
-        let peak = data[..n].iter().map(sample).fold(0.0f32, |p, s| p.max(s.abs()));
-        // The bits of positive floats are in the same order as the floats.
-        self.level.fetch_max(peak.to_bits(), Ordering::Relaxed);
+        for (ch, level) in self.levels.iter().enumerate() {
+            let peak = data[..n]
+                .iter()
+                .skip(ch)
+                .step_by(self.channels)
+                .map(sample)
+                .fold(0.0f32, |p, s| p.max(s.abs()));
+            // The bits of positive floats are in the same order as the floats.
+            level.fetch_max(peak.to_bits(), Ordering::Relaxed);
+        }
         if let Some(monitor) = &mut self.monitor {
             // Full when the output has stopped reading, as it does while it is opened again.
             if let Ok(chunk) = monitor.write_chunk_uninit(n) {
@@ -1074,7 +1079,7 @@ mod tests {
             to: f64::INFINITY,
             offset: 0.1,
         };
-        let mut takes = Takes::new(punch, 1000, 1000, 1);
+        let mut takes = Takes::new(punch, 1000, 1000, vec![0]);
         takes.add_segments([
             segment(0, 1.0, 1000, 0),
             segment(1000, 2.0, 1000, 0),
@@ -1102,7 +1107,7 @@ mod tests {
             to: 2.0,
             offset: 0.0,
         };
-        let mut takes = Takes::new(punch, 1000, 1000, 2);
+        let mut takes = Takes::new(punch, 1000, 1000, vec![0, 1]);
         takes.add_segments([
             segment(0, 0.5, 500, 0),
             segment(500, 1.0, 1000, 0),
@@ -1136,7 +1141,7 @@ mod tests {
             to: f64::INFINITY,
             offset: 0.0,
         };
-        let mut takes = Takes::new(punch, 1000, 1000, 1);
+        let mut takes = Takes::new(punch, 1000, 1000, vec![0]);
         takes.add_segments([segment(0, 1.0, 500, 0), segment(500, 8.0, 500, 0)]);
         takes.add(0, &[0.5; 1000], 1);
         let starts: Vec<(f64, usize)> = takes
@@ -1145,6 +1150,23 @@ mod tests {
             .map(|k| (k.start, k.audio.frames()))
             .collect();
         assert_eq!(starts, [(1.0, 500), (8.0, 500)]);
+    }
+
+    #[test]
+    fn keeps_the_channels_the_tracks_take() {
+        let punch = Punch {
+            from: 0.0,
+            to: f64::INFINITY,
+            offset: 0.0,
+        };
+        // Four channels in, keeping the third and the first.
+        let mut takes = Takes::new(punch, 1000, 1000, vec![2, 0]);
+        takes.add_segments([segment(0, 0.0, 1000, 0)]);
+        let frames: Vec<f32> = [1.0, 2.0, 3.0, 4.0].repeat(100);
+        takes.add(0, &frames, 4);
+        let take = &takes.finish()[0];
+        assert_eq!(take.audio.channels.len(), 2);
+        assert_eq!((take.audio.channels[0][0], take.audio.channels[1][0]), (3.0, 1.0));
     }
 
     fn monitor(channels: usize, samples: &[f32]) -> Monitor {
@@ -1160,34 +1182,23 @@ mod tests {
 
     #[test]
     fn monitors_the_input_with_little_delay() {
-        let (mut l, mut r) = (vec![9.0; 4], vec![9.0; 4]);
+        let mut out = vec![9.0; 12];
         // Stereo, with a frame missing: silence until it comes.
-        monitor(2, &[1.0, -1.0, 2.0, -2.0, 3.0, -3.0]).read(&mut l, &mut r);
-        assert_eq!(
-            (l.as_slice(), r.as_slice()),
-            (
-                [1.0, 2.0, 3.0, 0.0].as_slice(),
-                [-1.0, -2.0, -3.0, 0.0].as_slice()
-            )
-        );
-        // Mono goes to both sides; a third channel is left out.
-        monitor(1, &[1.0, 2.0, 3.0, 4.0]).read(&mut l, &mut r);
-        assert_eq!(
-            (l.as_slice(), r.as_slice()),
-            ([1.0, 2.0, 3.0, 4.0].as_slice(), [1.0, 2.0, 3.0, 4.0].as_slice())
-        );
-        monitor(3, &[1.0, 2.0, 7.0, 3.0, 4.0, 7.0]).read(&mut l[..2], &mut r[..2]);
-        assert_eq!((&l[..2], &r[..2]), ([1.0, 3.0].as_slice(), [2.0, 4.0].as_slice()));
+        monitor(2, &[1.0, -1.0, 2.0, -2.0, 3.0, -3.0]).read(&mut out, 4);
+        assert_eq!(out[..8], [1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 0.0, 0.0]);
+        // Every channel, for the tracks to take theirs.
+        monitor(3, &[1.0, 2.0, 7.0, 3.0, 4.0, 7.0]).read(&mut out, 2);
+        assert_eq!(out[..6], [1.0, 2.0, 7.0, 3.0, 4.0, 7.0]);
 
         // An input that has run ahead skips to a short delay.
         let behind = 100 + MONITOR_SLACK + 50;
         let input: Vec<f32> = (0..behind).map(|i| i as f32).collect();
         let mut m = monitor(1, &input);
-        let (mut l, mut r) = (vec![0.0; 100], vec![0.0; 100]);
-        m.read(&mut l, &mut r);
+        let mut out = vec![0.0; 100];
+        m.read(&mut out, 100);
         let left = MONITOR_SLACK / 4;
         assert_eq!(m.samples.slots(), left);
-        assert_eq!(l[99], (behind - left - 1) as f32);
+        assert_eq!(out[99], (behind - left - 1) as f32);
     }
 
     #[test]

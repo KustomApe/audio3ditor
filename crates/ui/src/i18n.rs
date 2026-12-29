@@ -136,6 +136,13 @@ macro_rules! trf {
 
 /// The Japanese for each English text on screen.
 const JA: &[(&str, &str)] = &[
+    ("Input channels", "入力チャンネル"),
+    ("{channels} (stereo)", "{channels} (ステレオ)"),
+    (
+        "Recording {count} tracks from {device_name} · {sample_rate} Hz",
+        "{device_name} から {count} トラックを録音中 · {sample_rate} Hz",
+    ),
+    ("Recorded onto {count} tracks", "{count} トラックに録音しました"),
     (
         "Gain envelope · click to add a point",
         "ゲインエンベロープ · クリックでポイントを追加",
@@ -922,8 +929,8 @@ const JA: &[(&str, &str)] = &[
     ("Play / Stop (Space)", "再生 / 停止 (Space)"),
     ("Stop", "停止"),
     (
-        "Record onto the armed or selected audio track (R)",
-        "録音待機中か選択中のオーディオトラックに録音 (R)",
+        "Record onto the armed audio tracks, each from its input, or the selected track (R)",
+        "録音待機中のオーディオトラックにそれぞれの入力から、なければ選択中のトラックに録音 (R)",
     ),
     ("Input level", "入力レベル"),
     ("Count-in", "カウントイン"),
