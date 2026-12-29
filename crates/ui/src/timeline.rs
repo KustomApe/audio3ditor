@@ -25,9 +25,13 @@ const CLIP_HEADER: f32 = 15.0;
 
 #[derive(Debug, Clone, Copy)]
 pub enum ClipDrag {
-    Move { grab: f64 },
+    Move {
+        grab: f64,
+    },
     TrimStart,
     TrimEnd,
+    /// The right edge of an audio clip, dragged with ⌥: stretches it.
+    Stretch,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -308,7 +312,18 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                         grab: geo.beat(origin.x) - start,
                     },
                     Zone::Left => ClipDrag::TrimStart,
-                    Zone::Right => ClipDrag::TrimEnd,
+                    Zone::Right => {
+                        let audio = app
+                            .session
+                            .project
+                            .clip(id)
+                            .is_some_and(|c| matches!(c.kind, ClipKind::Audio(_)));
+                        if audio && ui.input(|i| i.modifiers.alt) {
+                            ClipDrag::Stretch
+                        } else {
+                            ClipDrag::TrimEnd
+                        }
+                    }
                 };
                 Drag::Clip { id, mode }
             }
@@ -376,6 +391,18 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                 } => {
                     let at = beat + app.snap_drag(&[beat], &[id], modifiers, geo.ppb);
                     edit::trim_end(&mut app.session.project, id, at);
+                }
+                Drag::Clip {
+                    id,
+                    mode: ClipDrag::Stretch,
+                } => {
+                    // ⌥ picks the stretch here, so it snaps all the same.
+                    let snapping = egui::Modifiers {
+                        alt: false,
+                        ..modifiers
+                    };
+                    let at = beat + app.snap_drag(&[beat], &[id], snapping, geo.ppb);
+                    edit::stretch_end(&mut app.session.project, id, at);
                 }
                 Drag::Seek => app.seek_beats(beat.max(0.0)),
                 Drag::Marquee => {
@@ -937,7 +964,7 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
             name_clip.text(
                 pos2(r.left() + 5.0, head.center().y),
                 Align2::LEFT_CENTER,
-                &clip.name,
+                clip_label(p, clip),
                 FontId::proportional(11.0),
                 Color32::from_black_alpha(220),
             );
@@ -949,6 +976,8 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
                     // Seconds across the clip's width; a tempo change inside it evens out.
                     let px = (geo.x(clip.end(&tempo)) - geo.x(clip.start)).max(1.0);
                     let secs_per_px = a.length / px as f64;
+                    // Fades are in seconds on the timeline, which a stretch makes longer or shorter.
+                    let fade_per_px = a.duration(p.bpm_at(clip.start)) / px as f64;
                     if let Some(source) = p.sources.get(&a.source) {
                         let peaks = app.peaks.get(source.id, &source.data);
                         waveform::draw(
@@ -966,13 +995,13 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
                     let fade = Stroke::new(1.0_f32, theme::TEXT.gamma_multiply(0.7));
                     let fade_in = a.fade_in.max(cross_in);
                     if fade_in > 0.0 {
-                        let w = (fade_in / secs_per_px) as f32;
+                        let w = (fade_in / fade_per_px) as f32;
                         let line = fade_line(content, r.left(), w, a.fade_curve, true);
                         content_painter.add(egui::Shape::line(line, fade));
                     }
                     let fade_out = a.fade_out.max(cross_out);
                     if fade_out > 0.0 {
-                        let w = (fade_out / secs_per_px) as f32;
+                        let w = (fade_out / fade_per_px) as f32;
                         let line = fade_line(content, r.right() - w, w, a.fade_curve, false);
                         content_painter.add(egui::Shape::line(line, fade));
                     }
@@ -1481,6 +1510,24 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
         app.selected_track = Some(id);
         crate::export::open(app, crate::export::What::Track(id));
     }
+}
+
+/// A clip's name, with how an audio clip is stretched or shifted in pitch.
+fn clip_label(p: &audio3ditor_types::Project, clip: &audio3ditor_types::Clip) -> String {
+    let ClipKind::Audio(a) = &clip.kind else {
+        return clip.name.clone();
+    };
+    let mut label = clip.name.clone();
+    let stretch = a.stretch_at(p.bpm_at(clip.start));
+    if let Some(source) = a.source_bpm {
+        label.push_str(&format!(" · ♩{source:.0}"));
+    } else if (stretch - 1.0).abs() > 1e-9 {
+        label.push_str(&format!(" · ×{stretch:.2}"));
+    }
+    if a.pitch != 0.0 {
+        label.push_str(&format!(" · {:+.2} st", a.pitch));
+    }
+    label
 }
 
 #[cfg(test)]

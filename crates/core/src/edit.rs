@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use audio3ditor_types::{
-    AudioClip, AudioData, AutomationLane, AutomationParam, AutomationPoint, Clip, ClipKind, EffectKind,
-    FadeCurve, Id, LoopRegion, Marker, MidiClip, Note, PluginInstance, Project, Source, Strip, Track,
+    AudioClip, AudioData, AutomationLane, AutomationParam, AutomationPoint, Clip, ClipKind, EffectKind, Id,
+    LoopRegion, MAX_BPM, MIN_BPM, Marker, MidiClip, Note, PluginInstance, Project, Source, Strip, Track,
     TrackKind, gain_to_db,
 };
 
@@ -34,15 +34,7 @@ pub fn add_audio_clip(project: &mut Project, track: Id, source: Id, start: f64) 
         id,
         name,
         start: start.max(0.0),
-        kind: ClipKind::Audio(AudioClip {
-            source,
-            offset: 0.0,
-            length,
-            gain_db: 0.0,
-            fade_in: 0.0,
-            fade_out: 0.0,
-            fade_curve: FadeCurve::default(),
-        }),
+        kind: ClipKind::Audio(AudioClip::new(source, length)),
     });
     Some(id)
 }
@@ -221,6 +213,7 @@ pub fn split_clip(project: &mut Project, clip: Id, at: f64) -> Option<Id> {
         return None;
     }
     let cut = at - original.start;
+    let original_start = original.start;
     let secs = tempo.beats_to_secs(at) - tempo.beats_to_secs(original.start);
     let mut right = original.clone();
     let id = project.alloc_id();
@@ -229,6 +222,8 @@ pub fn split_clip(project: &mut Project, clip: Id, at: f64) -> Option<Id> {
     let left = &mut project.tracks[t].clips[c];
     match (&mut left.kind, &mut right.kind) {
         (ClipKind::Audio(l), ClipKind::Audio(r)) => {
+            // Seconds of the source, which a stretched clip plays slower or faster.
+            let secs = secs / l.stretch_at(tempo.bpm_at(original_start));
             r.offset = l.offset + secs;
             r.length = l.length - secs;
             l.length = secs;
@@ -802,10 +797,11 @@ pub fn trim_start(project: &mut Project, clip: Id, start: f64) {
     let delta = start - clip.start;
     match &mut clip.kind {
         ClipKind::Audio(a) => {
-            let mut secs = tempo.beats_to_secs(start) - tempo.beats_to_secs(clip.start);
+            let stretch = a.stretch_at(tempo.bpm_at(clip.start));
+            let mut secs = (tempo.beats_to_secs(start) - tempo.beats_to_secs(clip.start)) / stretch;
             if a.offset + secs < 0.0 {
                 secs = -a.offset;
-                start = tempo.secs_to_beats(tempo.beats_to_secs(clip.start) + secs);
+                start = tempo.secs_to_beats(tempo.beats_to_secs(clip.start) + secs * stretch);
             }
             a.offset += secs;
             a.length -= secs;
@@ -841,13 +837,53 @@ pub fn trim_end(project: &mut Project, clip: Id, end: f64) {
     let length = (end - clip.start).max(MIN_CLIP_BEATS);
     match &mut clip.kind {
         ClipKind::Audio(a) => {
-            let mut secs = tempo.beats_to_secs(clip.start + length) - tempo.beats_to_secs(clip.start);
+            let stretch = a.stretch_at(tempo.bpm_at(clip.start));
+            let mut secs =
+                (tempo.beats_to_secs(clip.start + length) - tempo.beats_to_secs(clip.start)) / stretch;
             if let Some(max) = source_len {
                 secs = secs.min(max - a.offset);
             }
             a.length = secs.max(0.001);
         }
         ClipKind::Midi(m) => m.length = length,
+    }
+}
+
+/// Stretches audio clip `clip` so it ends on `end` beats, playing the same part of its source
+/// slower or faster at the same pitch. It no longer follows the tempo.
+pub fn stretch_end(project: &mut Project, clip: Id, end: f64) {
+    let tempo = project.tempo();
+    let Some(clip) = project.clip_mut(clip) else {
+        return;
+    };
+    let start = clip.start;
+    let ClipKind::Audio(a) = &mut clip.kind else {
+        return;
+    };
+    let secs = tempo.beats_to_secs(end.max(start + MIN_CLIP_BEATS)) - tempo.beats_to_secs(start);
+    if a.length > 0.0 {
+        a.stretch = (secs / a.length).clamp(AudioClip::MIN_STRETCH, AudioClip::MAX_STRETCH);
+        a.source_bpm = None;
+    }
+}
+
+/// Makes audio clip `clip` follow the song's tempo, its source having been played at
+/// `source_bpm`, or stop following it (keeping how it sounds now) when that is `None`.
+pub fn follow_tempo(project: &mut Project, clip: Id, source_bpm: Option<f64>) {
+    let tempo = project.tempo();
+    let Some(clip) = project.clip_mut(clip) else {
+        return;
+    };
+    let bpm = tempo.bpm_at(clip.start);
+    let ClipKind::Audio(a) = &mut clip.kind else {
+        return;
+    };
+    match source_bpm {
+        Some(source) => a.source_bpm = Some(source.clamp(MIN_BPM, MAX_BPM)),
+        None => {
+            a.stretch = a.stretch_at(bpm);
+            a.source_bpm = None;
+        }
     }
 }
 
@@ -1967,6 +2003,50 @@ mod tests {
         assert!(!json.contains("automation"), "{json}");
         let back: Project = serde_json::from_str(&json).unwrap();
         assert!(back.buses[0].automation.is_empty() && back.master.automation.is_empty());
+    }
+
+    #[test]
+    fn splits_trims_and_stretches_stretched_clips() {
+        let mut p = Project::default();
+        let track = p.add_track(TrackKind::Audio);
+        let source = add_source(
+            &mut p,
+            "loop",
+            AudioData {
+                sample_rate: 1000,
+                channels: vec![vec![0.1; 4000]],
+            },
+        );
+        // Two seconds of the source at half speed: 4 s, 8 beats at 120 BPM.
+        let clip = add_audio_clip(&mut p, track, source, 0.0).unwrap();
+        trim_end(&mut p, clip, 4.0);
+        stretch_end(&mut p, clip, 8.0);
+        assert_eq!((audio(&p, clip).length, audio(&p, clip).stretch), (2.0, 2.0));
+        assert_eq!(p.clip_end(p.clip(clip).unwrap()), 8.0);
+        // Halfway on the timeline is a second into the source.
+        let right = split_clip(&mut p, clip, 4.0).unwrap();
+        assert_eq!((audio(&p, clip).length, audio(&p, right).offset), (1.0, 1.0));
+        assert_eq!(audio(&p, right).stretch, 2.0);
+        // Trimming moves the edge by beats on the timeline, so by half as much of the source.
+        trim_end(&mut p, right, 6.0);
+        assert_eq!(audio(&p, right).length, 0.5);
+        trim_start(&mut p, right, 5.0);
+        assert_eq!((audio(&p, right).offset, audio(&p, right).length), (1.25, 0.25));
+        // The source runs out 2.75 s after where the clip starts in it.
+        trim_end(&mut p, right, 20.0);
+        assert_eq!(audio(&p, right).length, 2.75);
+
+        // Following the tempo of a 100 BPM loop, then letting go keeps how it sounds.
+        follow_tempo(&mut p, clip, Some(100.0));
+        assert_eq!(audio(&p, clip).source_bpm, Some(100.0));
+        follow_tempo(&mut p, clip, None);
+        let a = audio(&p, clip);
+        assert_eq!(a.source_bpm, None);
+        assert!((a.stretch - 100.0 / 120.0).abs() < 1e-12);
+        // Stretching by dragging lets go of the tempo too.
+        follow_tempo(&mut p, clip, Some(100.0));
+        stretch_end(&mut p, clip, 4.0);
+        assert_eq!((audio(&p, clip).source_bpm, audio(&p, clip).stretch), (None, 2.0));
     }
 
     #[test]

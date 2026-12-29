@@ -8,6 +8,7 @@ pub mod effects;
 pub mod guitar;
 pub mod loudness;
 pub mod spectrum;
+pub mod stretch;
 pub mod synth;
 
 use std::collections::HashMap;
@@ -183,6 +184,8 @@ pub struct Engine {
     limit: bool,
     /// Notes played live, as from a MIDI keyboard, until they have died away.
     notes: Vec<LiveNote>,
+    /// Where the grains of stretched clips start.
+    aligner: stretch::Aligner,
 }
 
 /// A key pressed on `track`, `age` seconds ago; `gate` is how long it was held, or infinite while
@@ -219,6 +222,7 @@ impl Engine {
             peaks: Vec::new(),
             limit: true,
             notes: Vec::with_capacity(MAX_LIVE_NOTES),
+            aligner: stretch::Aligner::default(),
         }
     }
 
@@ -384,7 +388,7 @@ impl Engine {
                 }
             } else {
                 if playing {
-                    render_clips(project, track, t0, sr, l, r);
+                    render_clips(project, track, t0, sr, l, r, &mut self.aligner);
                 }
                 if track.kind == TrackKind::Instrument {
                     render_live_notes(track, &self.notes, sr, l, r);
@@ -525,7 +529,7 @@ fn audio_span(project: &Project, clip: &audio3ditor_types::Clip) -> Option<(f64,
     match &clip.kind {
         ClipKind::Audio(a) => {
             let start = project.beats_to_secs(clip.start);
-            Some((start, start + a.length))
+            Some((start, start + a.duration(project.bpm_at(clip.start))))
         }
         ClipKind::Midi(_) => None,
     }
@@ -554,7 +558,15 @@ pub fn crossfades(project: &Project, track: &Track, index: usize) -> (f64, f64) 
     (fade_in, fade_out)
 }
 
-fn render_clips(project: &Project, track: &Track, t0: f64, sr: f64, l: &mut [f32], r: &mut [f32]) {
+fn render_clips(
+    project: &Project,
+    track: &Track,
+    t0: f64,
+    sr: f64,
+    l: &mut [f32],
+    r: &mut [f32],
+    aligner: &mut stretch::Aligner,
+) {
     let n = l.len();
     let t1 = t0 + n as f64 / sr;
     // The first frame at or after `t`, within the block.
@@ -563,10 +575,19 @@ fn render_clips(project: &Project, track: &Track, t0: f64, sr: f64, l: &mut [f32
         let start = project.beats_to_secs(clip.start);
         match &clip.kind {
             ClipKind::Audio(a) => {
-                let end = start + a.length;
+                let bpm = project.bpm_at(clip.start);
+                let duration = a.duration(bpm);
+                let end = start + duration;
                 if end <= t0 || start >= t1 {
                     continue;
                 }
+                let altered = a.is_altered(bpm).then(|| stretch::Stretch {
+                    offset: a.offset,
+                    stretch: a.stretch_at(bpm),
+                    ratio: a.pitch_ratio(),
+                });
+                // The grain sounding and where it and the one before start, as they change.
+                let mut grain: Option<(u64, f64, f64)> = None;
                 let Some(source) = project.sources.get(&a.source) else {
                     continue;
                 };
@@ -583,13 +604,41 @@ fn render_clips(project: &Project, track: &Track, t0: f64, sr: f64, l: &mut [f32
                     if fade_in > 0.0 && local < fade_in {
                         g *= curve.gain(local / fade_in) as f32;
                     }
-                    let left = a.length - local;
+                    let left = duration - local;
                     if fade_out > 0.0 && left < fade_out {
                         g *= curve.gain(left / fade_out) as f32;
                     }
-                    let pos = (a.offset + local) * rate;
-                    l[i] += data.sample_at(0, pos) * g;
-                    r[i] += data.sample_at(1, pos) * g;
+                    let Some(s) = &altered else {
+                        let pos = (a.offset + local) * rate;
+                        l[i] += data.sample_at(0, pos) * g;
+                        r[i] += data.sample_at(1, pos) * g;
+                        continue;
+                    };
+                    let (k, w) = stretch::grain_at(local);
+                    let (start, before) = match grain {
+                        Some((j, start, before)) if j == k => (start, before),
+                        _ => {
+                            // The one before first, so a seek starts lining up from there.
+                            let before = match k {
+                                0 => f64::NAN,
+                                _ => aligner.start(clip.id, a.source, data, s, k - 1),
+                            };
+                            let start = aligner.start(clip.id, a.source, data, s, k);
+                            grain = Some((k, start, before));
+                            (start, before)
+                        }
+                    };
+                    let now = stretch::grain_pos(s, k, start, local);
+                    let then = if k == 0 {
+                        stretch::before_first(s, local)
+                    } else {
+                        stretch::grain_pos(s, k - 1, before, local)
+                    };
+                    for (pos, w) in [(now, w), (then, 1.0 - w)] {
+                        let w = g * w as f32;
+                        l[i] += data.sample_at(0, pos * rate) * w;
+                        r[i] += data.sample_at(1, pos * rate) * w;
+                    }
                 }
             }
             ClipKind::Midi(m) => {
@@ -1273,6 +1322,89 @@ mod tests {
         assert!(!e.has_live_notes());
     }
 
+    /// A project whose one audio clip plays `secs` of a 440 Hz sine from beat 0.
+    fn project_with_sine(secs: f64) -> (Project, Id) {
+        let mut p = Project::default();
+        let track = p.add_track(TrackKind::Audio);
+        let rate = 48_000;
+        let sine = (0..(secs * rate as f64) as usize)
+            .map(|i| (i as f64 / rate as f64 * 440.0 * std::f64::consts::TAU).sin() as f32 * 0.5)
+            .collect();
+        p.sources.insert(
+            7,
+            Source {
+                id: 7,
+                name: "sine".into(),
+                data: Arc::new(AudioData {
+                    sample_rate: rate,
+                    channels: vec![sine],
+                }),
+            },
+        );
+        let clip = p.alloc_id();
+        p.track_mut(track).unwrap().clips.push(Clip {
+            id: clip,
+            name: "sine".into(),
+            start: 0.0,
+            kind: ClipKind::Audio(AudioClip::new(7, secs)),
+        });
+        (p, clip)
+    }
+
+    /// How often the signal crosses zero going up in `l`, per second at 48 kHz.
+    fn frequency(l: &[f32]) -> f64 {
+        let ups = l.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+        ups as f64 * 48_000.0 / l.len() as f64
+    }
+
+    #[test]
+    fn stretches_and_shifts_the_pitch_of_audio_clips() {
+        let (mut p, clip) = project_with_sine(1.0);
+        let set = |p: &mut Project, f: &dyn Fn(&mut AudioClip)| {
+            if let ClipKind::Audio(a) = &mut p.clip_mut(clip).unwrap().kind {
+                f(a);
+            }
+        };
+        // Three seconds, in blocks of `block` frames.
+        let render = |p: &Project, block: usize| {
+            let mut e = Engine::new(48_000);
+            let (mut l, mut r) = (vec![0.0; 144_000], vec![0.0; 144_000]);
+            for (k, (l, r)) in l.chunks_mut(block).zip(r.chunks_mut(block)).enumerate() {
+                e.render(p, (k * block) as f64 / 48_000.0, l, r, None);
+            }
+            l
+        };
+        // Twice as long, at the same pitch, and the same in any blocks.
+        set(&mut p, &|a| a.stretch = 2.0);
+        let l = render(&p, 512);
+        let other = render(&p, 700);
+        let diff = l
+            .iter()
+            .zip(&other)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        // Within the rounding of where the source ends.
+        assert!(diff < 1e-4, "{diff}");
+        let f = frequency(&l[4_800..91_200]);
+        assert!((f - 440.0).abs() < 5.0, "{f} Hz");
+        // Steady in level, without the grains beating against each other.
+        for (k, w) in l[..95_000].chunks(480).enumerate() {
+            let level = w.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            assert!((level - 0.5).abs() < 0.03, "level {level} at {} ms", k * 10);
+        }
+        assert!(l[96_001..].iter().all(|&v| v == 0.0), "it ends after two seconds");
+        assert_eq!(p.clip_end(p.clip(clip).unwrap()), 4.0);
+
+        // An octave up, as long as before, keeping the attack.
+        set(&mut p, &|a| (a.stretch, a.pitch) = (1.0, 12.0));
+        let l = render(&p, 512);
+        let f = frequency(&l[4_800..43_200]);
+        assert!((f - 880.0).abs() < 10.0, "{f} Hz");
+        assert!(l[48_100..].iter().all(|&v| v == 0.0));
+        let first = 0.5 * (10.0 / 48_000.0 * 880.0 * std::f64::consts::TAU).sin() as f32;
+        assert!((l[10] - first).abs() < 1e-3);
+    }
+
     fn project_with_tone() -> Project {
         let mut p = Project::default();
         let track = p.add_track(TrackKind::Audio);
@@ -1292,15 +1424,7 @@ mod tests {
             id: 9,
             name: "dc".into(),
             start: 2.0,
-            kind: ClipKind::Audio(AudioClip {
-                source: 7,
-                offset: 0.0,
-                length: 0.5,
-                gain_db: 0.0,
-                fade_in: 0.0,
-                fade_out: 0.0,
-                fade_curve: FadeCurve::default(),
-            }),
+            kind: ClipKind::Audio(AudioClip::new(7, 0.5)),
         });
         p
     }
@@ -1333,15 +1457,7 @@ mod tests {
             id: clip,
             name: "dc".into(),
             start,
-            kind: ClipKind::Audio(AudioClip {
-                source,
-                offset: 0.0,
-                length: secs,
-                gain_db: 0.0,
-                fade_in: 0.0,
-                fade_out: 0.0,
-                fade_curve: FadeCurve::default(),
-            }),
+            kind: ClipKind::Audio(AudioClip::new(source, secs)),
         });
         track
     }

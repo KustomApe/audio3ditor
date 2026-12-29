@@ -3,7 +3,8 @@
 
 use audio3ditor_core::edit;
 use audio3ditor_types::{
-    ClipKind, FadeCurve, Id, LfoTarget, MidiClip, Note, Synth, TrackKind, Waveform, db_to_gain, note_name,
+    AudioClip, ClipKind, FadeCurve, Id, LfoTarget, MAX_BPM, MIN_BPM, MidiClip, Note, Synth, TrackKind,
+    Waveform, db_to_gain, guess_bpm, note_name,
 };
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2,
@@ -372,6 +373,8 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
         let ClipKind::Audio(a) = &mut clip.kind else {
             return;
         };
+        let bpm = tempo.bpm_at(start);
+        let duration = a.duration(bpm);
         ui.horizontal(|ui| {
             ui.label("Name");
             ui.add(egui::TextEdit::singleline(&mut clip.name).desired_width(180.0));
@@ -383,7 +386,7 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
                     .fixed_decimals(1),
             );
             ui.separator();
-            let half = a.length / 2.0;
+            let half = duration / 2.0;
             ui.label("Fade in");
             ui.add(
                 egui::Slider::new(&mut a.fade_in, 0.0..=half)
@@ -413,7 +416,7 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
             ui.label(
                 RichText::new(format!(
                     "Starts at beat {:.2} · {:.2} s long · {:.2} s into the source",
-                    start, a.length, a.offset
+                    start, duration, a.offset
                 ))
                 .color(theme::TEXT_DIM),
             );
@@ -425,7 +428,7 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
                 action = Some(1);
             }
             let can_split =
-                playhead > start && tempo.beats_to_secs(playhead) < tempo.beats_to_secs(start) + a.length;
+                playhead > start && tempo.beats_to_secs(playhead) < tempo.beats_to_secs(start) + duration;
             if ui
                 .add_enabled(can_split, egui::Button::new("Split at Playhead"))
                 .clicked()
@@ -434,6 +437,62 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
             }
             if ui.button("Delete").clicked() {
                 action = Some(3);
+            }
+        });
+        ui.horizontal(|ui| {
+            let following = a.source_bpm.is_some();
+            ui.label("Stretch");
+            let mut stretch = a.stretch_at(bpm);
+            ui.add_enabled(
+                !following,
+                egui::DragValue::new(&mut stretch)
+                    .range(AudioClip::MIN_STRETCH..=AudioClip::MAX_STRETCH)
+                    .speed(0.005)
+                    .fixed_decimals(3)
+                    .prefix("× "),
+            )
+            .on_hover_text("How much longer the clip plays, at the same pitch · or ⌥-drag its right edge in the timeline")
+            .changed()
+            .then(|| a.stretch = stretch);
+            let mut follow = following;
+            if ui
+                .checkbox(&mut follow, "Follow tempo")
+                .on_hover_text("Stretch the clip to the song's tempo, from the tempo its source was played at")
+                .changed()
+            {
+                action = Some(if follow { 4 } else { 5 });
+            }
+            if let Some(source) = &mut a.source_bpm {
+                ui.add(
+                    egui::DragValue::new(source)
+                        .range(MIN_BPM..=MAX_BPM)
+                        .speed(0.1)
+                        .fixed_decimals(1)
+                        .suffix(" BPM"),
+                )
+                .on_hover_text("The tempo the source was played at");
+            }
+            ui.separator();
+            ui.label("Pitch");
+            let mut semitones = a.pitch.round();
+            let mut cents = ((a.pitch - semitones) * 100.0).round();
+            let changed = ui
+                .add(
+                    egui::DragValue::new(&mut semitones)
+                        .range(-AudioClip::MAX_PITCH..=AudioClip::MAX_PITCH)
+                        .speed(0.1)
+                        .suffix(" st"),
+                )
+                .on_hover_text("Semitones, without changing the speed")
+                .changed()
+                | ui.add(egui::DragValue::new(&mut cents).range(-50.0..=50.0).speed(0.5).suffix(" ct"))
+                    .on_hover_text("Cents")
+                    .changed();
+            if changed {
+                a.pitch = (semitones + cents / 100.0).clamp(-AudioClip::MAX_PITCH, AudioClip::MAX_PITCH);
+            }
+            if a.is_altered(bpm) && ui.button("Reset").clicked() {
+                (a.stretch, a.pitch, a.source_bpm) = (1.0, 0.0, None);
             }
         });
     }
@@ -451,6 +510,18 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
             app.delete_selection();
             return;
         }
+        Some(4) => {
+            let p = &app.session.project;
+            let source = p.clip(id).and_then(|c| match &c.kind {
+                ClipKind::Audio(a) => Some(
+                    guess_bpm(a.length, p.beats_per_bar_at(c.start))
+                        .unwrap_or(p.bpm_at(c.start) * a.stretch_at(p.bpm_at(c.start))),
+                ),
+                ClipKind::Midi(_) => None,
+            });
+            edit::follow_tempo(&mut app.session.project, id, source);
+        }
+        Some(5) => edit::follow_tempo(&mut app.session.project, id, None),
         _ => {}
     }
     let p = &app.session.project;
@@ -473,7 +544,9 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
         ],
         Stroke::new(1.0_f32, theme::GRID_BEAT),
     );
+    // The waveform shows the source; fades and the playhead are in seconds on the timeline.
     let secs_per_px = a.length / rect.width() as f64;
+    let timeline_per_px = a.duration(p.bpm_at(clip.start)) / rect.width() as f64;
     let peaks = app.peaks.get(source.id, &source.data);
     waveform::draw(
         &painter,
@@ -487,18 +560,18 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
     );
     let fade = Stroke::new(1.5_f32, theme::TEXT.gamma_multiply(0.8));
     if a.fade_in > 0.0 {
-        let w = (a.fade_in / secs_per_px) as f32;
+        let w = (a.fade_in / timeline_per_px) as f32;
         let line = timeline::fade_line(rect, rect.left(), w, a.fade_curve, true);
         painter.add(egui::Shape::line(line, fade));
     }
     if a.fade_out > 0.0 {
-        let w = (a.fade_out / secs_per_px) as f32;
+        let w = (a.fade_out / timeline_per_px) as f32;
         let line = timeline::fade_line(rect, rect.right() - w, w, a.fade_curve, false);
         painter.add(egui::Shape::line(line, fade));
     }
     let local = p.beats_to_secs(app.position_beats()) - p.beats_to_secs(clip.start);
-    if local >= 0.0 && local <= a.length {
-        let x = rect.left() + (local / secs_per_px) as f32;
+    if local >= 0.0 && local <= a.duration(p.bpm_at(clip.start)) {
+        let x = rect.left() + (local / timeline_per_px) as f32;
         painter.line_segment(
             [pos2(x, rect.top()), pos2(x, rect.bottom())],
             Stroke::new(1.5_f32, theme::PLAYHEAD),
