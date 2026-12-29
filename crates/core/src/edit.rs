@@ -4,9 +4,9 @@
 use std::sync::Arc;
 
 use audio3ditor_types::{
-    AudioClip, AudioData, AutomationLane, AutomationParam, AutomationPoint, Clip, ClipKind, EffectKind, Id,
-    LoopRegion, MAX_BPM, MIN_BPM, Marker, MidiClip, Note, PluginInstance, Project, Scale, Source, Strip,
-    Track, TrackKind, gain_to_db,
+    AudioClip, AudioData, AutomationLane, AutomationParam, AutomationPoint, Clip, ClipKind, EffectKind,
+    GainPoint, Id, LoopRegion, MAX_BPM, MIN_BPM, Marker, MidiClip, Note, PluginInstance, Project, Scale,
+    Source, Strip, Track, TrackKind, gain_to_db,
 };
 
 /// The shortest a clip may be trimmed to, in beats.
@@ -1045,12 +1045,59 @@ pub fn reverse_clip(project: &mut Project, clip: Id) -> bool {
     if let Some(clip) = project.clip_mut(clip) {
         clip.name = name;
         if let ClipKind::Audio(a) = &mut clip.kind {
+            // The envelope's points mirror with the sound.
+            let end = a.offset + a.length;
+            for p in &mut a.envelope {
+                p.at = end - p.at;
+            }
+            a.envelope.reverse();
             a.source = id;
             a.offset = 0.0;
             std::mem::swap(&mut a.fade_in, &mut a.fade_out);
         }
     }
     true
+}
+
+/// Adds a point to audio clip `clip`'s gain envelope, at `at` seconds of its source with level
+/// `db`. Returns its index among the points, which stay in order.
+pub fn add_gain_point(project: &mut Project, clip: Id, at: f64, db: f32) -> Option<usize> {
+    let ClipKind::Audio(a) = &mut project.clip_mut(clip)?.kind else {
+        return None;
+    };
+    let point = GainPoint {
+        at: at.max(0.0),
+        db: db.clamp(GainPoint::MIN_DB, GainPoint::MAX_DB),
+    };
+    let i = a.envelope.partition_point(|p| p.at <= point.at);
+    a.envelope.insert(i, point);
+    Some(i)
+}
+
+/// Moves point `index` of audio clip `clip`'s gain envelope to `at` seconds of its source and
+/// level `db`, staying between the points either side of it.
+pub fn move_gain_point(project: &mut Project, clip: Id, index: usize, at: f64, db: f32) {
+    let Some(ClipKind::Audio(a)) = project.clip_mut(clip).map(|c| &mut c.kind) else {
+        return;
+    };
+    let low = index
+        .checked_sub(1)
+        .and_then(|i| a.envelope.get(i))
+        .map_or(0.0, |p| p.at);
+    let high = a.envelope.get(index + 1).map_or(f64::INFINITY, |p| p.at);
+    if let Some(p) = a.envelope.get_mut(index) {
+        p.at = at.clamp(low, high);
+        p.db = db.clamp(GainPoint::MIN_DB, GainPoint::MAX_DB);
+    }
+}
+
+/// Removes point `index` of audio clip `clip`'s gain envelope.
+pub fn remove_gain_point(project: &mut Project, clip: Id, index: usize) {
+    if let Some(ClipKind::Audio(a)) = project.clip_mut(clip).map(|c| &mut c.kind) {
+        if index < a.envelope.len() {
+            a.envelope.remove(index);
+        }
+    }
 }
 
 /// Snaps every note to `grid`, see [`swing_quantize_notes`].
@@ -2265,6 +2312,41 @@ mod tests {
         loop_to(&mut q, clip, 12.0);
         let right = split_clip(&mut q, clip, 4.0).unwrap();
         assert_eq!((q.clip(right).unwrap().start, q.tracks[0].clips.len()), (4.0, 3));
+    }
+
+    #[test]
+    fn edits_gain_envelopes_and_mirrors_them_in_reverse() {
+        let mut p = Project::default();
+        let track = p.add_track(TrackKind::Audio);
+        let source = add_source(
+            &mut p,
+            "s",
+            AudioData {
+                sample_rate: 1000,
+                channels: vec![vec![0.1; 4000]],
+            },
+        );
+        let clip = add_audio_clip(&mut p, track, source, 0.0).unwrap();
+        let points = |p: &Project| {
+            audio(p, clip)
+                .envelope
+                .iter()
+                .map(|g| (g.at, g.db))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(add_gain_point(&mut p, clip, 3.0, -6.0), Some(0));
+        assert_eq!(add_gain_point(&mut p, clip, 1.0, 0.0), Some(0), "in order");
+        assert_eq!(add_gain_point(&mut p, clip, 2.0, -99.0), Some(1));
+        assert_eq!(points(&p), [(1.0, 0.0), (2.0, GainPoint::MIN_DB), (3.0, -6.0)]);
+        move_gain_point(&mut p, clip, 1, 5.0, 3.0);
+        assert_eq!(points(&p)[1], (3.0, 3.0), "not past the next point");
+        remove_gain_point(&mut p, clip, 0);
+        assert_eq!(points(&p).len(), 2);
+        // Trimmed by two beats, a second, the clip plays 1..4 s of the source; reversed, 3 s of
+        // it is 1 s from the start of the reversed source.
+        trim_start(&mut p, clip, 2.0);
+        reverse_clip(&mut p, clip);
+        assert_eq!(points(&p), [(1.0, -6.0), (1.0, 3.0)]);
     }
 
     #[test]

@@ -597,6 +597,7 @@ fn render_clips(
                 let data = &source.data;
                 let rate = data.sample_rate as f64;
                 let gain = db_to_gain(a.gain_db);
+                let stretch = a.stretch_at(bpm);
                 let (cross_in, cross_out) = crossfades(project, track, index);
                 let fade_in = a.fade_in.max(cross_in);
                 let fade_out = a.fade_out.max(cross_out);
@@ -622,6 +623,9 @@ fn render_clips(
                     if duration < period && left < CUT_FADE {
                         // The cut of a fraction of the content, without a click.
                         g *= (left / CUT_FADE) as f32;
+                    }
+                    if !a.envelope.is_empty() {
+                        g *= db_to_gain(a.envelope_db(a.offset + local / stretch));
                     }
                     let Some(s) = &altered else {
                         let pos = (a.offset + local) * rate;
@@ -1528,6 +1532,40 @@ mod tests {
     }
 
     /// Adds an audio track playing `level` from `start` beats for `secs` seconds, at 1 kHz.
+    #[test]
+    fn gain_envelopes_shape_the_level_through_a_clip() {
+        let mut p = Project::default();
+        let track = dc_track(&mut p, 0.5, 0.0, 1.0);
+        let plain = render(&p, 0.0, 1000).0;
+        let clip = p.track(track).unwrap().clips[0].id;
+        let ClipKind::Audio(a) = &mut p.clip_mut(clip).unwrap().kind else {
+            unreachable!()
+        };
+        a.envelope = vec![
+            audio3ditor_types::GainPoint { at: 0.25, db: 0.0 },
+            audio3ditor_types::GainPoint { at: 0.75, db: -12.0 },
+        ];
+        let shaped = render(&p, 0.0, 1000).0;
+        let ratio = |i: usize| shaped[i] / plain[i];
+        assert!(
+            (ratio(100) - 1.0).abs() < 1e-4,
+            "the first point's level before it"
+        );
+        assert!((ratio(500) - db_to_gain(-6.0)).abs() < 1e-3, "halfway in dB");
+        assert!(
+            (ratio(900) - db_to_gain(-12.0)).abs() < 1e-4,
+            "the last point's level after it"
+        );
+        // The points are in seconds of the source: a clip trimmed to start later keeps them there.
+        let ClipKind::Audio(a) = &mut p.clip_mut(clip).unwrap().kind else {
+            unreachable!()
+        };
+        a.offset = 0.5;
+        a.length = 0.5;
+        let trimmed = render(&p, 0.0, 1000).0;
+        assert!((trimmed[0] / plain[0] - db_to_gain(-6.0)).abs() < 1e-3);
+    }
+
     fn dc_track(p: &mut Project, level: f32, start: f64, secs: f64) -> Id {
         let track = p.add_track(TrackKind::Audio);
         let source = p.alloc_id();

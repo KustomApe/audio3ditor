@@ -207,6 +207,8 @@ pub struct App {
     pending: Option<Pending>,
     pub(crate) autosave: recovery::Autosaver,
     pub(crate) analyzer: analyzer::Analyzer,
+    /// The gain envelope point being dragged in the audio clip editor.
+    pub(crate) envelope_drag: Option<usize>,
     /// Whether the undo history window is open.
     pub(crate) show_history: bool,
     /// Recently opened or saved projects, newest first.
@@ -314,6 +316,7 @@ impl App {
             autosave: recovery::Autosaver::new(),
             analyzer: Default::default(),
             show_history: false,
+            envelope_drag: None,
             recent: recovery::load_recent(cc.storage),
             allow_close: false,
             title: String::new(),
