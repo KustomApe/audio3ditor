@@ -1549,6 +1549,10 @@ pub struct Track {
     /// Of a folder, whether its tracks are folded away on the timeline.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub collapsed: bool,
+    /// Takes recorded over the same span, each in its lane under the track, from which the
+    /// track's clips are put together. They don't play themselves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub takes: Vec<Clip>,
 }
 
 /// A setting automation can move.
@@ -2539,6 +2543,7 @@ impl Project {
             automation: Vec::new(),
             parent: None,
             collapsed: false,
+            takes: Vec::new(),
         });
         id
     }

@@ -44,11 +44,11 @@ pub fn add_audio_clip(project: &mut Project, track: Id, source: Id, start: f64) 
     Some(id)
 }
 
-/// Adds recorded takes, in the order they were recorded, each at its start beat: the last on
-/// `track`, and each earlier one on a muted copy of `track` just below it, to compare by soloing.
-/// Returns the clip on `track`.
+/// Adds recorded takes, in the order they were recorded, each at its start beat. The last goes on
+/// `track`; with more than one, all of them also go in its take lanes, to put the best of each
+/// together with [`comp_take`]. Returns the clip on `track`.
 pub fn add_takes(project: &mut Project, track: Id, takes: Vec<(f64, AudioData)>) -> Option<Id> {
-    let i = project.tracks.iter().position(|t| t.id == track)?;
+    project.track(track)?;
     let count = takes.len();
     let mut number = project
         .sources
@@ -56,24 +56,95 @@ pub fn add_takes(project: &mut Project, track: Id, takes: Vec<(f64, AudioData)>)
         .filter(|s| s.name.starts_with("Take "))
         .count();
     let mut last = None;
-    for (k, (start, data)) in takes.into_iter().enumerate() {
+    for (start, data) in takes {
         number += 1;
         let source = add_source(project, format!("Take {number}"), data);
-        let target = if k + 1 == count {
-            track
-        } else {
-            let mut copy = project.tracks[i].clone();
-            copy.id = project.alloc_id();
-            copy.name = format!("{} take {}", copy.name, k + 1);
-            copy.clips.clear();
-            (copy.mute, copy.solo, copy.armed) = (true, false, false);
-            let id = copy.id;
-            project.tracks.insert(i + 1 + k, copy);
-            id
-        };
-        last = add_audio_clip(project, target, source, start);
+        let clip = add_audio_clip(project, track, source, start)?;
+        if count > 1 {
+            let mut take = project.clip(clip)?.clone();
+            take.id = project.alloc_id();
+            project.track_mut(track)?.takes.push(take);
+        }
+        // Only the last stays on the track.
+        if let Some(before) = last.replace(clip) {
+            project.track_mut(track)?.clips.retain(|c| c.id != before);
+        }
     }
     last
+}
+
+/// How long, in seconds, the seams between pieces of takes crossfade.
+pub const COMP_CROSSFADE: f64 = 0.01;
+
+/// Puts take `take` of `track`'s take lanes on the track from `from` to `to` beats, in place of
+/// what was there, and returns its piece. The piece reaches [`COMP_CROSSFADE`] past each end, so
+/// that it crossfades with the pieces either side.
+pub fn comp_take(project: &mut Project, track: Id, take: usize, from: f64, to: f64) -> Option<Id> {
+    let tempo = project.tempo();
+    let t = project.track(track)?;
+    let mut piece = t.takes.get(take)?.clone();
+    let (from, to) = (from.max(piece.start), to.min(piece.end(&tempo)));
+    if to - from < MIN_CLIP_BEATS {
+        return None;
+    }
+    // Cut the span out of the clips there.
+    let there: Vec<(Id, f64, f64)> = t
+        .clips
+        .iter()
+        .map(|c| (c.id, c.start, c.end(&tempo)))
+        .filter(|&(_, s, e)| s < to && e > from)
+        .collect();
+    for (id, start, end) in there {
+        if start < from && end > to {
+            split_clip(project, id, to);
+            trim_end(project, id, from);
+        } else if start < from {
+            trim_end(project, id, from);
+        } else if end > to {
+            trim_start(project, id, to);
+        } else {
+            project.track_mut(track)?.clips.retain(|c| c.id != id);
+        }
+    }
+    let id = project.alloc_id();
+    piece.id = id;
+    if let ClipKind::Audio(a) = &mut piece.kind {
+        (a.fade_in, a.fade_out) = (0.0, 0.0);
+    }
+    project.track_mut(track)?.clips.push(piece);
+    let overlap = |beat: f64, by: f64| tempo.secs_to_beats(tempo.beats_to_secs(beat) + by);
+    trim_end(project, id, overlap(to, COMP_CROSSFADE));
+    trim_start(project, id, overlap(from, -COMP_CROSSFADE));
+    Some(id)
+}
+
+/// Which of `track`'s takes play where, from the start of the song: for each, the spans of the
+/// track's clips that come from it.
+pub fn comped_spans(project: &Project, track: &audio3ditor_types::Track) -> Vec<Vec<(f64, f64)>> {
+    let tempo = project.tempo();
+    let source = |c: &Clip| match &c.kind {
+        ClipKind::Audio(a) => Some(a.source),
+        ClipKind::Midi(_) => None,
+    };
+    track
+        .takes
+        .iter()
+        .map(|take| {
+            track
+                .clips
+                .iter()
+                .filter(|c| source(c).is_some() && source(c) == source(take))
+                .map(|c| (c.start, c.end(&tempo)))
+                .collect()
+        })
+        .collect()
+}
+
+/// Keeps `track`'s clips as they are and lets its takes go.
+pub fn flatten_takes(project: &mut Project, track: Id) {
+    if let Some(t) = project.track_mut(track) {
+        t.takes.clear();
+    }
 }
 
 pub fn add_midi_clip(
@@ -410,12 +481,34 @@ fn frozen_follow(project: &mut Project, start: f64, end: f64, by: f64) {
 
 /// Inserts `beats` of silence at `at` on every track: clips from there on move later, and a clip
 /// across `at` is split there. Markers from there on and the loop region move or grow with them.
+/// Moves the take lanes from `end` beats on by `by` beats as time from `start` to `end` is taken
+/// out or put in. A track whose takes lie across that time is flattened, as they no longer line
+/// up with its clips.
+fn takes_follow(project: &mut Project, start: f64, end: f64, by: f64) {
+    let tempo = project.tempo();
+    for track in &mut project.tracks {
+        let across = track
+            .takes
+            .iter()
+            .any(|t| t.start < end - 1e-9 && t.end(&tempo) > start + 1e-9);
+        if across {
+            track.takes.clear();
+        }
+        for take in &mut track.takes {
+            if take.start >= end - 1e-9 {
+                take.start += by;
+            }
+        }
+    }
+}
+
 pub fn insert_time(project: &mut Project, at: f64, beats: f64) {
     if beats <= 0.0 {
         return;
     }
     let at = at.max(0.0);
     frozen_follow(project, at, at, beats);
+    takes_follow(project, at, at, beats);
     for id in clips_across(project, at) {
         split_clip(project, id, at);
     }
@@ -469,6 +562,7 @@ pub fn delete_time(project: &mut Project, start: f64, end: f64) {
     let tempo = project.tempo();
     let gap = end - start;
     frozen_follow(project, start, end, -gap);
+    takes_follow(project, start, end, -gap);
     for track in &mut project.tracks {
         track
             .clips
@@ -2802,45 +2896,112 @@ mod tests {
     }
 
     #[test]
-    fn earlier_takes_go_on_muted_copies_of_the_track() {
+    fn takes_go_in_lanes_to_comp_from() {
         let mut p = Project::default();
-        let other = p.add_track(TrackKind::Audio);
         let vox = p.add_track(TrackKind::Audio);
         let below = p.add_track(TrackKind::Audio);
-        {
-            let t = p.track_mut(vox).unwrap();
-            t.name = "Vox".into();
-            t.volume_db = -3.0;
-            t.armed = true;
-        }
-        let take = |frames| AudioData {
+        // Three takes of four beats (two seconds at 120) from beat 4, at levels 0.1, 0.2 and 0.3.
+        let take = |level| AudioData {
             sample_rate: 1000,
-            channels: vec![vec![0.1; frames]],
+            channels: vec![vec![level; 2000]],
         };
         let clip = add_takes(
             &mut p,
             vox,
-            vec![(4.0, take(100)), (4.0, take(200)), (4.0, take(300))],
+            vec![(4.0, take(0.1)), (4.0, take(0.2)), (4.0, take(0.3))],
         )
         .unwrap();
-        let ids: Vec<Id> = p.tracks.iter().map(|t| t.id).collect();
-        assert_eq!(ids.len(), 5);
-        assert_eq!((ids[0], ids[1], ids[4]), (other, vox, below));
-        for (k, t) in p.tracks[2..4].iter().enumerate() {
-            assert_eq!(t.name, format!("Vox take {}", k + 1));
-            assert!(t.mute && !t.armed);
-            assert_eq!(t.volume_db, -3.0);
-            assert_eq!(t.clips.len(), 1);
-            assert_eq!(t.clips[0].start, 4.0);
-        }
-        let last = &p.track(vox).unwrap().clips;
-        assert_eq!((last.len(), last[0].id, last[0].start), (1, clip, 4.0));
-        let ClipKind::Audio(a) = &last[0].kind else {
+        assert_eq!(p.tracks.len(), 2, "no tracks added");
+        assert_eq!(p.tracks[1].id, below);
+        let t = p.track(vox).unwrap();
+        assert_eq!(t.takes.len(), 3);
+        assert_eq!((t.clips.len(), t.clips[0].id, t.clips[0].start), (1, clip, 4.0));
+        let source = |c: &Clip| match &c.kind {
+            ClipKind::Audio(a) => a.source,
+            ClipKind::Midi(_) => unreachable!(),
+        };
+        assert_eq!(p.sources[&source(&t.clips[0])].name, "Take 3");
+        assert_eq!(source(&t.clips[0]), source(&t.takes[2]), "the last plays");
+        assert_eq!(comped_spans(&p, t), vec![vec![], vec![], vec![(4.0, 8.0)]]);
+
+        // The first bar's half from take 1, the middle from take 2, the rest stays take 3.
+        let first = comp_take(&mut p, vox, 0, 3.0, 5.0).unwrap();
+        comp_take(&mut p, vox, 1, 5.0, 7.0).unwrap();
+        let t = p.track(vox).unwrap();
+        let tempo = p.tempo();
+        let xf = tempo.secs_to_beats(COMP_CROSSFADE);
+        let mut spans: Vec<(f64, f64, f32)> = t
+            .clips
+            .iter()
+            .map(|c| {
+                let level = p.sources[&source(c)].data.channels[0][0];
+                (c.start, c.end(&tempo), level)
+            })
+            .collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert_eq!(spans.len(), 3, "{spans:?}");
+        // Take 1 starts where the takes do; each later piece reaches a crossfade over the one
+        // before it, and one past its end over the one after.
+        assert!(
+            near(spans[0].0, 4.0) && near(spans[0].1, 5.0) && spans[0].2 == 0.1,
+            "{spans:?}"
+        );
+        assert!(
+            near(spans[1].0, 5.0 - xf) && near(spans[1].1, 7.0 + xf) && spans[1].2 == 0.2,
+            "{spans:?}"
+        );
+        assert!(
+            near(spans[2].0, 7.0) && near(spans[2].1, 8.0) && spans[2].2 == 0.3,
+            "{spans:?}"
+        );
+        let ClipKind::Audio(a) = &p.clip(first).unwrap().kind else {
             panic!()
         };
-        assert_eq!(p.sources[&a.source].name, "Take 3");
-        assert_eq!(p.sources[&a.source].data.frames(), 300);
-        assert!(!p.track(vox).unwrap().mute);
+        assert!(
+            near(a.offset, 0.0),
+            "it plays the take from where it was at that beat"
+        );
+        let spans = comped_spans(&p, t);
+        assert_eq!(spans[0].len(), 1);
+        assert_eq!(spans[2], vec![(7.0, 8.0)]);
+
+        // It plays each take in its span, crossfading at the seams rather than jumping.
+        let mut engine = audio3ditor_dsp::Engine::new(1000);
+        let (mut l, mut r) = (vec![0.0; 4000], vec![0.0; 4000]);
+        engine.render(&p, 0.0, &mut l, &mut r, None);
+        // Beat 5 is at 2.5 s; the level at full pan-law gain is the take's.
+        let level = |at: usize| l[at] / l[2_250] * 0.1;
+        assert!((level(2_400) - 0.1).abs() < 1e-3 && (level(2_700) - 0.2).abs() < 1e-3);
+        assert!((level(3_700) - 0.3).abs() < 1e-3);
+        for at in 2_485..2_505 {
+            let (a, b) = (level(at), level(at + 1));
+            assert!((b - a).abs() < 0.02, "a jump at {at}: {a} to {b}");
+        }
+
+        // Choosing again inside a piece splits it around the new one.
+        comp_take(&mut p, vox, 2, 5.5, 6.0).unwrap();
+        assert_eq!(p.track(vox).unwrap().clips.len(), 5);
+        assert_eq!(comp_take(&mut p, vox, 5, 5.0, 6.0), None, "no such take");
+        assert_eq!(comp_take(&mut p, vox, 0, 9.0, 10.0), None, "past the takes");
+
+        // Flattening keeps the clips and lets the takes go.
+        flatten_takes(&mut p, vox);
+        let t = p.track(vox).unwrap();
+        assert!(t.takes.is_empty());
+        assert_eq!(t.clips.len(), 5);
+
+        // Time put in before the takes moves them; time across them flattens them.
+        let t = p.add_track(TrackKind::Audio);
+        add_takes(&mut p, t, vec![(4.0, take(0.1)), (4.0, take(0.2))]).unwrap();
+        insert_time(&mut p, 0.0, 2.0);
+        assert_eq!(p.track(t).unwrap().takes[0].start, 6.0);
+        delete_time(&mut p, 7.0, 8.0);
+        assert!(p.track(t).unwrap().takes.is_empty());
+
+        // A single take is just a clip.
+        add_takes(&mut p, below, vec![(0.0, take(0.5))]).unwrap();
+        assert!(p.track(below).unwrap().takes.is_empty());
     }
 
     #[test]
