@@ -8,7 +8,7 @@ English · [日本語](./guide.md)
 - **Middle**: the timeline. Track headers on the left (name, M = mute, S = solo, R = record arm, volume, meter) and the ruler on top.
 - **Bottom**: the Mixer and Editor tabs (switch with Tab).
 
-**Tempo and metronome**: tap the Tap button next to BPM, or the T key, in time with the music, and the tempo follows the gaps between the last eight taps (pause for two seconds to start over). Right-click the Click button to set the metronome's volume and sound (Click, Woodblock or Beep), whether the first beat of each bar is accented, and whether it plays only while recording. The settings are saved with the project.
+**Tempo and metronome**: tap the Tap button next to BPM, or the T key, in time with the music, and the tempo follows the gaps between the last eight taps (pause for two seconds to start over). Right-click the Click button to set the metronome's volume and sound (Click, Woodblock or Beep), whether the first beat of each bar is accented, whether it plays only while recording, and the count-in before recording. The settings are saved with the project.
 
 **Tempo changes**: right-click the ruler and choose **Add Tempo Change Here** to change the tempo from there on. Each tempo shows as a flag such as "♩120" in the ruler: drag a flag to move the change, or right-click it to set its tempo or delete it (**Delete Tempo Change**). The first flag is the song's starting tempo. The BPM field and tap tempo set the tempo in force at the playhead. MIDI notes and the metronome keep to the beat, and so does a tremolo synced to the tempo. Audio clips keep their length in seconds, so one that crosses a tempo change covers a different number of beats. Insert Bars and Delete Loop Range move tempo changes along with everything else, and MIDI files keep them when imported or exported.
 
@@ -129,6 +129,12 @@ Files are WAV, AIFF or FLAC, at 16 or 24-bit or 32-bit float (FLAC at 16 or 24-b
 ## Recording
 
 Press R on an audio track to arm it, start recording with ⏺ or the R key, and stop with Space. With no armed track, Audio3ditor records into the selected audio track, or into a new track if none is selected. The first time, macOS asks for permission to use the microphone.
+
+A recording goes where the song was when you played it. Audio3ditor lines it up from the output's and the input's timestamps, so the delay of the buffers is made up for. If it still sounds late against the click, set **Recording offset** in Audio Settings to move recordings that many milliseconds earlier.
+
+- **Count-in**: right-click the Click button and set Count-in to 1 or 2 bars to hear that many bars of clicks before recording starts, in the tempo and time signature where it starts. While it counts, "Count-in" shows under the position.
+- **Punch in and out**: turn on **Punch** in the transport to record only inside the loop range (Shift-drag in the ruler). With the playhead before the range, playback starts there so you can play along into it.
+- **Loop recording**: record with Loop on to go round the loop range and record a take on each pass. The last take goes on the track you recorded on, and each earlier one on a muted copy of the track just below it ("Vocals take 1" and so on). Solo them to compare.
 
 ## Audio settings
 

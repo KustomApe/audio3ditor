@@ -11,6 +11,9 @@ const OUTPUT_KEY: &str = "audio_output";
 const INPUT_KEY: &str = "audio_input";
 const RATE_KEY: &str = "audio_sample_rate";
 const BUFFER_KEY: &str = "audio_buffer_frames";
+const OFFSET_KEY: &str = "record_offset_ms";
+/// The recording offsets offered, in milliseconds.
+const OFFSETS: std::ops::RangeInclusive<f64> = -100.0..=500.0;
 
 /// How long to wait between attempts to reopen a failed output, in seconds.
 const RETRY_AFTER: f64 = 1.0;
@@ -31,6 +34,18 @@ pub fn save(settings: &DeviceSettings, storage: &mut dyn eframe::Storage) {
     storage.set_string(INPUT_KEY, text(settings.input.clone()));
     storage.set_string(RATE_KEY, text(settings.sample_rate.map(|r| r.to_string())));
     storage.set_string(BUFFER_KEY, text(settings.buffer_frames.map(|b| b.to_string())));
+}
+
+pub fn load_offset(storage: Option<&dyn eframe::Storage>) -> f64 {
+    storage
+        .and_then(|s| s.get_string(OFFSET_KEY))
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .map_or(0.0, |v| v.clamp(*OFFSETS.start(), *OFFSETS.end()))
+}
+
+pub fn save_offset(ms: f64, storage: &mut dyn eframe::Storage) {
+    storage.set_string(OFFSET_KEY, ms.to_string());
 }
 
 /// The window's state: open or not, and the devices found when it opened.
@@ -120,6 +135,19 @@ pub fn window(app: &mut App, ctx: &Context) {
                     })
                     .response
                     .on_hover_text("Smaller buffers respond sooner but need more of the CPU; raise it if playback crackles");
+                    ui.end_row();
+                    ui.label("Recording offset");
+                    ui.add(
+                        egui::DragValue::new(&mut app.record_offset_ms)
+                            .range(OFFSETS)
+                            .speed(0.5)
+                            .fixed_decimals(1)
+                            .suffix(" ms"),
+                    )
+                    .on_hover_text(
+                        "Puts recordings this much earlier, for latency the device doesn't report: raise it if what you \
+                         record sounds late against the click",
+                    );
                     ui.end_row();
                 });
             ui.separator();

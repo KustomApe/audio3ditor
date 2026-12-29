@@ -24,9 +24,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
-use audio3ditor_audio::{Output, Recorder};
+use audio3ditor_audio::{Output, Punch, Recorder};
 use audio3ditor_core::io::{self, AUDIO_EXTENSIONS, MIDI_EXTENSIONS, MidiScope, PROJECT_EXTENSION};
 use audio3ditor_core::{APP_NAME, Session, bounce, demo, edit};
+use audio3ditor_dsp::CountIn;
 use audio3ditor_types::{AudioData, Clip, ClipKind, Id, MAX_BPM, MIN_BPM, Note, Project, TrackKind};
 use egui::{Context, Key, KeyboardShortcut, Modifiers};
 
@@ -94,7 +95,6 @@ enum Pending {
 struct Recording {
     recorder: Recorder,
     track: Id,
-    start: f64,
 }
 
 struct Loaded {
@@ -194,6 +194,10 @@ pub struct App {
     pub(crate) plugins: plugins::Library,
     pub(crate) updater: update::Updater,
     pub(crate) devices: audio3ditor_audio::DeviceSettings,
+    /// How much earlier to put recordings, in milliseconds, for latency the devices don't report.
+    pub(crate) record_offset_ms: f64,
+    /// Record only inside the loop range.
+    pub(crate) punch: bool,
     pub(crate) device_window: devices::Window,
 }
 
@@ -274,6 +278,8 @@ impl App {
             plugins: plugins::Library::new(cc.storage.and_then(|s| s.get_string(catalog::URL_KEY))),
             updater: update::Updater::new(cc.storage),
             devices: device_settings,
+            record_offset_ms: devices::load_offset(cc.storage),
+            punch: false,
             device_window: Default::default(),
         };
         app.updater.start_if_due();
@@ -386,20 +392,41 @@ impl App {
                 t
             }
         };
-        let rate = self.output.as_ref().map(|o| o.sample_rate);
-        match Recorder::start(&self.devices, rate) {
+        // With Loop or Punch on, only the loop range is recorded, playing into it from the playhead
+        // when that is before its end; with Loop on, each pass is a take.
+        let here = self.position_secs();
+        let project = &self.session.project;
+        let looping = project.looping;
+        let (from, to) = (
+            project.beats_to_secs(looping.start),
+            project.beats_to_secs(looping.end),
+        );
+        let (from, to, at) = if (looping.enabled || self.punch) && to > from {
+            (from, to, if here < to { here } else { from })
+        } else {
+            (here, f64::INFINITY, here)
+        };
+        let count = CountIn::new(project, project.secs_to_beats(at), project.click.count_in);
+        let punch = Punch {
+            from,
+            to,
+            offset: self.record_offset_ms / 1000.0,
+        };
+        let Some(output) = self.output.as_mut() else {
+            self.status = "No audio output device".into();
+            return;
+        };
+        match Recorder::start(&self.devices, output, punch) {
             Ok(recorder) => {
+                output.transport.seek(at);
+                output.transport.play_after(count);
+                self.idle_position = at;
                 self.status = format!(
                     "Recording from {} · {} Hz",
                     recorder.device_name, recorder.sample_rate
                 );
-                self.recording = Some(Recording {
-                    recorder,
-                    track,
-                    start: self.position_beats(),
-                });
+                self.recording = Some(Recording { recorder, track });
                 self.selected_track = Some(track);
-                self.play();
             }
             Err(e) => self.status = format!("Couldn't record: {e:#}"),
         }
@@ -407,33 +434,41 @@ impl App {
 
     fn finish_recording(&mut self) {
         let Some(rec) = self.recording.take() else { return };
-        let data = rec.recorder.finish();
-        if data.frames() == 0 {
+        let Some(output) = self.output.as_mut() else {
+            return;
+        };
+        let takes = rec.recorder.finish(output);
+        if takes.is_empty() {
             self.status = "Nothing was recorded".into();
             return;
         }
         let project = &mut self.session.project;
-        let takes = project
-            .sources
-            .values()
-            .filter(|s| s.name.starts_with("Take "))
-            .count();
-        let name = format!("Take {}", takes + 1);
-        let source = edit::add_source(project, name, data);
-        let clip = edit::add_audio_clip(project, rec.track, source, rec.start);
+        let count = takes.len();
+        let takes = takes
+            .into_iter()
+            .map(|k| (project.secs_to_beats(k.start), k.audio))
+            .collect();
+        let clip = edit::add_takes(project, rec.track, takes);
         self.selection.set(clip);
-        self.status = "Recording added".into();
+        self.status = if count > 1 {
+            format!("{count} takes recorded: the last on the track, the others on muted tracks below it")
+        } else {
+            "Recording added".into()
+        };
     }
 
-    /// The recording in progress: its track, start beat and length in beats.
+    /// The take being recorded: its track, start beat and length in beats.
     pub(crate) fn recording_span(&self) -> Option<(Id, f64, f64)> {
-        self.recording.as_ref().map(|r| {
-            (
-                r.track,
-                r.start,
-                self.session.project.secs_to_beats(r.recorder.seconds()),
-            )
-        })
+        let r = self.recording.as_ref()?;
+        let (start, secs) = r.recorder.current()?;
+        let p = &self.session.project;
+        let beat = p.secs_to_beats(start);
+        Some((r.track, beat, p.secs_to_beats(start + secs) - beat))
+    }
+
+    /// Whether the count-in before a recording is still clicking.
+    pub(crate) fn counting_in(&self) -> bool {
+        self.output.as_ref().is_some_and(|o| o.transport.counting_in())
     }
 
     // Editing -----------------------------------------------------------------------------------
@@ -1813,6 +1848,7 @@ impl eframe::App for App {
         storage.set_string(catalog::URL_KEY, self.plugins.browser.url.trim().to_string());
         self.updater.save(storage);
         devices::save(&self.devices, storage);
+        devices::save_offset(self.record_offset_ms, storage);
         storage.set_string(SNAP_TO_EDGES_KEY, self.snap_to_edges.to_string());
         recovery::save_recent(&self.recent, storage);
     }
@@ -1828,8 +1864,8 @@ impl eframe::App for App {
             }
         }
         recovery::tick(self, ctx);
-        if let Some(rec) = &mut self.recording {
-            rec.recorder.drain();
+        if let (Some(rec), Some(output)) = (&mut self.recording, &mut self.output) {
+            rec.recorder.drain(output);
         }
         self.receive_loads();
         update::poll(self, ctx);

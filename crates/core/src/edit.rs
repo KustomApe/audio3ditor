@@ -47,6 +47,38 @@ pub fn add_audio_clip(project: &mut Project, track: Id, source: Id, start: f64) 
     Some(id)
 }
 
+/// Adds recorded takes, in the order they were recorded, each at its start beat: the last on
+/// `track`, and each earlier one on a muted copy of `track` just below it, to compare by soloing.
+/// Returns the clip on `track`.
+pub fn add_takes(project: &mut Project, track: Id, takes: Vec<(f64, AudioData)>) -> Option<Id> {
+    let i = project.tracks.iter().position(|t| t.id == track)?;
+    let count = takes.len();
+    let mut number = project
+        .sources
+        .values()
+        .filter(|s| s.name.starts_with("Take "))
+        .count();
+    let mut last = None;
+    for (k, (start, data)) in takes.into_iter().enumerate() {
+        number += 1;
+        let source = add_source(project, format!("Take {number}"), data);
+        let target = if k + 1 == count {
+            track
+        } else {
+            let mut copy = project.tracks[i].clone();
+            copy.id = project.alloc_id();
+            copy.name = format!("{} take {}", copy.name, k + 1);
+            copy.clips.clear();
+            (copy.mute, copy.solo, copy.armed) = (true, false, false);
+            let id = copy.id;
+            project.tracks.insert(i + 1 + k, copy);
+            id
+        };
+        last = add_audio_clip(project, target, source, start);
+    }
+    last
+}
+
 pub fn add_midi_clip(
     project: &mut Project,
     track: Id,
@@ -1837,6 +1869,48 @@ mod tests {
         assert!(!json.contains("automation"), "{json}");
         let back: Project = serde_json::from_str(&json).unwrap();
         assert!(back.buses[0].automation.is_empty() && back.master.automation.is_empty());
+    }
+
+    #[test]
+    fn earlier_takes_go_on_muted_copies_of_the_track() {
+        let mut p = Project::default();
+        let other = p.add_track(TrackKind::Audio);
+        let vox = p.add_track(TrackKind::Audio);
+        let below = p.add_track(TrackKind::Audio);
+        {
+            let t = p.track_mut(vox).unwrap();
+            t.name = "Vox".into();
+            t.volume_db = -3.0;
+            t.armed = true;
+        }
+        let take = |frames| AudioData {
+            sample_rate: 1000,
+            channels: vec![vec![0.1; frames]],
+        };
+        let clip = add_takes(
+            &mut p,
+            vox,
+            vec![(4.0, take(100)), (4.0, take(200)), (4.0, take(300))],
+        )
+        .unwrap();
+        let ids: Vec<Id> = p.tracks.iter().map(|t| t.id).collect();
+        assert_eq!(ids.len(), 5);
+        assert_eq!((ids[0], ids[1], ids[4]), (other, vox, below));
+        for (k, t) in p.tracks[2..4].iter().enumerate() {
+            assert_eq!(t.name, format!("Vox take {}", k + 1));
+            assert!(t.mute && !t.armed);
+            assert_eq!(t.volume_db, -3.0);
+            assert_eq!(t.clips.len(), 1);
+            assert_eq!(t.clips[0].start, 4.0);
+        }
+        let last = &p.track(vox).unwrap().clips;
+        assert_eq!((last.len(), last[0].id, last[0].start), (1, clip, 4.0));
+        let ClipKind::Audio(a) = &last[0].kind else {
+            panic!()
+        };
+        assert_eq!(p.sources[&a.source].name, "Take 3");
+        assert_eq!(p.sources[&a.source].data.frames(), 300);
+        assert!(!p.track(vox).unwrap().mute);
     }
 
     #[test]
