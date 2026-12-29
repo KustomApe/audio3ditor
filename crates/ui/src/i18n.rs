@@ -136,6 +136,28 @@ macro_rules! trf {
 
 /// The Japanese for each English text on screen.
 const JA: &[(&str, &str)] = &[
+    ("No scale", "スケールなし"),
+    ("The key's root", "キーの主音"),
+    (
+        "The clip's scale: notes outside it are shaded",
+        "クリップのスケール: スケール外の音の行を暗く表示します",
+    ),
+    ("Snap to scale", "スケールに吸着"),
+    (
+        "Notes entered, moved or transposed land on notes of the scale; ↑↓ and ±1 move by a step of it",
+        "入力・移動・移調したノートをスケールの音に合わせます。↑↓ と ±1 はスケールの 1 音ずつ動かします",
+    ),
+    ("Major", "メジャー"),
+    ("Natural minor", "ナチュラルマイナー"),
+    ("Harmonic minor", "ハーモニックマイナー"),
+    ("Melodic minor", "メロディックマイナー"),
+    ("Dorian", "ドリアン"),
+    ("Phrygian", "フリジアン"),
+    ("Lydian", "リディアン"),
+    ("Mixolydian", "ミクソリディアン"),
+    ("Major pentatonic", "メジャーペンタトニック"),
+    ("Minor pentatonic", "マイナーペンタトニック"),
+    ("Blues", "ブルース"),
     ("Undo History", "取り消し履歴"),
     (
         "Click a step to undo or redo up to it",

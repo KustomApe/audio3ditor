@@ -64,6 +64,8 @@ The synth has two oscillators (the second with its own wave, octave and Mix), no
 
 **Quantize** snaps notes to the snap grid. Raise **Swing** next to it above 50% to delay the second of every two grid steps (67% gives a triplet feel). Quantize, the transpose buttons and the **Tools** menu act on the selected notes, or on every note of the clip when none is selected:
 
+**Scale**: pick the clip's key in the toolbar (a root and Major, Natural minor, Dorian, a pentatonic, Blues and so on). Rows of notes outside the scale are shaded, the root's rows tinted, and the keys of the scale marked. With **Snap to scale** on, a new note lands on the nearest note of the scale, and dragging notes up or down, ↑↓ and ±1 move them a step of the scale at a time, so they stay in the key (±12 and ⇧↑↓ still move an octave). The scale is saved with the clip.
+
 - **Humanize**: moves timing (± milliseconds) and velocity (±) a little, at random
 - **Set / Scale Velocity**: one velocity for all, or every velocity multiplied
 - **Velocity Ramp**: velocities change in a straight line from the first note to the last, for a crescendo or diminuendo

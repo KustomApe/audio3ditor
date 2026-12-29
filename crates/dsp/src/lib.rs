@@ -1290,10 +1290,7 @@ mod tests {
             id: 50,
             name: "notes".into(),
             start: 0.0,
-            kind: ClipKind::Midi(MidiClip {
-                length: 4.0,
-                notes: vec![note],
-            }),
+            kind: ClipKind::Midi(MidiClip::new(4.0, vec![note])),
         });
         let frames = 48_000;
         let mut expected = (vec![0.0; frames], vec![0.0; frames]);
@@ -1658,10 +1655,7 @@ mod tests {
             id: clip,
             name: "n".into(),
             start: 4.0,
-            kind: ClipKind::Midi(MidiClip {
-                length: 4.0,
-                notes: vec![note],
-            }),
+            kind: ClipKind::Midi(MidiClip::new(4.0, vec![note])),
         });
         p.track_mut(t).unwrap().synth.release = 0.01;
         let (l, _) = render(&p, 0.0, 8000);
@@ -1789,15 +1783,15 @@ mod tests {
             id: 1,
             name: "m".into(),
             start: 0.0,
-            kind: ClipKind::Midi(MidiClip {
-                length: 4.0,
-                notes: vec![Note {
+            kind: ClipKind::Midi(MidiClip::new(
+                4.0,
+                vec![Note {
                     pitch: 69,
                     velocity: 127,
                     start: 1.0,
                     length: 1.0,
                 }],
-            }),
+            )),
         });
         let mut e = Engine::new(48000);
         let (mut l, mut r) = (vec![0.0; 48000], vec![0.0; 48000]);
@@ -1823,7 +1817,7 @@ mod tests {
             id: 1,
             name: "m".into(),
             start: 0.0,
-            kind: ClipKind::Midi(MidiClip { length: 8.0, notes }),
+            kind: ClipKind::Midi(MidiClip::new(8.0, notes)),
         });
         p
     }
@@ -2052,10 +2046,7 @@ mod tests {
             id,
             name: String::new(),
             start: 0.0,
-            kind: ClipKind::Midi(MidiClip {
-                length: 4.0,
-                notes: vec![note(pitch)],
-            }),
+            kind: ClipKind::Midi(MidiClip::new(4.0, vec![note(pitch)])),
         };
         p.track_mut(a).unwrap().clips.push(clip(100, 57));
         p.track_mut(b).unwrap().clips.push(clip(101, 81));
