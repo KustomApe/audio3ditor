@@ -75,6 +75,9 @@ pub struct Source {
 pub enum TrackKind {
     Audio,
     Instrument,
+    /// A group of the tracks below it whose `parent` it is: no clips of its own, it mixes theirs
+    /// through its effects, volume and pan, as a bus would, and folds them away on the timeline.
+    Folder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1540,6 +1543,12 @@ pub struct Track {
     /// Lanes that move the track's settings over time, at most one per parameter.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automation: Vec<AutomationLane>,
+    /// The folder the track is in, whose tracks come right after it; none for one on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<Id>,
+    /// Of a folder, whether its tracks are folded away on the timeline.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collapsed: bool,
 }
 
 /// A setting automation can move.
@@ -2391,6 +2400,35 @@ impl Project {
         self.tracks.iter().any(|t| t.solo)
     }
 
+    /// The folder track `track` is in, if it is in one.
+    pub fn folder_of(&self, track: &Track) -> Option<&Track> {
+        let parent = track.parent?;
+        self.track(parent).filter(|f| f.kind == TrackKind::Folder)
+    }
+
+    /// The tracks in folder `folder`, in order.
+    pub fn folder_tracks(&self, folder: Id) -> impl Iterator<Item = &Track> {
+        self.tracks.iter().filter(move |t| t.parent == Some(folder))
+    }
+
+    /// Whether `track` is heard in the mix: not muted, nor its folder, and with any track soloed,
+    /// soloed itself or by its folder, or, for a folder, one of its tracks soloed.
+    pub fn audible(&self, track: &Track) -> bool {
+        let folder = self.folder_of(track);
+        if track.mute || folder.is_some_and(|f| f.mute) {
+            return false;
+        }
+        if !self.any_solo() || track.solo || folder.is_some_and(|f| f.solo) {
+            return true;
+        }
+        track.kind == TrackKind::Folder && self.folder_tracks(track.id).any(|t| t.solo)
+    }
+
+    /// Whether `track` is folded away on the timeline, in a collapsed folder.
+    pub fn hidden(&self, track: &Track) -> bool {
+        self.folder_of(track).is_some_and(|f| f.collapsed)
+    }
+
     /// The tracks that track `track`'s compressors listen to. A frozen track plays its render and
     /// listens to none.
     pub fn sidechain_sources(&self, track: Id) -> Vec<Id> {
@@ -2477,6 +2515,7 @@ impl Project {
         let name = match kind {
             TrackKind::Audio => format!("Audio {}", n + 1),
             TrackKind::Instrument => format!("Synth {}", n + 1),
+            TrackKind::Folder => format!("Folder {}", n + 1),
         };
         self.tracks.push(Track {
             id,
@@ -2498,6 +2537,8 @@ impl Project {
             height: 1.0,
             frozen: None,
             automation: Vec::new(),
+            parent: None,
+            collapsed: false,
         });
         id
     }
