@@ -5,7 +5,7 @@ use crate::i18n::tr;
 use audio3ditor_core::edit;
 use audio3ditor_types::{
     AudioClip, ClipKind, Controller, FadeCurve, GainPoint, Id, LfoTarget, MAX_BPM, MIN_BPM, MidiClip, Note,
-    Project, Scale, ScaleMode, Synth, TrackKind, Waveform, db_to_gain, guess_bpm, note_name,
+    Project, Scale, ScaleMode, StretchMode, Synth, TrackKind, Waveform, db_to_gain, guess_bpm, note_name,
 };
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
@@ -459,6 +459,15 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
             .on_hover_text(tr("How much longer the clip plays, at the same pitch · or ⌥-drag its right edge in the timeline"))
             .changed()
             .then(|| a.stretch = stretch);
+            egui::ComboBox::from_id_salt(("stretch mode", id))
+                .selected_text(stretch_mode_label(a.stretch_mode))
+                .show_ui(ui, |ui| {
+                    for mode in StretchMode::ALL {
+                        ui.selectable_value(&mut a.stretch_mode, mode, stretch_mode_label(mode));
+                    }
+                })
+                .response
+                .on_hover_text(tr("How the clip is stretched and shifted in pitch"));
             let mut follow = following;
             if ui
                 .checkbox(&mut follow, tr("Follow tempo"))
@@ -1679,5 +1688,13 @@ fn controller_lane(
                 theme::TEXT,
             );
         }
+    }
+}
+
+/// The name of a way of stretching, with what it suits.
+fn stretch_mode_label(mode: StretchMode) -> &'static str {
+    match mode {
+        StretchMode::Rhythmic => tr("Rhythmic (drums, voice)"),
+        StretchMode::Tonal => tr("Tonal (chords, pads)"),
     }
 }

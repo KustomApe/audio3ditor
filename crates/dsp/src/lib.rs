@@ -11,6 +11,7 @@ pub mod spectrum;
 pub mod stretch;
 pub mod synth;
 pub mod tempo;
+pub mod vocoder;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -189,6 +190,8 @@ pub struct Engine {
     live_controls: HashMap<Id, [f32; 3]>,
     /// Where the grains of stretched clips start.
     aligner: stretch::Aligner,
+    /// The frames of clips stretched in the frequency domain.
+    vocoder: vocoder::Vocoder,
 }
 
 /// A key pressed on `track`, `age` seconds ago; `gate` is how long it was held, or infinite while
@@ -231,6 +234,7 @@ impl Engine {
             notes: Vec::with_capacity(MAX_LIVE_NOTES),
             live_controls: HashMap::new(),
             aligner: stretch::Aligner::default(),
+            vocoder: vocoder::Vocoder::default(),
         }
     }
 
@@ -422,7 +426,7 @@ impl Engine {
                 }
             } else {
                 if playing {
-                    render_clips(project, track, t0, sr, l, r, &mut self.aligner);
+                    render_clips(project, track, t0, sr, l, r, &mut self.aligner, &mut self.vocoder);
                 }
                 if track.kind == TrackKind::Instrument {
                     let controls = self.live_controls.get(&track.id).copied().unwrap_or_default();
@@ -596,6 +600,7 @@ pub fn crossfades(project: &Project, track: &Track, index: usize) -> (f64, f64) 
     (fade_in, fade_out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_clips(
     project: &Project,
     track: &Track,
@@ -604,6 +609,7 @@ fn render_clips(
     l: &mut [f32],
     r: &mut [f32],
     aligner: &mut stretch::Aligner,
+    vocoder: &mut vocoder::Vocoder,
 ) {
     let n = l.len();
     let t1 = t0 + n as f64 / sr;
@@ -671,6 +677,12 @@ fn render_clips(
                         r[i] += data.sample_at(1, pos) * g;
                         continue;
                     };
+                    if a.stretch_mode == audio3ditor_types::StretchMode::Tonal {
+                        let (vl, vr) = vocoder.sample(clip.id, a.source, data, s, local);
+                        l[i] += vl * g;
+                        r[i] += vr * g;
+                        continue;
+                    }
                     let (k, w) = stretch::grain_at(local);
                     let (start, before) = match grain {
                         Some((t, j, start, before)) if t == time && j == k => (start, before),
@@ -1641,6 +1653,102 @@ mod tests {
         assert!(same(&looped, &play(&p)) < 1e-6);
         // The note half a beat into the last time is cut.
         assert_eq!(p.tracks[0].clips.len(), 3);
+    }
+
+    #[test]
+    fn the_phase_vocoder_keeps_a_chord_steady_when_stretched() {
+        use audio3ditor_types::StretchMode;
+        // A second of C major at 48 kHz.
+        let rate = 48_000;
+        let chord = [261.63, 329.63, 392.0];
+        let samples: Vec<f32> = (0..rate)
+            .map(|i| {
+                let t = i as f64 / rate as f64;
+                chord
+                    .iter()
+                    .map(|f| (t * f * std::f64::consts::TAU).sin() * 0.2)
+                    .sum::<f64>() as f32
+            })
+            .collect();
+        let mut p = Project::default();
+        let track = p.add_track(TrackKind::Audio);
+        p.sources.insert(
+            7,
+            Source {
+                id: 7,
+                name: "chord".into(),
+                data: Arc::new(AudioData {
+                    sample_rate: rate as u32,
+                    channels: vec![samples],
+                }),
+            },
+        );
+        let mut clip = AudioClip::new(7, 1.0);
+        (clip.stretch, clip.stretch_mode) = (2.0, StretchMode::Tonal);
+        p.track_mut(track).unwrap().clips.push(Clip {
+            id: 9,
+            name: "chord".into(),
+            start: 0.0,
+            kind: ClipKind::Audio(clip),
+        });
+        let play = |p: &Project, block: usize| {
+            let mut e = Engine::new(48_000);
+            let (mut l, mut r) = (vec![0.0; 96_000], vec![0.0; 96_000]);
+            for (k, (l, r)) in l.chunks_mut(block).zip(r.chunks_mut(block)).enumerate() {
+                e.render(p, (k * block) as f64 / 48_000.0, l, r, None);
+            }
+            l
+        };
+        let out = play(&p, 512);
+        // The same in any blocks.
+        let other = play(&p, 300);
+        let worst = out
+            .iter()
+            .zip(&other)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 1e-4, "blocks differ by {worst}");
+
+        // Twice as long, its level steady within 1 dB through the middle.
+        let rms: Vec<f32> = out[12_000..84_000]
+            .chunks(2400)
+            .map(|c| (c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32).sqrt())
+            .collect();
+        let (low, high) = rms
+            .iter()
+            .fold((f32::MAX, 0.0f32), |(a, b), &v| (a.min(v), b.max(v)));
+        assert!(high / low < 1.122, "level wavers from {low} to {high}");
+
+        // The chord's notes stay where they were, all the way through.
+        let peaks = |at: usize, len: usize| {
+            let db = spectrum::spectrum_db(&out[at..at + len]);
+            let hz = |k: usize| k as f64 * 48_000.0 / len as f64;
+            let mut found: Vec<(f32, f64)> = (1..db.len() - 1)
+                .filter(|&k| db[k] > db[k - 1] && db[k] >= db[k + 1])
+                .map(|k| (db[k], hz(k)))
+                .collect();
+            found.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mut top: Vec<f64> = found.iter().take(3).map(|f| f.1).collect();
+            top.sort_by(f64::total_cmp);
+            top
+        };
+        for at in [16_000, 40_000, 64_000] {
+            let top = peaks(at, 16_384);
+            for (found, want) in top.iter().zip(chord) {
+                assert!((found - want).abs() < 4.0, "at {at}: {top:?}");
+            }
+        }
+
+        // An octave up at the same speed: the notes twice as high.
+        if let ClipKind::Audio(a) = &mut p.clip_mut(9).unwrap().kind {
+            (a.stretch, a.pitch) = (1.0, 12.0);
+        }
+        let out = play(&p, 512);
+        let db = spectrum::spectrum_db(&out[8_000..8_000 + 16_384]);
+        let k = |hz: f64| (hz * 16_384.0 / 48_000.0).round() as usize;
+        for f in chord {
+            assert!(db[k(f * 2.0)] > db[k(f)] + 30.0, "{f} Hz not an octave up");
+        }
     }
 
     #[test]
