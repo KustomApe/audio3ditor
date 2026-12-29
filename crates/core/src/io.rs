@@ -316,15 +316,22 @@ fn midi_tracks(project: &Project, scope: MidiScope) -> Vec<MidiTrack> {
                 MidiScope::Clip(_) => 0.0,
                 _ => clip.start,
             };
-            for n in &m.notes {
-                if n.start >= m.length || n.length <= 0.0 {
-                    continue;
+            // Each time the clip plays its notes, the last cut short if it is a fraction.
+            let mut time = 0.0;
+            while time < m.repeat && m.length > 0.0 {
+                let from = offset + time * m.length;
+                let cut = m.length * (m.repeat - time).min(1.0);
+                for n in &m.notes {
+                    if n.start >= cut || n.length <= 0.0 {
+                        continue;
+                    }
+                    notes.push(Note {
+                        start: from + n.start,
+                        length: n.length.min(cut - n.start),
+                        ..*n
+                    });
                 }
-                notes.push(Note {
-                    start: offset + n.start,
-                    length: n.length.min(m.length - n.start),
-                    ..*n
-                });
+                time += 1.0;
             }
         }
         if !notes.is_empty() {

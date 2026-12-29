@@ -529,7 +529,7 @@ fn audio_span(project: &Project, clip: &audio3ditor_types::Clip) -> Option<(f64,
     match &clip.kind {
         ClipKind::Audio(a) => {
             let start = project.beats_to_secs(clip.start);
-            Some((start, start + a.duration(project.bpm_at(clip.start))))
+            Some((start, start + a.duration(project.bpm_at(clip.start)) * a.repeat))
         }
         ClipKind::Midi(_) => None,
     }
@@ -576,9 +576,11 @@ fn render_clips(
         match &clip.kind {
             ClipKind::Audio(a) => {
                 let bpm = project.bpm_at(clip.start);
-                let duration = a.duration(bpm);
-                let end = start + duration;
-                if end <= t0 || start >= t1 {
+                // Each time the clip plays its content, and all of them.
+                let period = a.duration(bpm);
+                let total = period * a.repeat;
+                let end = start + total;
+                if end <= t0 || start >= t1 || period <= 0.0 {
                     continue;
                 }
                 let altered = a.is_altered(bpm).then(|| stretch::Stretch {
@@ -586,8 +588,9 @@ fn render_clips(
                     stretch: a.stretch_at(bpm),
                     ratio: a.pitch_ratio(),
                 });
-                // The grain sounding and where it and the one before start, as they change.
-                let mut grain: Option<(u64, f64, f64)> = None;
+                // The time through, the grain sounding and where it and the one before start, as
+                // they change.
+                let mut grain: Option<(f64, u64, f64, f64)> = None;
                 let Some(source) = project.sources.get(&a.source) else {
                     continue;
                 };
@@ -599,7 +602,15 @@ fn render_clips(
                 let fade_out = a.fade_out.max(cross_out);
                 let curve = a.fade_curve;
                 for i in frame(start)..frame(end) {
-                    let local = t0 + i as f64 / sr - start;
+                    let elapsed = t0 + i as f64 / sr - start;
+                    let time = (elapsed / period).floor().min(a.repeat.ceil() - 1.0).max(0.0);
+                    let local = elapsed - time * period;
+                    // This time through, cut short if it is the last and a fraction.
+                    let duration = period.min(total - time * period);
+                    let first = time == 0.0;
+                    let last = time + 1.0 >= a.repeat;
+                    let fade_in = if first { fade_in } else { a.fade_in };
+                    let fade_out = if last { fade_out } else { a.fade_out };
                     let mut g = gain;
                     if fade_in > 0.0 && local < fade_in {
                         g *= curve.gain(local / fade_in) as f32;
@@ -607,6 +618,10 @@ fn render_clips(
                     let left = duration - local;
                     if fade_out > 0.0 && left < fade_out {
                         g *= curve.gain(left / fade_out) as f32;
+                    }
+                    if duration < period && left < CUT_FADE {
+                        // The cut of a fraction of the content, without a click.
+                        g *= (left / CUT_FADE) as f32;
                     }
                     let Some(s) = &altered else {
                         let pos = (a.offset + local) * rate;
@@ -616,7 +631,7 @@ fn render_clips(
                     };
                     let (k, w) = stretch::grain_at(local);
                     let (start, before) = match grain {
-                        Some((j, start, before)) if j == k => (start, before),
+                        Some((t, j, start, before)) if t == time && j == k => (start, before),
                         _ => {
                             // The one before first, so a seek starts lining up from there.
                             let before = match k {
@@ -624,7 +639,7 @@ fn render_clips(
                                 _ => aligner.start(clip.id, a.source, data, s, k - 1),
                             };
                             let start = aligner.start(clip.id, a.source, data, s, k);
-                            grain = Some((k, start, before));
+                            grain = Some((time, k, start, before));
                             (start, before)
                         }
                     };
@@ -642,13 +657,26 @@ fn render_clips(
                 }
             }
             ClipKind::Midi(m) => {
-                if track.kind == TrackKind::Instrument {
-                    render_notes(project, track, m, clip.start, t0, sr, l, r);
+                if track.kind == TrackKind::Instrument && m.length > 0.0 {
+                    // Each time through the notes, the last cut short if it is a fraction.
+                    let mut time = 0.0;
+                    while time < m.repeat {
+                        let from = clip.start + time * m.length;
+                        let cut = m.length * (m.repeat - time).min(1.0);
+                        if project.beats_to_secs(from) >= t1 {
+                            break;
+                        }
+                        render_notes(project, track, m, from, cut, t0, sr, l, r);
+                        time += 1.0;
+                    }
                 }
             }
         }
     }
 }
+
+/// How long, in seconds, the cut of a repeating audio clip partway through its content fades out.
+const CUT_FADE: f64 = 0.005;
 
 /// How many frames the effects play with the same automated settings.
 const AUTOMATION_STEP: usize = 32;
@@ -832,14 +860,15 @@ fn tail_secs(track: &Track) -> f64 {
     }
 }
 
-/// Plays the notes of MIDI clip `m`, which starts on beat `clip_start`, through the track's synth
-/// or plugin.
+/// Plays the notes of MIDI clip `m` that start before beat `cut` of it, the clip starting on beat
+/// `clip_start`, through the track's synth or plugin.
 #[allow(clippy::too_many_arguments)]
 fn render_notes(
     project: &Project,
     track: &Track,
     m: &MidiClip,
     clip_start: f64,
+    cut: f64,
     t0: f64,
     sr: f64,
     l: &mut [f32],
@@ -849,21 +878,20 @@ fn render_notes(
     let n = l.len();
     let t1 = t0 + n as f64 / sr;
     let frame = |t: f64| (((t - t0) * sr - 1e-6).ceil().max(0.0) as usize).min(n);
-    let clip_end = project.beats_to_secs(clip_start + m.length);
+    let clip_end = project.beats_to_secs(clip_start + cut);
     if clip_end + tail_secs(track) <= t0 || start >= t1 {
         return;
     }
     let engine = track.plugin.as_ref().map(|p| &p.engine);
     for note in &m.notes {
-        if note.start >= m.length || note.length <= 0.0 {
+        if note.start >= cut || note.length <= 0.0 {
             continue;
         }
         let on = project.beats_to_secs(clip_start + note.start);
         if on >= t1 {
             continue;
         }
-        let gate =
-            project.beats_to_secs(clip_start + note.start + note.length.min(m.length - note.start)) - on;
+        let gate = project.beats_to_secs(clip_start + note.start + note.length.min(cut - note.start)) - on;
         let velocity = note.velocity as f64 / 127.0;
         match engine {
             None => {
@@ -911,7 +939,7 @@ fn render_notes(
                     .then(|| {
                         m.notes
                             .iter()
-                            .filter(|o| o.start > note.start && o.start < m.length)
+                            .filter(|o| o.start > note.start && o.start < cut)
                             .filter(|o| kit.pad(o.pitch).is_some_and(|p| p.choke == pad.choke))
                             .map(|o| project.beats_to_secs(clip_start + o.start))
                             .fold(f64::INFINITY, f64::min)
@@ -1352,6 +1380,72 @@ mod tests {
     fn frequency(l: &[f32]) -> f64 {
         let ups = l.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
         ups as f64 * 48_000.0 / l.len() as f64
+    }
+
+    #[test]
+    fn repeating_clips_play_like_copies_of_them() {
+        // A second at 48 kHz, in blocks of 512 frames.
+        let play = |p: &Project| {
+            let mut e = Engine::new(48_000);
+            let (mut l, mut r) = (vec![0.0; 48_000], vec![0.0; 48_000]);
+            for (k, (l, r)) in l.chunks_mut(512).zip(r.chunks_mut(512)).enumerate() {
+                e.render(p, (k * 512) as f64 / 48_000.0, l, r, None);
+            }
+            l
+        };
+        let same = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        // Copies of `clip` for the times it repeats after the first, each `part` of it.
+        let copies = |p: &mut Project, clip: Id, parts: &[f64]| {
+            let tempo = p.tempo();
+            let (t, _) = p.find_clip(clip).unwrap();
+            let original = p.clip(clip).unwrap().clone();
+            for (time, part) in parts.iter().enumerate() {
+                let mut copy = original.clone();
+                copy.id = p.alloc_id();
+                copy.start = original.end_after(&tempo, time as f64 + 1.0);
+                copy.set_repeat(1.0);
+                if let ClipKind::Midi(m) = &mut copy.kind {
+                    m.length *= part;
+                }
+                p.tracks[t].clips.push(copy);
+            }
+            p.clip_mut(clip).unwrap().set_repeat(1.0);
+        };
+
+        // A quarter of a second of sine, three times.
+        let (mut p, clip) = project_with_sine(0.25);
+        p.clip_mut(clip).unwrap().set_repeat(3.0);
+        let looped = play(&p);
+        assert!(
+            looped[36_100..].iter().all(|&v| v == 0.0),
+            "it stops after three times"
+        );
+        copies(&mut p, clip, &[1.0, 1.0]);
+        assert!(same(&looped, &play(&p)) < 1e-6);
+
+        // A beat of notes, two and a half times: the last time stops halfway through it.
+        let mut p = Project::default();
+        let track = p.add_track(TrackKind::Instrument);
+        let clip = p.alloc_id();
+        let note = |start| Note {
+            pitch: 69,
+            velocity: 100,
+            start,
+            length: 0.25,
+        };
+        p.track_mut(track).unwrap().clips.push(Clip {
+            id: clip,
+            name: "m".into(),
+            start: 0.0,
+            kind: ClipKind::Midi(MidiClip::new(1.0, vec![note(0.0), note(0.5)])),
+        });
+        p.clip_mut(clip).unwrap().set_repeat(2.5);
+        assert_eq!(p.clip_end(p.clip(clip).unwrap()), 2.5);
+        let looped = play(&p);
+        copies(&mut p, clip, &[1.0, 0.5]);
+        assert!(same(&looped, &play(&p)) < 1e-6);
+        // The note half a beat into the last time is cut.
+        assert_eq!(p.tracks[0].clips.len(), 3);
     }
 
     #[test]

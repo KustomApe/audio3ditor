@@ -13,7 +13,7 @@
 
 ## Features
 
-- **Multitrack editing**: any number of audio and instrument (MIDI) tracks. Move clips, including between tracks; trim either edge; split, duplicate, copy and paste. Snap to a grid from one bar to 1/32.
+- **Multitrack editing**: any number of audio and instrument (MIDI) tracks. Move clips, including between tracks; trim either edge; loop, split, duplicate, copy and paste. Snap to a grid from one bar to 1/32.
 - **Audio editing**: import WAV, AIFF, MP3, FLAC, Ogg, M4A (AAC or ALAC) and CAF. Waveform display, gain, fade in and out with a choice of curves, automatic crossfades where clips overlap, normalize and reverse, time-stretching, pitch-shifting and following the tempo.
 - **Music production**: a piano roll that shows and keeps to a scale, for drawing, selecting several notes, moving, resizing, copying and pasting, a velocity lane, quantizing (with swing), transposing, humanizing and legato, and velocity tools, and a step sequencer for drum tracks. A built-in polyphonic synth with two oscillators (sine, triangle, saw and square) and noise, detune, ADSR, a resonant low-pass, high-pass or band-pass filter with its own envelope, an LFO, and presets. MIDI file import and export. Playing and recording from a MIDI keyboard.
 - **Plugins**: add drum kits (beats) and guitar tones as modules. Browse, install and update them from the download site inside the app (each download checked against its SHA-256), and play an instrument track with them. See [Plugins](./docs/plugins.md).

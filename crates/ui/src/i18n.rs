@@ -136,6 +136,11 @@ macro_rules! trf {
 
 /// The Japanese for each English text on screen.
 const JA: &[(&str, &str)] = &[
+    ("Unroll Loop", "ループを個別のクリップに展開"),
+    (
+        "Turn each time the clip repeats into a clip of its own",
+        "クリップが繰り返すたびの部分を、それぞれ別のクリップにします",
+    ),
     ("No scale", "スケールなし"),
     ("The key's root", "キーの主音"),
     (

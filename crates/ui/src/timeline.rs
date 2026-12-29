@@ -33,6 +33,8 @@ pub enum ClipDrag {
     TrimEnd,
     /// The right edge of an audio clip, dragged with ⌥: stretches it.
     Stretch,
+    /// The top of the right edge: repeats the clip's content to where it is dragged.
+    Loop,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -64,6 +66,8 @@ enum Zone {
     Body,
     Left,
     Right,
+    /// The right edge beside the clip's name: the loop handle.
+    Loop,
 }
 
 pub(crate) struct Geometry {
@@ -170,6 +174,8 @@ fn hit(app: &App, geo: &Geometry, pos: Pos2) -> Option<(Id, Zone)> {
         let edges = r.width() > EDGE * 3.0;
         let zone = if edges && pos.x < r.left() + EDGE {
             Zone::Left
+        } else if edges && pos.x > r.right() - EDGE && pos.y < r.top() + CLIP_HEADER {
+            Zone::Loop
         } else if edges && pos.x > r.right() - EDGE {
             Zone::Right
         } else {
@@ -280,6 +286,13 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                 }),
                 _,
             ) => CursorIcon::Grabbing,
+            (
+                Some(Drag::Clip {
+                    mode: ClipDrag::Loop, ..
+                }),
+                _,
+            )
+            | (None, Some((_, Zone::Loop))) => CursorIcon::ResizeColumn,
             (Some(Drag::Clip { .. }), _) | (None, Some((_, Zone::Left | Zone::Right))) => {
                 CursorIcon::ResizeHorizontal
             }
@@ -313,6 +326,7 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                         grab: geo.beat(origin.x) - start,
                     },
                     Zone::Left => ClipDrag::TrimStart,
+                    Zone::Loop => ClipDrag::Loop,
                     Zone::Right => {
                         let audio = app
                             .session
@@ -404,6 +418,13 @@ fn lane_input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                     };
                     let at = beat + app.snap_drag(&[beat], &[id], snapping, geo.ppb);
                     edit::stretch_end(&mut app.session.project, id, at);
+                }
+                Drag::Clip {
+                    id,
+                    mode: ClipDrag::Loop,
+                } => {
+                    let at = beat + app.snap_drag(&[beat], &[id], modifiers, geo.ppb);
+                    edit::loop_to(&mut app.session.project, id, at);
                 }
                 Drag::Seek => app.seek_beats(beat.max(0.0)),
                 Drag::Marquee => {
@@ -556,6 +577,20 @@ fn clip_menu(app: &mut App, ui: &mut Ui) {
     }
     if ui.button(tr("Duplicate")).clicked() {
         app.duplicate_selection();
+        ui.close_menu();
+    }
+    let looped = app.session.project.clip(id).is_some_and(|c| c.repeat() > 1.0);
+    if looped
+        && ui
+            .button(tr("Unroll Loop"))
+            .on_hover_text(tr("Turn each time the clip repeats into a clip of its own"))
+            .clicked()
+    {
+        let mut pieces = Vec::new();
+        for c in app.selection.ids().to_vec() {
+            pieces.extend(edit::unroll(&mut app.session.project, c));
+        }
+        app.selection.set_all(pieces);
         ui.close_menu();
     }
     if ui
@@ -978,39 +1013,69 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
             let content = Rect::from_min_max(pos2(r.left(), head.bottom()), r.max).shrink2(vec2(0.0, 2.0));
             let content_painter = painter.with_clip_rect(content.intersect(geo.lanes));
             let ink = if dim { color.gamma_multiply(0.5) } else { color };
+            // Each time the clip plays its content: the beats it starts and ends on.
+            let times: Vec<(f64, f64)> = {
+                let repeat = clip.repeat();
+                let mut times = Vec::new();
+                let mut time = 0.0;
+                while time < repeat {
+                    let from = clip.end_after(&tempo, time);
+                    let to = clip.end_after(&tempo, (time + 1.0).min(repeat));
+                    if geo.x(from) > geo.lanes.right() {
+                        break;
+                    }
+                    if geo.x(to) >= geo.lanes.left() {
+                        times.push((from, to));
+                    }
+                    time += 1.0;
+                }
+                times
+            };
+            let full_px = (geo.x(clip.content_end(&tempo)) - geo.x(clip.start)).max(1.0);
             match &clip.kind {
                 ClipKind::Audio(a) => {
-                    // Seconds across the clip's width; a tempo change inside it evens out.
-                    let px = (geo.x(clip.end(&tempo)) - geo.x(clip.start)).max(1.0);
-                    let secs_per_px = a.length / px as f64;
+                    // Seconds across the content's width; a tempo change inside it evens out.
+                    let secs_per_px = a.length / full_px as f64;
                     // Fades are in seconds on the timeline, which a stretch makes longer or shorter.
-                    let fade_per_px = a.duration(p.bpm_at(clip.start)) / px as f64;
-                    if let Some(source) = p.sources.get(&a.source) {
-                        let peaks = app.peaks.get(source.id, &source.data);
-                        waveform::draw(
-                            &content_painter,
-                            peaks,
-                            content,
-                            geo.lanes,
-                            a.offset,
-                            secs_per_px,
-                            db_to_gain(a.gain_db),
-                            ink,
-                        );
-                    }
+                    let fade_per_px = a.duration(p.bpm_at(clip.start)) / full_px as f64;
                     let (cross_in, cross_out) = audio3ditor_dsp::crossfades(p, track, index);
                     let fade = Stroke::new(1.0_f32, theme::TEXT.gamma_multiply(0.7));
-                    let fade_in = a.fade_in.max(cross_in);
-                    if fade_in > 0.0 {
-                        let w = (fade_in / fade_per_px) as f32;
-                        let line = fade_line(content, r.left(), w, a.fade_curve, true);
-                        content_painter.add(egui::Shape::line(line, fade));
-                    }
-                    let fade_out = a.fade_out.max(cross_out);
-                    if fade_out > 0.0 {
-                        let w = (fade_out / fade_per_px) as f32;
-                        let line = fade_line(content, r.right() - w, w, a.fade_curve, false);
-                        content_painter.add(egui::Shape::line(line, fade));
+                    for (n, &(from, to)) in times.iter().enumerate() {
+                        let (left, right) = (geo.x(from), geo.x(to));
+                        let part =
+                            Rect::from_min_max(pos2(left, content.top()), pos2(right, content.bottom()));
+                        let part_painter = content_painter.with_clip_rect(part.intersect(geo.lanes));
+                        if let Some(source) = p.sources.get(&a.source) {
+                            let peaks = app.peaks.get(source.id, &source.data);
+                            waveform::draw(
+                                &part_painter,
+                                peaks,
+                                part,
+                                geo.lanes,
+                                a.offset,
+                                secs_per_px,
+                                db_to_gain(a.gain_db),
+                                ink,
+                            );
+                        }
+                        let first = left <= r.left() + 0.5;
+                        let last = n + 1 == times.len() && right >= r.right() - 0.5;
+                        let fade_in = if first { a.fade_in.max(cross_in) } else { a.fade_in };
+                        if fade_in > 0.0 {
+                            let w = (fade_in / fade_per_px) as f32;
+                            let line = fade_line(content, left, w, a.fade_curve, true);
+                            part_painter.add(egui::Shape::line(line, fade));
+                        }
+                        let fade_out = if last {
+                            a.fade_out.max(cross_out)
+                        } else {
+                            a.fade_out
+                        };
+                        if fade_out > 0.0 {
+                            let w = (fade_out / fade_per_px) as f32;
+                            let line = fade_line(content, right - w, w, a.fade_curve, false);
+                            part_painter.add(egui::Shape::line(line, fade));
+                        }
                     }
                 }
                 ClipKind::Midi(m) => {
@@ -1025,17 +1090,44 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
                     };
                     let rows = (hi - lo) as f32 + 1.0;
                     let row_h = (content.height() / rows).clamp(1.5, 8.0);
-                    for n in &m.notes {
-                        if n.start >= m.length {
-                            continue;
+                    for &(from, to) in &times {
+                        let cut = (to - from).min(m.length);
+                        for n in &m.notes {
+                            if n.start >= cut {
+                                continue;
+                            }
+                            let y =
+                                content.bottom() - ((n.pitch - lo) as f32 + 1.0) * content.height() / rows;
+                            let x0 = geo.x(from + n.start);
+                            let x1 = geo.x(from + n.end().min(cut));
+                            let nr = Rect::from_min_size(pos2(x0, y), vec2((x1 - x0).max(2.0), row_h));
+                            content_painter.rect_filled(nr, CornerRadius::same(1), ink);
                         }
-                        let y = content.bottom() - ((n.pitch - lo) as f32 + 1.0) * content.height() / rows;
-                        let x0 = geo.x(clip.start + n.start);
-                        let x1 = geo.x(clip.start + n.end().min(m.length));
-                        let nr = Rect::from_min_size(pos2(x0, y), vec2((x1 - x0).max(2.0), row_h));
-                        content_painter.rect_filled(nr, CornerRadius::same(1), ink);
                     }
                 }
+            }
+            // Where each time through the content starts again, and the loop handle.
+            for left in times
+                .iter()
+                .map(|&(from, _)| geo.x(from))
+                .filter(|&x| x > r.left() + 0.5)
+            {
+                painter.line_segment(
+                    [pos2(left, content.top()), pos2(left, content.bottom())],
+                    Stroke::new(1.0_f32, Color32::from_black_alpha(140)),
+                );
+            }
+            if r.width() > EDGE * 3.0 {
+                let tip = pos2(r.right() - 2.0, head.top() + 2.0);
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        tip,
+                        tip + vec2(0.0, CLIP_HEADER - 5.0),
+                        tip - vec2(CLIP_HEADER - 7.0, 0.0),
+                    ],
+                    Color32::from_black_alpha(if clip.repeat() > 1.0 { 200 } else { 90 }),
+                    Stroke::NONE,
+                ));
             }
             let outline = if selected {
                 Stroke::new(1.5_f32, theme::TEXT)
@@ -1521,12 +1613,21 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     }
 }
 
-/// A clip's name, with how an audio clip is stretched or shifted in pitch.
+/// A clip's name, with how many times it repeats and how an audio clip is stretched or shifted
+/// in pitch.
 fn clip_label(p: &audio3ditor_types::Project, clip: &audio3ditor_types::Clip) -> String {
-    let ClipKind::Audio(a) = &clip.kind else {
-        return clip.name.clone();
-    };
     let mut label = clip.name.clone();
+    let repeat = clip.repeat();
+    if repeat > 1.0 {
+        let times = format!("{repeat:.2}");
+        label.push_str(&format!(
+            " · ⟲{}",
+            times.trim_end_matches('0').trim_end_matches('.')
+        ));
+    }
+    let ClipKind::Audio(a) = &clip.kind else {
+        return label;
+    };
     let stretch = a.stretch_at(p.bpm_at(clip.start));
     if let Some(source) = a.source_bpm {
         label.push_str(&format!(" · ♩{source:.0}"));
