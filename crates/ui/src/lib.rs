@@ -9,6 +9,7 @@ mod devices;
 mod editor;
 mod eq;
 mod export;
+mod history;
 mod licenses;
 mod mixer;
 mod plugins;
@@ -204,6 +205,8 @@ pub struct App {
     pending: Option<Pending>,
     pub(crate) autosave: recovery::Autosaver,
     pub(crate) analyzer: analyzer::Analyzer,
+    /// Whether the undo history window is open.
+    pub(crate) show_history: bool,
     /// Recently opened or saved projects, newest first.
     recent: Vec<PathBuf>,
     allow_close: bool,
@@ -307,6 +310,7 @@ impl App {
             pending: None,
             autosave: recovery::Autosaver::new(),
             analyzer: Default::default(),
+            show_history: false,
             recent: recovery::load_recent(cc.storage),
             allow_close: false,
             title: String::new(),
@@ -1159,6 +1163,13 @@ impl App {
         }
     }
 
+    /// Undoes or redoes until `done` steps of the history are done.
+    pub(crate) fn go_to_step(&mut self, done: usize) {
+        if self.session.go_to(done) {
+            self.after_history();
+        }
+    }
+
     fn after_history(&mut self) {
         let p = &self.session.project;
         self.selection.retain(|&c| p.clip(c).is_some());
@@ -1976,6 +1987,7 @@ impl App {
                     ui.close_menu();
                 }
                 ui.checkbox(&mut self.view.follow, tr("Follow Playhead"));
+                ui.checkbox(&mut self.show_history, tr("Undo History"));
                 ui.checkbox(&mut self.analyzer.open, tr("Spectrum Analyzer"))
                     .on_hover_text(tr("The master's spectrum, with the selected track's over it"));
                 ui.checkbox(&mut self.snap_to_edges, tr("Snap to Clip Edges"))
@@ -2068,6 +2080,7 @@ impl App {
         export::window(self, ctx);
         devices::window(self, ctx);
         analyzer::window(self, ctx);
+        history::window(self, ctx);
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
