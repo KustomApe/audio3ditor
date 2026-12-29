@@ -1,6 +1,7 @@
 //! The parametric EQ's editor: its frequency response drawn as a curve with a handle per band, and
 //! a row of controls per band.
 
+use crate::i18n::tr;
 use audio3ditor_dsp::effects::eq_response_db;
 use audio3ditor_types::{BandShape, EqBand};
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -147,16 +148,16 @@ fn curve(ui: &mut Ui, bands: &mut Vec<EqBand>) {
             band.q = (band.q * (scroll * 0.01).exp()).clamp(0.1, 18.0);
         }
         let b = bands[i];
-        response.clone().on_hover_text(format!(
-            "{} · {:.0} Hz{} · Q {:.2}\nScroll to change the Q",
-            b.shape.label(),
-            b.hz,
-            if b.has_gain() {
+        response.clone().on_hover_text(trf!(
+            "{label} · {hz} Hz{gain} · Q {q}\nScroll to change the Q",
+            label = b.shape.label(),
+            hz = format!("{:.0}", b.hz),
+            gain = if b.has_gain() {
                 format!(" · {:+.1} dB", b.gain_db)
             } else {
                 String::new()
             },
-            b.q
+            q = format!("{:.2}", b.q)
         ));
     } else if response.double_clicked() && bands.len() < EqBand::MAX {
         if let Some(p) = pointer {
@@ -194,9 +195,11 @@ pub fn editor(ui: &mut Ui, bands: &mut Vec<EqBand>) {
     ui.vertical(|ui| {
         curve(ui, bands);
         ui.label(
-            egui::RichText::new("Drag a point to move it, scroll over it for Q, double-click to add a band")
-                .small()
-                .color(theme::TEXT_DIM),
+            egui::RichText::new(tr(
+                "Drag a point to move it, scroll over it for Q, double-click to add a band",
+            ))
+            .small()
+            .color(theme::TEXT_DIM),
         );
         let mut remove = None;
         for (i, band) in bands.iter_mut().enumerate() {
@@ -240,7 +243,11 @@ pub fn editor(ui: &mut Ui, bands: &mut Vec<EqBand>) {
                     );
                 }
                 widgets::knob(ui, &mut band.q, 0.1..=18.0, 0.707, "Q", |v| format!("{v:.2}"));
-                if ui.small_button("×").on_hover_text("Remove the band").clicked() {
+                if ui
+                    .small_button("×")
+                    .on_hover_text(tr("Remove the band"))
+                    .clicked()
+                {
                     remove = Some(i);
                 }
             });
@@ -248,7 +255,7 @@ pub fn editor(ui: &mut Ui, bands: &mut Vec<EqBand>) {
         if let Some(i) = remove {
             bands.remove(i);
         }
-        if bands.len() < EqBand::MAX && ui.button("＋ Band").clicked() {
+        if bands.len() < EqBand::MAX && ui.button(tr("＋ Band")).clicked() {
             bands.push(EqBand::new(BandShape::Bell, 1000.0));
         }
     });

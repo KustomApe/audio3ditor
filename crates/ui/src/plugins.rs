@@ -1,6 +1,7 @@
 //! Instrument plugins in the window: the Plugins menu, the plugin manager, the instrument picker and
 //! the drum kit and guitar panels.
 
+use crate::i18n::tr;
 use std::path::{Path, PathBuf};
 
 use audio3ditor_core::plugins::{self, Installed, PACKAGE_EXTENSION};
@@ -56,8 +57,8 @@ pub fn is_package(path: &Path) -> bool {
 impl App {
     pub(crate) fn install_plugin_dialog(&mut self) {
         if let Some(files) = rfd::FileDialog::new()
-            .set_title("Install plugin")
-            .add_filter("Audio3ditor plugin", &[PACKAGE_EXTENSION])
+            .set_title(tr("Install plugin"))
+            .add_filter(tr("Audio3ditor plugin"), &[PACKAGE_EXTENSION])
             .pick_files()
         {
             self.install_plugins(&files);
@@ -67,7 +68,7 @@ impl App {
     /// Installs downloaded plugin packages.
     pub(crate) fn install_plugins(&mut self, files: &[PathBuf]) {
         let Some(dir) = self.plugins.dir.clone() else {
-            self.status = "Couldn't find the plugins folder".into();
+            self.status = tr("Couldn't find the plugins folder").into();
             return;
         };
         let mut names = Vec::new();
@@ -75,7 +76,11 @@ impl App {
             match plugins::install(file, &dir) {
                 Ok(p) => names.push(format!("{} {}", p.manifest.name, p.manifest.version)),
                 Err(e) => {
-                    self.status = format!("Couldn't install {}: {e:#}", file.display());
+                    self.status = trf!(
+                        "Couldn't install {display}: {e}",
+                        display = file.display(),
+                        e = format!("{:#}", e)
+                    );
                     self.plugins.refresh();
                     return;
                 }
@@ -83,7 +88,7 @@ impl App {
         }
         self.plugins.refresh();
         self.plugins.window = true;
-        self.status = format!("Installed {}", names.join(", "));
+        self.status = trf!("Installed {join}", join = names.join(", "));
     }
 
     /// Puts installed plugin `id` on `track`, or the built-in synth when `id` is `None`.
@@ -97,7 +102,11 @@ impl App {
                 match plugins::instantiate(installed) {
                     Ok(p) => Some(p),
                     Err(e) => {
-                        self.status = format!("Couldn't load {}: {e:#}", installed.manifest.name);
+                        self.status = trf!(
+                            "Couldn't load {name}: {e}",
+                            name = installed.manifest.name,
+                            e = format!("{:#}", e)
+                        );
                         return;
                     }
                 }
@@ -116,7 +125,13 @@ impl App {
                 self.selected_track = Some(track);
                 self.selection.clear();
             }
-            Err(e) => self.status = format!("Couldn't load {}: {e:#}", installed.manifest.name),
+            Err(e) => {
+                self.status = trf!(
+                    "Couldn't load {name}: {e}",
+                    name = installed.manifest.name,
+                    e = format!("{:#}", e)
+                )
+            }
         }
     }
 
@@ -131,18 +146,18 @@ impl App {
 }
 
 pub fn menu(app: &mut App, ui: &mut Ui) {
-    ui.menu_button("Plugins", |ui| {
-        if ui.button("Install Plugin…").clicked() {
+    ui.menu_button(tr("Plugins"), |ui| {
+        if ui.button(tr("Install Plugin…")).clicked() {
             ui.close_menu();
             app.install_plugin_dialog();
         }
-        if ui.button("Browse Plugins…").clicked() {
+        if ui.button(tr("Browse Plugins…")).clicked() {
             app.plugins.refresh();
             app.plugins.window = true;
             app.plugins.tab = Tab::Browse;
             ui.close_menu();
         }
-        if ui.button("Plugin Manager").clicked() {
+        if ui.button(tr("Plugin Manager")).clicked() {
             app.plugins.refresh();
             app.plugins.window = true;
             app.plugins.tab = Tab::Installed;
@@ -150,11 +165,15 @@ pub fn menu(app: &mut App, ui: &mut Ui) {
         }
         ui.separator();
         if app.plugins.installed.is_empty() {
-            ui.label(RichText::new("No plugins installed").color(theme::TEXT_DIM));
+            ui.label(RichText::new(tr("No plugins installed")).color(theme::TEXT_DIM));
         }
         let mut chosen = None;
         for p in &app.plugins.installed {
-            let label = format!("New {} Track: {}", p.manifest.engine.label(), p.manifest.name);
+            let label = trf!(
+                "New {label} Track: {name}",
+                label = p.manifest.engine.label(),
+                name = p.manifest.name
+            );
             if ui.button(label).clicked() {
                 chosen = Some(p.manifest.id.clone());
                 ui.close_menu();
@@ -185,14 +204,16 @@ pub fn manager(app: &mut App, ctx: &Context) {
     let target_name = target
         .and_then(|id| app.session.project.track(id))
         .map(|t| t.name.clone());
-    egui::Window::new("Plugins")
+    egui::Window::new(tr("Plugins"))
+        // The same window whatever the language.
+        .id(egui::Id::new("Plugins window"))
         .open(&mut open)
         .default_width(460.0)
         .default_height(380.0)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut app.plugins.tab, Tab::Installed, "Installed");
-                ui.selectable_value(&mut app.plugins.tab, Tab::Browse, "Browse");
+                ui.selectable_value(&mut app.plugins.tab, Tab::Installed, tr("Installed"));
+                ui.selectable_value(&mut app.plugins.tab, Tab::Browse, tr("Browse"));
             });
             ui.separator();
             if app.plugins.tab == Tab::Browse {
@@ -204,16 +225,16 @@ pub fn manager(app: &mut App, ctx: &Context) {
                  file here or drop it on the window.",
             );
             ui.horizontal(|ui| {
-                if ui.button("Install Plugin…").clicked() {
+                if ui.button(tr("Install Plugin…")).clicked() {
                     action = Some(Action::Install);
                 }
-                if ui.button("Show Plugins Folder").clicked() {
+                if ui.button(tr("Show Plugins Folder")).clicked() {
                     action = Some(Action::Reveal);
                 }
             });
             ui.separator();
             if app.plugins.installed.is_empty() {
-                ui.label(RichText::new("No plugins installed yet.").color(theme::TEXT_DIM));
+                ui.label(RichText::new(tr("No plugins installed yet.")).color(theme::TEXT_DIM));
             }
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for p in &app.plugins.installed {
@@ -227,22 +248,25 @@ pub fn manager(app: &mut App, ctx: &Context) {
                                     .color(theme::TEXT_DIM),
                             );
                             if !m.author.is_empty() {
-                                ui.label(RichText::new(format!("by {}", m.author)).color(theme::TEXT_DIM));
+                                ui.label(
+                                    RichText::new(trf!("by {author}", author = m.author))
+                                        .color(theme::TEXT_DIM),
+                                );
                             }
                         });
                         if !m.description.is_empty() {
                             ui.label(&m.description);
                         }
                         ui.horizontal(|ui| {
-                            if ui.button("New Track").clicked() {
+                            if ui.button(tr("New Track")).clicked() {
                                 action = Some(Action::NewTrack(m.id.clone()));
                             }
                             if let (Some(track), Some(name)) = (target, &target_name) {
-                                if ui.button(format!("Use on {name}")).clicked() {
+                                if ui.button(trf!("Use on {name}", name = name)).clicked() {
                                     action = Some(Action::UseOnTrack(track, m.id.clone()));
                                 }
                             }
-                            if ui.button("Remove").clicked() {
+                            if ui.button(tr("Remove")).clicked() {
                                 action = Some(Action::Remove(m.id.clone()));
                             }
                         });
@@ -258,8 +282,8 @@ pub fn manager(app: &mut App, ctx: &Context) {
             if let Some(dir) = &app.plugins.dir {
                 app.status = match plugins::uninstall(dir, &id) {
                     // Tracks keep their copy of the settings, so they go on playing.
-                    Ok(()) => "Removed the plugin; tracks using it keep their settings".into(),
-                    Err(e) => format!("Couldn't remove the plugin: {e:#}"),
+                    Ok(()) => tr("Removed the plugin; tracks using it keep their settings").into(),
+                    Err(e) => trf!("Couldn't remove the plugin: {e}", e = format!("{:#}", e)),
                 };
             }
             app.plugins.refresh();
@@ -279,22 +303,27 @@ pub fn manager(app: &mut App, ctx: &Context) {
 pub fn instrument_panel(app: &mut App, ui: &mut Ui, track_index: usize) {
     let track = &app.session.project.tracks[track_index];
     if track.frozen.is_some() {
-        ui.label("❄ The track is frozen. Unfreeze it (Track ▸ Unfreeze) to change its instrument.");
+        ui.label(tr(
+            "❄ The track is frozen. Unfreeze it (Track ▸ Unfreeze) to change its instrument.",
+        ));
         return;
     }
     let track_id = track.id;
     let current = track.plugin.as_ref().map(|p| (p.id.clone(), p.name.clone()));
     let mut choice: Option<Option<String>> = None;
     ui.horizontal(|ui| {
-        ui.label("Instrument");
+        ui.label(tr("Instrument"));
         let text = current
             .as_ref()
-            .map_or("Built-in Synth", |(_, name)| name.as_str());
+            .map_or(tr("Built-in Synth"), |(_, name)| name.as_str());
         egui::ComboBox::from_id_salt(("instrument", track_id))
             .selected_text(text)
             .width(170.0)
             .show_ui(ui, |ui| {
-                if ui.selectable_label(current.is_none(), "Built-in Synth").clicked() {
+                if ui
+                    .selectable_label(current.is_none(), tr("Built-in Synth"))
+                    .clicked()
+                {
                     choice = Some(None);
                 }
                 for p in &app.plugins.installed {
@@ -305,15 +334,15 @@ pub fn instrument_panel(app: &mut App, ui: &mut Ui, track_index: usize) {
                     }
                 }
                 ui.separator();
-                if ui.button("Manage Plugins…").clicked() {
+                if ui.button(tr("Manage Plugins…")).clicked() {
                     app.plugins.window = true;
                 }
             });
         if let Some((id, _)) = &current {
             if let Some(installed) = app.plugins.find(id) {
                 if ui
-                    .small_button("Reset")
-                    .on_hover_text("Go back to the plugin's own settings")
+                    .small_button(tr("Reset"))
+                    .on_hover_text(tr("Go back to the plugin's own settings"))
                     .clicked()
                 {
                     choice = Some(Some(installed.manifest.id.clone()));
@@ -343,7 +372,7 @@ fn percent(v: f32) -> String {
 
 fn guitar_panel(ui: &mut Ui, g: &mut Guitar) {
     let d = Guitar::default();
-    ui.label(RichText::new("String").color(theme::TEXT_DIM).small());
+    ui.label(RichText::new(tr("String")).color(theme::TEXT_DIM).small());
     ui.horizontal_wrapped(|ui| {
         widgets::knob(
             ui,
@@ -370,7 +399,7 @@ fn guitar_panel(ui: &mut Ui, g: &mut Guitar) {
             format!("{:.0} ms", v * 1000.0)
         });
     });
-    ui.label(RichText::new("Amp").color(theme::TEXT_DIM).small());
+    ui.label(RichText::new(tr("Amp")).color(theme::TEXT_DIM).small());
     ui.horizontal_wrapped(|ui| {
         widgets::knob(ui, &mut g.drive, 1.0..=60.0, d.drive, "Drive", |v| {
             if v <= 1.0 {
@@ -394,7 +423,7 @@ fn guitar_panel(ui: &mut Ui, g: &mut Guitar) {
 
 fn drum_panel(ui: &mut Ui, kit: &mut DrumKit) {
     ui.horizontal(|ui| {
-        ui.label("Kit level");
+        ui.label(tr("Kit level"));
         ui.add(
             egui::Slider::new(&mut kit.gain_db, -24.0..=12.0)
                 .suffix(" dB")
@@ -428,7 +457,7 @@ fn drum_panel(ui: &mut Ui, kit: &mut DrumKit) {
                     );
                     if let DrumSound::Sample(s) = &pad.sound {
                         if s.data.frames() == 0 {
-                            ui.label(RichText::new("sample missing").color(theme::MUTE).small());
+                            ui.label(RichText::new(tr("sample missing")).color(theme::MUTE).small());
                         }
                     }
                     ui.end_row();

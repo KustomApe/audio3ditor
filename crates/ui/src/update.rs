@@ -1,6 +1,7 @@
 //! Checking for a newer release in the background, on launch at most once a day and from the Help
 //! menu.
 
+use crate::i18n::tr;
 use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -86,14 +87,15 @@ pub fn poll(app: &mut App, ctx: &Context) {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
             return;
         }
-        Err(mpsc::TryRecvError::Disconnected) => Err("the check stopped".into()),
+        Err(mpsc::TryRecvError::Disconnected) => Err(tr("the check stopped").into()),
     };
     app.updater.pending = None;
     match result {
         Ok(Some(release)) => {
-            app.status = format!(
-                "{APP_NAME} {} is available: Help ▸ Download {}",
-                release.version, release.version
+            app.status = trf!(
+                "{app} {version} is available: Help ▸ Download {version}",
+                app = APP_NAME,
+                version = release.version
             );
             app.updater.available = Some(release);
             app.updater.last_check = now();
@@ -102,11 +104,15 @@ pub fn poll(app: &mut App, ctx: &Context) {
             app.updater.available = None;
             app.updater.last_check = now();
             if asked {
-                app.status = format!("{APP_NAME} {} is the latest version", env!("CARGO_PKG_VERSION"));
+                app.status = trf!(
+                    "{app} {version} is the latest version",
+                    app = APP_NAME,
+                    version = env!("CARGO_PKG_VERSION")
+                );
             }
         }
         // Offline or the site is down: say so only when asked, and try again next launch.
-        Err(e) if asked => app.status = format!("Couldn't check for updates: {e}"),
+        Err(e) if asked => app.status = trf!("Couldn't check for updates: {e}", e = e),
         Err(_) => {}
     }
 }
@@ -115,10 +121,14 @@ pub fn poll(app: &mut App, ctx: &Context) {
 pub fn menu(app: &mut App, ui: &mut egui::Ui) {
     if let Some(release) = &app.updater.available {
         if ui
-            .button(format!("Download {APP_NAME} {}…", release.version))
-            .on_hover_text(
+            .button(trf!(
+                "Download {app} {version}…",
+                app = APP_NAME,
+                version = release.version
+            ))
+            .on_hover_text(tr(
                 "Opens the release page. Installed with Homebrew? Run: brew upgrade --cask audio3ditor",
-            )
+            ))
             .clicked()
         {
             ui.ctx().open_url(egui::OpenUrl::new_tab(update::RELEASES_URL));
@@ -126,9 +136,9 @@ pub fn menu(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     let label = if app.updater.checking() {
-        "Checking for Updates…"
+        tr("Checking for Updates…")
     } else {
-        "Check for Updates…"
+        tr("Check for Updates…")
     };
     if ui
         .add_enabled(!app.updater.checking(), egui::Button::new(label))
@@ -137,5 +147,5 @@ pub fn menu(app: &mut App, ui: &mut egui::Ui) {
         app.updater.start(true);
         ui.close_menu();
     }
-    ui.checkbox(&mut app.updater.auto, "Check for Updates Automatically");
+    ui.checkbox(&mut app.updater.auto, tr("Check for Updates Automatically"));
 }

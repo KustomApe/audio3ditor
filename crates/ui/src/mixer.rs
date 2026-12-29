@@ -1,6 +1,7 @@
 //! Channel strips: volume, pan, mute/solo, meters, insert effects and sends; effect-return buses;
 //! and the master bus with its loudness meter and mastering presets.
 
+use crate::i18n::{tr, translate};
 use audio3ditor_core::edit;
 use audio3ditor_core::mixing::{self, BusPreset, DEFAULT_SEND_DB, MasteringPreset};
 use audio3ditor_dsp::LoudnessReading;
@@ -110,34 +111,34 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                 &mut track.mute,
                                 RichText::new("M").color(if on { theme::MUTE } else { theme::TEXT }),
                             )
-                            .on_hover_text("Mute");
+                            .on_hover_text(tr("Mute"));
                             let on = track.solo;
                             ui.toggle_value(
                                 &mut track.solo,
                                 RichText::new("S").color(if on { theme::SOLO } else { theme::TEXT }),
                             )
-                            .on_hover_text("Solo");
+                            .on_hover_text(tr("Solo"));
                             let on = track.armed;
                             ui.toggle_value(
                                 &mut track.armed,
                                 RichText::new("R").color(if on { theme::RECORD } else { theme::TEXT }),
                             )
-                            .on_hover_text("Arm for recording");
+                            .on_hover_text(tr("Arm for recording"));
                             if track.kind == TrackKind::Audio {
                                 let on = track.monitor;
                                 ui.toggle_value(
                                     &mut track.monitor,
                                     RichText::new("I").color(if on { theme::ACCENT } else { theme::TEXT }),
                                 )
-                                .on_hover_text(
+                                .on_hover_text(tr(
                                     "Monitor the input: hear it through the track while it is armed",
-                                );
+                                ));
                             }
                         });
                         ui.separator();
                         if track.frozen.is_some() {
-                            ui.label(RichText::new("❄ Frozen").small().color(theme::ACCENT))
-                                .on_hover_text("Unfreeze the track to change its effects");
+                            ui.label(RichText::new(tr("❄ Frozen")).small().color(theme::ACCENT))
+                                .on_hover_text(tr("Unfreeze the track to change its effects"));
                         } else {
                             let automated = automated_effects(&*track);
                             let edit = effects(ui, &mut track.effects, ("track", id), &keys, &automated);
@@ -161,11 +162,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         ui.horizontal(|ui| {
                             dot(ui, theme::track_color(bus.color));
                             ui.add(egui::TextEdit::singleline(&mut bus.name).desired_width(96.0))
-                                .on_hover_text("Bus name");
+                                .on_hover_text(tr("Bus name"));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui
                                     .small_button("×")
-                                    .on_hover_text("Delete the bus and the sends to it")
+                                    .on_hover_text(tr("Delete the bus and the sends to it"))
                                     .clicked()
                                 {
                                     action = Some(Action::RemoveBus(id));
@@ -180,7 +181,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                 &mut bus.mute,
                                 RichText::new("M").color(if on { theme::MUTE } else { theme::TEXT }),
                             )
-                            .on_hover_text("Mute");
+                            .on_hover_text(tr("Mute"));
                             if let Some((param, on)) = automation::menu(ui, &*bus) {
                                 action = Some(Action::ShowLane(Strip::Bus(id), param, on));
                             }
@@ -192,7 +193,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     });
                 }
                 ui.vertical(|ui| {
-                    ui.menu_button("＋ Bus", |ui| {
+                    ui.menu_button(tr("＋ Bus"), |ui| {
                         for preset in BusPreset::ALL {
                             if ui.button(preset.label()).clicked() {
                                 action = Some(Action::AddBus(preset));
@@ -201,16 +202,16 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         }
                     })
                     .response
-                    .on_hover_text("Add an effect return that tracks can send to");
+                    .on_hover_text(tr("Add an effect return that tracks can send to"));
                 });
                 let master = app.master_meter;
                 let loudness = app.loudness;
                 let m = &mut app.session.project.master;
                 strip(ui, false, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Master").strong());
+                        ui.label(RichText::new(tr("Master")).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.menu_button("Mastering", |ui| {
+                            ui.menu_button(tr("Mastering"), |ui| {
                                 for preset in MasteringPreset::ALL {
                                     if ui
                                         .button(preset.label())
@@ -223,7 +224,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                 }
                             })
                             .response
-                            .on_hover_text("Replace the master effects with a mastering chain");
+                            .on_hover_text(tr("Replace the master effects with a mastering chain"));
                         });
                     });
                     let mut pan = 0.0;
@@ -287,29 +288,29 @@ fn loudness_panel(ui: &mut Ui, r: LoudnessReading) {
             };
             row(
                 ui,
-                "Momentary",
-                "Loudness over the last 400 ms",
+                tr("Momentary"),
+                tr("Loudness over the last 400 ms"),
                 format!("{} LUFS", fmt_lufs(r.momentary)),
                 theme::TEXT,
             );
             row(
                 ui,
-                "Short-term",
-                "Loudness over the last 3 s",
+                tr("Short-term"),
+                tr("Loudness over the last 3 s"),
                 format!("{} LUFS", fmt_lufs(r.short_term)),
                 theme::TEXT,
             );
             row(
                 ui,
-                "Integrated",
-                "Gated loudness since playback started (EBU R128)",
+                tr("Integrated"),
+                tr("Gated loudness since playback started (EBU R128)"),
                 format!("{} LUFS", fmt_lufs(r.integrated)),
                 theme::ACCENT,
             );
             row(
                 ui,
                 "Peak",
-                "Highest sample since playback started; keep it under −1 dB for streaming",
+                tr("Highest sample since playback started; keep it under −1 dB for streaming"),
                 format!("{} dB", fmt_lufs(r.peak_db)),
                 if r.peak_db > -1.0 {
                     theme::METER_HIGH
@@ -322,7 +323,7 @@ fn loudness_panel(ui: &mut Ui, r: LoudnessReading) {
 
 /// The track's sends, one knob per bus. Returns a bus picked from the add menu.
 fn sends(ui: &mut Ui, list: &mut Vec<TrackSend>, buses: &[(Id, String)]) -> Option<Id> {
-    ui.label(RichText::new("Sends").small().color(theme::TEXT_DIM));
+    ui.label(RichText::new(tr("Sends")).small().color(theme::TEXT_DIM));
     let mut remove = None;
     ui.horizontal_wrapped(|ui| {
         for (i, send) in list.iter_mut().enumerate() {
@@ -334,9 +335,13 @@ fn sends(ui: &mut Ui, list: &mut Vec<TrackSend>, buses: &[(Id, String)]) -> Opti
                     format!("{v:+.1} dB")
                 });
                 ui.horizontal(|ui| {
-                    ui.toggle_value(&mut send.pre_fader, RichText::new("Pre").small())
-                        .on_hover_text("Pre-fader: the track's volume and pan don't change the send");
-                    if ui.small_button("×").on_hover_text("Remove the send").clicked() {
+                    ui.toggle_value(&mut send.pre_fader, RichText::new(tr("Pre")).small())
+                        .on_hover_text(tr("Pre-fader: the track's volume and pan don't change the send"));
+                    if ui
+                        .small_button("×")
+                        .on_hover_text(tr("Remove the send"))
+                        .clicked()
+                    {
                         remove = Some(i);
                     }
                 });
@@ -352,7 +357,7 @@ fn sends(ui: &mut Ui, list: &mut Vec<TrackSend>, buses: &[(Id, String)]) -> Opti
         .filter(|(id, _)| !list.iter().any(|s| s.bus == *id))
         .collect();
     if !free.is_empty() {
-        ui.menu_button("＋ Send", |ui| {
+        ui.menu_button(tr("＋ Send"), |ui| {
             for (id, name) in free {
                 if ui.button(name).clicked() {
                     add = Some(*id);
@@ -402,15 +407,15 @@ fn fader(ui: &mut Ui, volume_db: &mut f32, pan: &mut f32, meter: [f32; 2], autom
                 .show_value(false);
             ui.spacing_mut().slider_width = 110.0;
             ui.add(slider)
-                .on_hover_text("Volume · double-click the knob for 0 dB")
-                .on_disabled_hover_text("The volume follows its automation");
+                .on_hover_text(tr("Volume · double-click the knob for 0 dB"))
+                .on_disabled_hover_text(tr("The volume follows its automation"));
         });
         widgets::meter(ui, vec2(14.0, 110.0), meter);
         ui.vertical(|ui| {
             let auto = if automated[0].is_some() { "A " } else { "" };
             ui.label(RichText::new(format!("{auto}{volume_db:.1} dB")).small());
             if ui
-                .add_enabled(automated[0].is_none(), egui::Button::new("Reset").small())
+                .add_enabled(automated[0].is_none(), egui::Button::new(tr("Reset")).small())
                 .clicked()
             {
                 *volume_db = 0.0;
@@ -428,7 +433,7 @@ fn fader(ui: &mut Ui, volume_db: &mut f32, pan: &mut f32, meter: [f32; 2], autom
                 });
             })
             .response
-            .on_disabled_hover_text("The pan follows its automation");
+            .on_disabled_hover_text(tr("The pan follows its automation"));
         });
     });
 }
@@ -456,7 +461,7 @@ fn effects(
         let id = ui.make_persistent_id((salt, i, fx.kind.name()));
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
             .show_header(ui, |ui| {
-                ui.checkbox(&mut fx.enabled, "").on_hover_text("Bypass");
+                ui.checkbox(&mut fx.enabled, "").on_hover_text(tr("Bypass"));
                 let text = RichText::new(fx.kind.name()).color(if fx.enabled {
                     theme::TEXT
                 } else {
@@ -464,7 +469,7 @@ fn effects(
                 });
                 // The buttons go first so the name gets the space left and is cut, not covered.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("×").on_hover_text("Remove").clicked() {
+                    if ui.small_button("×").on_hover_text(tr("Remove")).clicked() {
                         remove = Some(i);
                     }
                     if i + 1 < count && ui.small_button("↓").clicked() {
@@ -488,7 +493,7 @@ fn effects(
             })
             .body(|ui| params(ui, &mut fx.kind, keys));
     }
-    ui.menu_button("＋ Effect", |ui| {
+    ui.menu_button(tr("＋ Effect"), |ui| {
         for kind in EffectKind::defaults() {
             if ui.button(kind.name()).clicked() {
                 list.push(Effect { enabled: true, kind });
@@ -540,12 +545,12 @@ fn choice<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]
 
 /// Which track a compressor listens to: its own input, or one of `keys`.
 fn sidechain_choice(ui: &mut Ui, sidechain: &mut Option<Id>, keys: &[(Id, String)]) {
-    let mut options: Vec<(Option<Id>, &str)> = vec![(None, "Own input")];
+    let mut options: Vec<(Option<Id>, &str)> = vec![(None, tr("Own input"))];
     options.extend(keys.iter().map(|(id, name)| (Some(*id), name.as_str())));
     ui.vertical(|ui| {
-        ui.label(RichText::new("Sidechain").small().color(theme::TEXT_DIM))
+        ui.label(RichText::new(tr("Sidechain")).small().color(theme::TEXT_DIM))
             .on_hover_text(
-                "The track whose sound drives the compressor, to duck under a kick. A muted track still works.",
+                tr("The track whose sound drives the compressor, to duck under a kick. A muted track still works."),
             );
         choice(ui, sidechain, &options);
     });
@@ -739,12 +744,12 @@ fn params(ui: &mut Ui, kind: &mut EffectKind, keys: &[(Id, String)]) {
                 let shapes = LfoShape::ALL.map(|s| (s, s.label()));
                 choice(ui, shape, &shapes);
                 choice(ui, pan, &[(false, "Tremolo"), (true, "Auto-pan")]);
-                ui.checkbox(sync, "Sync to tempo");
+                ui.checkbox(sync, tr("Sync to tempo"));
             });
             if *sync {
                 ui.vertical(|ui| {
-                    ui.label("Cycle");
-                    choice(ui, beats, &SYNC_BEATS);
+                    ui.label(tr("Cycle"));
+                    choice(ui, beats, &SYNC_BEATS.map(|(b, l)| (b, translate(l))));
                 });
             } else {
                 widgets::knob(ui, rate_hz, 0.1..=20.0, 4.0, "Rate", |v| format!("{v:.2} Hz"));

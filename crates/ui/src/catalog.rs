@@ -1,6 +1,7 @@
 //! The Browse tab of the Plugins window: the download site's catalogue, and plugins downloading in
 //! the background.
 
+use crate::i18n::tr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
@@ -77,7 +78,7 @@ impl Browser {
 /// Starts downloading `entry` into the plugins folder.
 fn start_download(app: &mut App, entry: &Entry) {
     let Some(dir) = app.plugins.dir.clone() else {
-        app.status = "Couldn't find the plugins folder".into();
+        app.status = tr("Couldn't find the plugins folder").into();
         return;
     };
     if app.plugins.browser.downloading(&entry.id).is_some() {
@@ -107,7 +108,7 @@ pub fn poll(app: &mut App, ctx: &Context) {
             Ok(Ok(c)) => b.listing = Listing::Loaded(c),
             Ok(Err(e)) => b.listing = Listing::Failed(e),
             Err(mpsc::TryRecvError::Disconnected) => {
-                b.listing = Listing::Failed("the download stopped".into())
+                b.listing = Listing::Failed(tr("the download stopped").into())
             }
             Err(mpsc::TryRecvError::Empty) => {}
         }
@@ -119,7 +120,7 @@ pub fn poll(app: &mut App, ctx: &Context) {
             false
         }
         Err(mpsc::TryRecvError::Disconnected) => {
-            finished.push(Err("the download stopped".into()));
+            finished.push(Err(tr("the download stopped").into()));
             false
         }
         Err(mpsc::TryRecvError::Empty) => true,
@@ -131,7 +132,11 @@ pub fn poll(app: &mut App, ctx: &Context) {
         app.plugins.refresh();
         for result in finished {
             app.status = match result {
-                Ok(p) => format!("Installed {} {}", p.manifest.name, p.manifest.version),
+                Ok(p) => trf!(
+                    "Installed {name} {version}",
+                    name = p.manifest.name,
+                    version = p.manifest.version
+                ),
                 Err(e) => e,
             };
         }
@@ -144,7 +149,7 @@ pub fn browse(app: &mut App, ui: &mut Ui) {
     let mut refresh =
         matches!(app.plugins.browser.listing, Listing::Idle) && !app.plugins.browser.url.trim().is_empty();
     ui.horizontal(|ui| {
-        ui.label("Catalogue");
+        ui.label(tr("Catalogue"));
         let edit = ui.add(
             egui::TextEdit::singleline(&mut app.plugins.browser.url)
                 .hint_text("https://example.com/plugins/index.json")
@@ -153,7 +158,7 @@ pub fn browse(app: &mut App, ui: &mut Ui) {
         if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             refresh = true;
         }
-        if ui.button("Refresh").clicked() {
+        if ui.button(tr("Refresh")).clicked() {
             refresh = true;
         }
     });
@@ -166,9 +171,9 @@ pub fn browse(app: &mut App, ui: &mut Ui) {
     let catalog = match &b.listing {
         Listing::Idle => {
             ui.label(
-                RichText::new(
+                RichText::new(tr(
                     "Enter the address of your download site's index.json to see the plugins it offers.",
-                )
+                ))
                 .color(theme::TEXT_DIM),
             );
             return;
@@ -176,18 +181,18 @@ pub fn browse(app: &mut App, ui: &mut Ui) {
         Listing::Loading(_) => {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Loading the catalogue…");
+                ui.label(tr("Loading the catalogue…"));
             });
             return;
         }
         Listing::Failed(e) => {
-            ui.label(RichText::new(format!("Couldn't load the catalogue: {e}")).color(theme::RECORD));
+            ui.label(RichText::new(trf!("Couldn't load the catalogue: {e}", e = e)).color(theme::RECORD));
             return;
         }
         Listing::Loaded(c) => c,
     };
     if catalog.plugins.is_empty() {
-        ui.label(RichText::new("The catalogue lists no plugins.").color(theme::TEXT_DIM));
+        ui.label(RichText::new(tr("The catalogue lists no plugins.")).color(theme::TEXT_DIM));
         return;
     }
     let statuses: Vec<Status> = catalog
@@ -202,7 +207,11 @@ pub fn browse(app: &mut App, ui: &mut Ui) {
         .filter(|(e, s)| **s == Status::UpdateAvailable && b.downloading(&e.id).is_none())
         .map(|(e, _)| e)
         .collect();
-    if updates.len() > 1 && ui.button(format!("Update All ({})", updates.len())).clicked() {
+    if updates.len() > 1
+        && ui
+            .button(trf!("Update All ({len})", len = updates.len()))
+            .clicked()
+    {
         install = Some(updates.into_iter().cloned().collect::<Vec<_>>());
     }
     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -216,7 +225,9 @@ pub fn browse(app: &mut App, ui: &mut Ui) {
                             .color(theme::TEXT_DIM),
                     );
                     if !e.author.is_empty() {
-                        ui.label(RichText::new(format!("by {}", e.author)).color(theme::TEXT_DIM));
+                        ui.label(
+                            RichText::new(trf!("by {author}", author = e.author)).color(theme::TEXT_DIM),
+                        );
                     }
                 });
                 if !e.description.is_empty() {
@@ -229,7 +240,7 @@ pub fn browse(app: &mut App, ui: &mut Ui) {
                     }
                     match status {
                         Status::NotInstalled => {
-                            if ui.button("Install").clicked() {
+                            if ui.button(tr("Install")).clicked() {
                                 install = Some(vec![e.clone()]);
                             }
                         }
@@ -240,13 +251,19 @@ pub fn browse(app: &mut App, ui: &mut Ui) {
                                 .iter()
                                 .find(|p| p.manifest.id == e.id)
                                 .map_or("", |p| p.manifest.version.as_str());
-                            if ui.button(format!("Update to {}", e.version)).clicked() {
+                            if ui
+                                .button(trf!("Update to {version}", version = e.version))
+                                .clicked()
+                            {
                                 install = Some(vec![e.clone()]);
                             }
-                            ui.label(RichText::new(format!("{installed} installed")).color(theme::TEXT_DIM));
+                            ui.label(
+                                RichText::new(trf!("{installed} installed", installed = installed))
+                                    .color(theme::TEXT_DIM),
+                            );
                         }
                         Status::Installed => {
-                            ui.label(RichText::new("✓ Installed").color(theme::TEXT_DIM));
+                            ui.label(RichText::new(tr("✓ Installed")).color(theme::TEXT_DIM));
                         }
                     }
                 });

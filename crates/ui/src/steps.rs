@@ -1,6 +1,7 @@
 //! The step sequencer: a drum clip's notes as a grid of pads by steps, for building beats. The
 //! notes stay the clip's notes, so the piano roll shows the same pattern.
 
+use crate::i18n::tr;
 use audio3ditor_core::edit;
 use audio3ditor_types::{ClipKind, Id, note_name};
 use egui::{
@@ -322,17 +323,17 @@ fn toolbar(app: &mut App, ui: &mut Ui, clip_id: Id, length: f64) {
     let mut new_step = step;
     ui.horizontal(|ui| {
         if ui
-            .button("Piano Roll")
-            .on_hover_text("Show this clip's notes on a keyboard")
+            .button(tr("Piano Roll"))
+            .on_hover_text(tr("Show this clip's notes on a keyboard"))
             .clicked()
         {
             app.steps.on = false;
         }
         ui.separator();
-        ui.label("Steps");
+        ui.label(tr("Steps"));
         if ui
             .add(egui::DragValue::new(&mut count).range(1..=1024))
-            .on_hover_text("The clip's length in steps")
+            .on_hover_text(tr("The clip's length in steps"))
             .changed()
         {
             if let Some(ClipKind::Midi(m)) = app.session.project.clip_mut(clip_id).map(|c| &mut c.kind) {
@@ -352,15 +353,15 @@ fn toolbar(app: &mut App, ui: &mut Ui, clip_id: Id, length: f64) {
                 .range(50.0..=75.0)
                 .speed(0.25)
                 .fixed_decimals(0)
-                .prefix("Swing ")
+                .prefix(tr("Swing "))
                 .suffix("%"),
         )
-        .on_hover_text("Delays every second step: 50% is straight, 67% a triplet feel. Moves the clip's notes to their swung steps.");
-        ui.label("Velocity");
+        .on_hover_text(tr("Delays every second step: 50% is straight, 67% a triplet feel. Moves the clip's notes to their swung steps."));
+        ui.label(tr("Velocity"));
         ui.add(egui::DragValue::new(&mut app.steps.velocity).range(1..=127))
-            .on_hover_text("New steps' velocity. Drag a lit step up or down to change its own.");
+            .on_hover_text(tr("New steps' velocity. Drag a lit step up or down to change its own."));
         ui.label(
-            RichText::new("Click or drag to turn steps on and off")
+            RichText::new(tr("Click or drag to turn steps on and off"))
                 .color(theme::TEXT_DIM)
                 .small(),
         );

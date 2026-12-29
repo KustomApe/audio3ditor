@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use audio3ditor_types::gain_to_db;
 use egui::{Color32, CornerRadius, Painter, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
@@ -161,5 +162,5 @@ pub fn knob(
             theme::TEXT,
         );
     }
-    response.on_hover_text("Drag up or down · Shift for fine · double-click to reset")
+    response.on_hover_text(tr("Drag up or down · Shift for fine · double-click to reset"))
 }
