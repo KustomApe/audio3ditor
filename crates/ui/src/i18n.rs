@@ -136,6 +136,12 @@ macro_rules! trf {
 
 /// The Japanese for each English text on screen.
 const JA: &[(&str, &str)] = &[
+    ("Rhythmic (drums, voice)", "リズム向け (ドラム・声)"),
+    ("Tonal (chords, pads)", "和音向け (コード・パッド)"),
+    (
+        "How the clip is stretched and shifted in pitch",
+        "クリップの伸縮とピッチ変更の方式",
+    ),
     ("Detect Tempo", "テンポを検出"),
     (
         "Find the tempo the clip was played at from its beats, follow the song's tempo from it and put its first beat on the nearest bar line",

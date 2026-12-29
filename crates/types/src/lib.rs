@@ -932,6 +932,27 @@ pub struct AudioClip {
     /// Changes of the clip's level through it, in order; none for a steady level.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub envelope: Vec<GainPoint>,
+    /// How the clip is stretched and shifted in pitch, when it is.
+    #[serde(default, skip_serializing_if = "StretchMode::is_default")]
+    pub stretch_mode: StretchMode,
+}
+
+/// How an audio clip is stretched and shifted in pitch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StretchMode {
+    /// In the time domain, keeping attacks sharp: for drums and voices.
+    #[default]
+    Rhythmic,
+    /// In the frequency domain (a phase vocoder), keeping notes steady: for chords and pads.
+    Tonal,
+}
+
+impl StretchMode {
+    pub const ALL: [StretchMode; 2] = [StretchMode::Rhythmic, StretchMode::Tonal];
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// A point of an audio clip's gain envelope: the level `db` at `at` seconds of its source, so it
@@ -1034,6 +1055,7 @@ impl AudioClip {
             source_bpm: None,
             repeat: 1.0,
             envelope: Vec::new(),
+            stretch_mode: StretchMode::Rhythmic,
         }
     }
 
