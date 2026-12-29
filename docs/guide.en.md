@@ -5,7 +5,7 @@ English · [日本語](./guide.md)
 ## The window
 
 - **Top**: the menus, transport (to start, play, stop, record), position (bar.beat.sixteenth and min:sec), BPM, time signature, loop, metronome, snap, zoom, master volume and meter.
-- **Middle**: the timeline. Track headers on the left (name, M = mute, S = solo, R = record arm, volume, meter) and the ruler on top.
+- **Middle**: the timeline. Track headers on the left (name, M = mute, S = solo, R = record arm, I = input monitoring, volume, meter) and the ruler on top.
 - **Bottom**: the Mixer and Editor tabs (switch with Tab).
 
 **Tempo and metronome**: tap the Tap button next to BPM, or the T key, in time with the music, and the tempo follows the gaps between the last eight taps (pause for two seconds to start over). Right-click the Click button to set the metronome's volume and sound (Click, Woodblock or Beep), whether the first beat of each bar is accented, whether it plays only while recording, and the count-in before recording. The settings are saved with the project.
@@ -129,6 +129,8 @@ Files are WAV, AIFF or FLAC, at 16 or 24-bit or 32-bit float (FLAC at 16 or 24-b
 ## Recording
 
 Press R on an audio track to arm it, start recording with ⏺ or the R key, and stop with Space. With no armed track, Audio3ditor records into the selected audio track, or into a new track if none is selected. The first time, macOS asks for permission to use the microphone.
+
+While a track is armed the input device is open, and a meter right of ⏺ shows its level. Press **I** in the track header or the mixer to monitor the input: you hear the microphone or guitar through the track's effects, volume, pan and sends, even when stopped, and the track's meter shows it. Monitoring needs the input and the output at the same sample rate. Listen on headphones rather than speakers, or it feeds back.
 
 A recording goes where the song was when you played it. Audio3ditor lines it up from the output's and the input's timestamps, so the delay of the buffers is made up for. If it still sounds late against the click, set **Recording offset** in Audio Settings to move recordings that many milliseconds earlier.
 

@@ -1035,6 +1035,9 @@ pub struct Track {
     pub mute: bool,
     pub solo: bool,
     pub armed: bool,
+    /// While armed, play the input through the track.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub monitor: bool,
     pub clips: Vec<Clip>,
     pub effects: Vec<Effect>,
     #[serde(default)]
@@ -1997,6 +2000,7 @@ impl Project {
             mute: false,
             solo: false,
             armed: false,
+            monitor: false,
             clips: Vec::new(),
             effects: Vec::new(),
             synth: Synth::default(),
@@ -2007,6 +2011,15 @@ impl Project {
             automation: Vec::new(),
         });
         id
+    }
+
+    /// The track that plays the input: the first armed audio track that monitors it and isn't
+    /// frozen.
+    pub fn monitored_track(&self) -> Option<Id> {
+        self.tracks
+            .iter()
+            .find(|t| t.armed && t.monitor && t.kind == TrackKind::Audio && t.frozen.is_none())
+            .map(|t| t.id)
     }
 
     pub fn bus(&self, id: Id) -> Option<&Bus> {

@@ -124,6 +124,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                     RichText::new("R").color(if on { theme::RECORD } else { theme::TEXT }),
                                 )
                                 .on_hover_text("Arm for recording");
+                                let on = track.monitor;
+                                ui.toggle_value(
+                                    &mut track.monitor,
+                                    RichText::new("I").color(if on { theme::ACCENT } else { theme::TEXT }),
+                                )
+                                .on_hover_text(
+                                    "Monitor the input: hear it through the track while it is armed",
+                                );
                             }
                         });
                         ui.separator();
