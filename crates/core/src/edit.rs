@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use audio3ditor_types::{
     AudioClip, AudioData, AutomationLane, AutomationParam, AutomationPoint, Clip, ClipKind, EffectKind, Id,
-    LoopRegion, MAX_BPM, MIN_BPM, Marker, MidiClip, Note, PluginInstance, Project, Source, Strip, Track,
-    TrackKind, gain_to_db,
+    LoopRegion, MAX_BPM, MIN_BPM, Marker, MidiClip, Note, PluginInstance, Project, Scale, Source, Strip,
+    Track, TrackKind, gain_to_db,
 };
 
 /// The shortest a clip may be trimmed to, in beats.
@@ -88,10 +88,7 @@ pub fn add_midi_clip(
         id,
         name,
         start: start.max(0.0),
-        kind: ClipKind::Midi(MidiClip {
-            length: length.max(MIN_CLIP_BEATS),
-            notes,
-        }),
+        kind: ClipKind::Midi(MidiClip::new(length.max(MIN_CLIP_BEATS), notes)),
     });
     Some(id)
 }
@@ -1134,6 +1131,36 @@ pub fn transpose_notes(project: &mut Project, clip: Id, only: &[usize], semitone
     move_notes(project, clip, only, 0.0, semitones);
 }
 
+/// Moves notes together by `beats` and `degrees` steps of `scale`, each to the note of the
+/// scale that many steps from its own, so they stay in the key. A move that would take a note past
+/// the MIDI range keeps every note at its pitch.
+pub fn move_notes_in_scale(
+    project: &mut Project,
+    clip: Id,
+    only: &[usize],
+    beats: f64,
+    degrees: i32,
+    scale: &Scale,
+) {
+    move_notes(project, clip, only, beats, 0);
+    let Some(m) = midi_mut(project, clip) else { return };
+    let chosen = |i: usize| only.is_empty() || only.contains(&i);
+    let moved: Option<Vec<u8>> = m
+        .notes
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| chosen(*i))
+        .map(|(_, n)| scale.step(n.pitch, degrees))
+        .collect();
+    let Some(moved) = moved else { return };
+    let mut moved = moved.into_iter();
+    for (i, n) in m.notes.iter_mut().enumerate() {
+        if chosen(i) {
+            n.pitch = moved.next().unwrap_or(n.pitch);
+        }
+    }
+}
+
 /// The notes of `clip` that overlap beats `from..to` and lie within pitches `low..=high`, for
 /// selecting with a rectangle.
 pub fn notes_in(project: &Project, clip: Id, (from, to): (f64, f64), (low, high): (u8, u8)) -> Vec<usize> {
@@ -2047,6 +2074,47 @@ mod tests {
         follow_tempo(&mut p, clip, Some(100.0));
         stretch_end(&mut p, clip, 4.0);
         assert_eq!((audio(&p, clip).source_bpm, audio(&p, clip).stretch), (None, 2.0));
+    }
+
+    #[test]
+    fn moves_notes_by_steps_of_a_scale() {
+        let mut p = Project::default();
+        let track = p.add_track(TrackKind::Instrument);
+        let note = |pitch| Note {
+            pitch,
+            velocity: 100,
+            start: 0.0,
+            length: 1.0,
+        };
+        // C, E, G, then F♯ outside C major.
+        let clip = add_midi_clip(
+            &mut p,
+            track,
+            0.0,
+            4.0,
+            vec![note(60), note(64), note(67), note(66)],
+        )
+        .unwrap();
+        let c = Scale {
+            root: 0,
+            mode: audio3ditor_types::ScaleMode::Major,
+        };
+        let pitches = |p: &Project| {
+            midi(p, clip)
+                .unwrap()
+                .notes
+                .iter()
+                .map(|n| n.pitch)
+                .collect::<Vec<_>>()
+        };
+        move_notes_in_scale(&mut p, clip, &[0, 1, 2], 1.0, 1, &c);
+        assert_eq!(pitches(&p), [62, 65, 69, 66], "D minor, a step up in the key");
+        assert_eq!(midi(&p, clip).unwrap().notes[0].start, 1.0);
+        move_notes_in_scale(&mut p, clip, &[3], 0.0, -1, &c);
+        assert_eq!(pitches(&p)[3], 64, "from F, its nearest, down to E");
+        // Past the top of the range, nothing moves in pitch.
+        move_notes_in_scale(&mut p, clip, &[], 0.0, 60, &c);
+        assert_eq!(pitches(&p), [62, 65, 69, 64]);
     }
 
     #[test]

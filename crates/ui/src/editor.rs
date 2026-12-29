@@ -4,8 +4,8 @@
 use crate::i18n::tr;
 use audio3ditor_core::edit;
 use audio3ditor_types::{
-    AudioClip, ClipKind, FadeCurve, Id, LfoTarget, MAX_BPM, MIN_BPM, MidiClip, Note, Synth, TrackKind,
-    Waveform, db_to_gain, guess_bpm, note_name,
+    AudioClip, ClipKind, FadeCurve, Id, LfoTarget, MAX_BPM, MIN_BPM, MidiClip, Note, Project, Scale,
+    ScaleMode, Synth, TrackKind, Waveform, db_to_gain, guess_bpm, note_name,
 };
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2,
@@ -592,7 +592,7 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
     };
     // Toolbar.
     let mut quantize = false;
-    let mut transpose = 0;
+    let mut transpose: i32 = 0;
     let mut tool = None;
     let mut velocity = None;
     let drum_track = steps::available(app, clip_id);
@@ -675,6 +675,8 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
                 }
             }
             ui.menu_button(tr("Tools"), |ui| tool = tools_menu(ui, &mut app.piano.tools));
+            ui.separator();
+            scale_picker(ui, &mut m.scale, &mut app.piano.scale_snap);
         });
     }
     if show_steps {
@@ -712,8 +714,16 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
         }
     }
     if transpose != 0 {
-        edit::transpose_notes(&mut app.session.project, clip_id, &only, transpose);
+        let p = &mut app.session.project;
+        match snap_scale(&app.piano, p, clip_id) {
+            // A semitone up or down is a step of the scale.
+            Some(scale) if transpose.abs() == 1 => {
+                edit::move_notes_in_scale(p, clip_id, &only, 0.0, transpose, &scale)
+            }
+            _ => edit::transpose_notes(p, clip_id, &only, transpose),
+        }
     }
+    let scale = snap_scale(&app.piano, &app.session.project, clip_id);
 
     // A drum kit names its pads on the keys, which need room for the names.
     let pads: Vec<Option<String>> = {
@@ -823,8 +833,9 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
     }
     let new_note = |pos: egui::Pos2, app: &mut App| -> Option<usize> {
         let start = floor_snap(beat_of(pos.x)).max(0.0);
+        let pitch = pitch_of(pos.y);
         let note = Note {
-            pitch: pitch_of(pos.y),
+            pitch: scale.map_or(pitch, |s| s.nearest(pitch)),
             velocity: app.piano.velocity,
             start,
             length: app.piano.note_length,
@@ -871,9 +882,18 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
                 NoteDrag::Move { anchor, grab, before } => {
                     if let Some(a) = before.notes.get(anchor).copied() {
                         let beats = snap(beat_of(pos.x) - grab).max(0.0) - a.start;
-                        let semitones = pitch_of(pos.y) as i32 - a.pitch as i32;
                         restore(app, clip_id, &before);
-                        edit::move_notes(&mut app.session.project, clip_id, &only, beats, semitones);
+                        let p = &mut app.session.project;
+                        match &scale {
+                            Some(s) => {
+                                let degrees = s.degrees_between(a.pitch, pitch_of(pos.y));
+                                edit::move_notes_in_scale(p, clip_id, &only, beats, degrees, s);
+                            }
+                            None => {
+                                let semitones = pitch_of(pos.y) as i32 - a.pitch as i32;
+                                edit::move_notes(p, clip_id, &only, beats, semitones);
+                            }
+                        }
                     }
                 }
                 NoteDrag::Resize { anchor, before } => {
@@ -1003,8 +1023,14 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
         }
         let black = matches!(pitch % 12, 1 | 3 | 6 | 8 | 10);
         let row = Rect::from_min_size(pos2(grid.left(), y), vec2(grid.width(), KEY_H));
-        if black {
+        // With a scale, the rows of notes outside it are dark instead of the black keys', and
+        // the root's are tinted.
+        let dark = m.scale.map_or(black, |s| !s.contains(pitch));
+        if dark {
             painter.rect_filled(row, CornerRadius::ZERO, theme::BG);
+        }
+        if m.scale.is_some_and(|s| pitch % 12 == s.root) {
+            painter.rect_filled(row, CornerRadius::ZERO, color.gamma_multiply(0.12));
         }
         if pitch % 12 == 0 {
             painter.line_segment(
@@ -1131,6 +1157,7 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
     }
 
     // Keyboard.
+    let scale_shown = m.scale;
     let kp = ui.painter_at(keys);
     kp.rect_filled(keys, CornerRadius::ZERO, theme::PANEL);
     for pitch in 0..=127u8 {
@@ -1152,6 +1179,13 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
                 Color32::from_gray(214)
             },
         );
+        if scale_shown.is_some_and(|s| s.contains(pitch)) {
+            let mark = Rect::from_min_max(
+                pos2(keys.right() - 3.0, y + 1.0),
+                pos2(keys.right(), y + KEY_H - 1.0),
+            );
+            kp.rect_filled(mark, CornerRadius::ZERO, color);
+        }
         if let Some(name) = &pads[pitch as usize] {
             kp.text(
                 pos2(keys.left() + 4.0, y + KEY_H / 2.0),
@@ -1173,6 +1207,64 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
                 Color32::from_gray(60),
             );
         }
+    }
+}
+
+/// The scale notes keep to in clip `clip`: its scale, while snapping to it is on.
+pub(crate) fn snap_scale(piano: &crate::PianoView, p: &Project, clip: Id) -> Option<Scale> {
+    let ClipKind::Midi(m) = &p.clip(clip)?.kind else {
+        return None;
+    };
+    m.scale.filter(|_| piano.scale_snap)
+}
+
+fn mode_label(mode: ScaleMode) -> &'static str {
+    match mode {
+        ScaleMode::Major => tr("Major"),
+        ScaleMode::NaturalMinor => tr("Natural minor"),
+        ScaleMode::HarmonicMinor => tr("Harmonic minor"),
+        ScaleMode::MelodicMinor => tr("Melodic minor"),
+        ScaleMode::Dorian => tr("Dorian"),
+        ScaleMode::Phrygian => tr("Phrygian"),
+        ScaleMode::Lydian => tr("Lydian"),
+        ScaleMode::Mixolydian => tr("Mixolydian"),
+        ScaleMode::MajorPentatonic => tr("Major pentatonic"),
+        ScaleMode::MinorPentatonic => tr("Minor pentatonic"),
+        ScaleMode::Blues => tr("Blues"),
+    }
+}
+
+/// The clip's key: its root and kind of scale, or none, and whether notes keep to it.
+fn scale_picker(ui: &mut Ui, scale: &mut Option<Scale>, snap: &mut bool) {
+    let mode_name = |s: &Option<Scale>| s.map_or(tr("No scale"), |s| mode_label(s.mode));
+    if let Some(s) = scale {
+        egui::ComboBox::from_id_salt("scale-root")
+            .width(42.0)
+            .selected_text(Scale::NOTE_NAMES[s.root as usize % 12])
+            .show_ui(ui, |ui| {
+                for (root, name) in Scale::NOTE_NAMES.iter().enumerate() {
+                    ui.selectable_value(&mut s.root, root as u8, *name);
+                }
+            })
+            .response
+            .on_hover_text(tr("The key's root"));
+    }
+    egui::ComboBox::from_id_salt("scale-mode")
+        .width(118.0)
+        .selected_text(mode_name(scale))
+        .show_ui(ui, |ui| {
+            ui.selectable_value(scale, None, tr("No scale"));
+            for mode in ScaleMode::ALL {
+                let root = scale.map_or(0, |s| s.root);
+                ui.selectable_value(scale, Some(Scale { root, mode }), mode_label(mode));
+            }
+        })
+        .response
+        .on_hover_text(tr("The clip's scale: notes outside it are shaded"));
+    if scale.is_some() {
+        ui.checkbox(snap, tr("Snap to scale")).on_hover_text(tr(
+            "Notes entered, moved or transposed land on notes of the scale; ↑↓ and ±1 move by a step of it",
+        ));
     }
 }
 

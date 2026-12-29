@@ -1004,6 +1004,119 @@ pub struct MidiClip {
     /// Length in beats.
     pub length: f64,
     pub notes: Vec<Note>,
+    /// The key the clip is in, shown in the piano roll; none for any notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<Scale>,
+}
+
+impl MidiClip {
+    pub fn new(length: f64, notes: Vec<Note>) -> Self {
+        Self {
+            length,
+            notes,
+            scale: None,
+        }
+    }
+}
+
+/// The kinds of scale, by the semitones of their notes above the root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScaleMode {
+    Major,
+    NaturalMinor,
+    HarmonicMinor,
+    MelodicMinor,
+    Dorian,
+    Phrygian,
+    Lydian,
+    Mixolydian,
+    MajorPentatonic,
+    MinorPentatonic,
+    Blues,
+}
+
+impl ScaleMode {
+    pub const ALL: [ScaleMode; 11] = [
+        ScaleMode::Major,
+        ScaleMode::NaturalMinor,
+        ScaleMode::HarmonicMinor,
+        ScaleMode::MelodicMinor,
+        ScaleMode::Dorian,
+        ScaleMode::Phrygian,
+        ScaleMode::Lydian,
+        ScaleMode::Mixolydian,
+        ScaleMode::MajorPentatonic,
+        ScaleMode::MinorPentatonic,
+        ScaleMode::Blues,
+    ];
+
+    /// The semitones of its notes above the root, rising from 0.
+    pub fn intervals(self) -> &'static [u8] {
+        match self {
+            ScaleMode::Major => &[0, 2, 4, 5, 7, 9, 11],
+            ScaleMode::NaturalMinor => &[0, 2, 3, 5, 7, 8, 10],
+            ScaleMode::HarmonicMinor => &[0, 2, 3, 5, 7, 8, 11],
+            ScaleMode::MelodicMinor => &[0, 2, 3, 5, 7, 9, 11],
+            ScaleMode::Dorian => &[0, 2, 3, 5, 7, 9, 10],
+            ScaleMode::Phrygian => &[0, 1, 3, 5, 7, 8, 10],
+            ScaleMode::Lydian => &[0, 2, 4, 6, 7, 9, 11],
+            ScaleMode::Mixolydian => &[0, 2, 4, 5, 7, 9, 10],
+            ScaleMode::MajorPentatonic => &[0, 2, 4, 7, 9],
+            ScaleMode::MinorPentatonic => &[0, 3, 5, 7, 10],
+            ScaleMode::Blues => &[0, 3, 5, 6, 7, 10],
+        }
+    }
+}
+
+/// A key: the root's pitch class (0 = C … 11 = B) and the kind of scale on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scale {
+    pub root: u8,
+    pub mode: ScaleMode,
+}
+
+impl Scale {
+    pub const NOTE_NAMES: [&'static str; 12] =
+        ["C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B"];
+
+    /// Whether `pitch` is one of its notes.
+    pub fn contains(&self, pitch: u8) -> bool {
+        let class = (pitch as i32 - self.root as i32).rem_euclid(12) as u8;
+        self.mode.intervals().contains(&class)
+    }
+
+    /// The note of the scale nearest `pitch`; of two as near, the lower.
+    pub fn nearest(&self, pitch: u8) -> u8 {
+        (0..=6)
+            .flat_map(|d| [pitch as i32 - d, pitch as i32 + d])
+            .filter(|p| (0..=127).contains(p))
+            .find(|&p| self.contains(p as u8))
+            .unwrap_or(pitch as i32) as u8
+    }
+
+    /// The note `degrees` steps of the scale from `pitch` (from its nearest note, if it isn't
+    /// one), or none past the MIDI range.
+    pub fn step(&self, pitch: u8, degrees: i32) -> Option<u8> {
+        let mut p = self.nearest(pitch) as i32;
+        for _ in 0..degrees.unsigned_abs() {
+            p += degrees.signum();
+            while (0..=127).contains(&p) && !self.contains(p as u8) {
+                p += degrees.signum();
+            }
+            if !(0..=127).contains(&p) {
+                return None;
+            }
+        }
+        Some(p as u8)
+    }
+
+    /// How many steps of the scale `to` is from `from`, both taken to their nearest notes.
+    pub fn degrees_between(&self, from: u8, to: u8) -> i32 {
+        let (a, b) = (self.nearest(from), self.nearest(to));
+        let (low, high) = (a.min(b), a.max(b));
+        let n = (low + 1..=high).filter(|&p| self.contains(p)).count() as i32;
+        if b >= a { n } else { -n }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2322,6 +2435,32 @@ mod tests {
         );
         assert_eq!(data.sample_at(0, 5.0), 0.0);
         assert_eq!(data.duration(), 0.3);
+    }
+
+    #[test]
+    fn scales_know_their_notes_and_steps() {
+        let c = Scale {
+            root: 0,
+            mode: ScaleMode::Major,
+        };
+        assert!(c.contains(60) && c.contains(64) && !c.contains(61));
+        assert_eq!((c.nearest(61), c.nearest(66)), (60, 65), "a tie goes down");
+        // Steps of C major from E: F, G; down: D, C, B.
+        assert_eq!((c.step(64, 1), c.step(64, 2)), (Some(65), Some(67)));
+        assert_eq!(c.step(64, -3), Some(59));
+        assert_eq!(c.step(63, 0), Some(62), "from its nearest note");
+        assert_eq!(c.step(127, 1), None);
+        assert_eq!(c.degrees_between(60, 72), 7);
+        assert_eq!(c.degrees_between(67, 61), -4);
+        let a_blues = Scale {
+            root: 9,
+            mode: ScaleMode::Blues,
+        };
+        assert!(a_blues.contains(57) && a_blues.contains(63) && !a_blues.contains(59));
+        for mode in ScaleMode::ALL {
+            let i = mode.intervals();
+            assert!(i[0] == 0 && i.windows(2).all(|w| w[0] < w[1]) && i[i.len() - 1] < 12);
+        }
     }
 
     #[test]

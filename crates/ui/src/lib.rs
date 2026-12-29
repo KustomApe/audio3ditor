@@ -140,6 +140,8 @@ pub struct PianoView {
     pub marquee: Option<egui::Rect>,
     pub centered_on: Option<Id>,
     pub tools: editor::NoteTools,
+    /// Whether notes entered, moved or transposed keep to the clip's scale, when it has one.
+    pub scale_snap: bool,
 }
 
 const SNAP_TO_EDGES_KEY: &str = "snap_to_edges";
@@ -282,6 +284,7 @@ impl App {
                 marquee: None,
                 note_clip: None,
                 centered_on: None,
+                scale_snap: true,
                 tools: Default::default(),
             },
             steps: Default::default(),
@@ -1138,13 +1141,14 @@ impl App {
     fn nudge_notes(&mut self, beats: f64, semitones: i32) -> bool {
         match self.note_clip() {
             Some(c) if !self.piano.selected.is_empty() => {
-                edit::move_notes(
-                    &mut self.session.project,
-                    c,
-                    &self.piano.selected,
-                    beats,
-                    semitones,
-                );
+                let p = &mut self.session.project;
+                match editor::snap_scale(&self.piano, p, c) {
+                    // A semitone up or down is a step of the scale.
+                    Some(scale) if semitones.abs() == 1 => {
+                        edit::move_notes_in_scale(p, c, &self.piano.selected, beats, semitones, &scale)
+                    }
+                    _ => edit::move_notes(p, c, &self.piano.selected, beats, semitones),
+                }
                 true
             }
             _ => false,

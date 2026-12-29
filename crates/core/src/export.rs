@@ -312,15 +312,15 @@ pub fn export_kit_samples(
                 id: clip,
                 name: pad.name.clone(),
                 start: 0.0,
-                kind: ClipKind::Midi(MidiClip {
-                    length: HIT_BEATS,
-                    notes: vec![Note {
+                kind: ClipKind::Midi(MidiClip::new(
+                    HIT_BEATS,
+                    vec![Note {
                         pitch: pad.note,
                         velocity,
                         start: 0.0,
                         length: HIT_BEATS,
                     }],
-                }),
+                )),
             });
             let secs = drums::length(&pad.sound) + room;
             let end = p.secs_to_beats(secs).max(HIT_BEATS);
