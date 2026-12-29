@@ -925,7 +925,23 @@ pub struct AudioClip {
     /// the tempo where it starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_bpm: Option<f64>,
+    /// How many times the clip plays its content in a row: 1 or more, the last time cut short
+    /// where it has a fraction.
+    #[serde(default = "once", skip_serializing_if = "plays_once")]
+    pub repeat: f64,
 }
+
+/// The repeat of a clip that plays once.
+fn once() -> f64 {
+    1.0
+}
+
+fn plays_once(repeat: &f64) -> bool {
+    *repeat == 1.0
+}
+
+/// The most times a clip repeats.
+pub const MAX_REPEAT: f64 = 1024.0;
 
 impl AudioClip {
     pub const MIN_STRETCH: f64 = 0.25;
@@ -945,6 +961,7 @@ impl AudioClip {
             stretch: 1.0,
             pitch: 0.0,
             source_bpm: None,
+            repeat: 1.0,
         }
     }
 
@@ -1007,6 +1024,9 @@ pub struct MidiClip {
     /// The key the clip is in, shown in the piano roll; none for any notes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<Scale>,
+    /// How many times the clip plays its `length` of notes in a row, as for an audio clip.
+    #[serde(default = "once", skip_serializing_if = "plays_once")]
+    pub repeat: f64,
 }
 
 impl MidiClip {
@@ -1015,6 +1035,7 @@ impl MidiClip {
             length,
             notes,
             scale: None,
+            repeat: 1.0,
         }
     }
 }
@@ -1141,14 +1162,40 @@ impl Clip {
         self.end(tempo) - self.start
     }
 
-    /// The beat the clip ends on.
+    /// The beat the clip ends on, after all its repeats.
     pub fn end(&self, tempo: &Tempo) -> f64 {
+        self.end_after(tempo, self.repeat())
+    }
+
+    /// The beat the clip's content ends on the first time it plays.
+    pub fn content_end(&self, tempo: &Tempo) -> f64 {
+        self.end_after(tempo, 1.0)
+    }
+
+    /// The beat the clip would end on, playing its content `times` times.
+    pub fn end_after(&self, tempo: &Tempo, times: f64) -> f64 {
         match &self.kind {
             ClipKind::Audio(a) => {
-                let duration = a.duration(tempo.bpm_at(self.start));
+                let duration = a.duration(tempo.bpm_at(self.start)) * times;
                 tempo.secs_to_beats(tempo.beats_to_secs(self.start) + duration)
             }
-            ClipKind::Midi(m) => self.start + m.length,
+            ClipKind::Midi(m) => self.start + m.length * times,
+        }
+    }
+
+    /// How many times the clip plays its content.
+    pub fn repeat(&self) -> f64 {
+        match &self.kind {
+            ClipKind::Audio(a) => a.repeat,
+            ClipKind::Midi(m) => m.repeat,
+        }
+    }
+
+    pub fn set_repeat(&mut self, repeat: f64) {
+        let repeat = repeat.clamp(1.0, MAX_REPEAT);
+        match &mut self.kind {
+            ClipKind::Audio(a) => a.repeat = repeat,
+            ClipKind::Midi(m) => m.repeat = repeat,
         }
     }
 }
@@ -1918,10 +1965,10 @@ impl Project {
     pub fn clip_end(&self, clip: &Clip) -> f64 {
         match &clip.kind {
             ClipKind::Audio(a) => {
-                let duration = a.duration(self.bpm_at(clip.start));
+                let duration = a.duration(self.bpm_at(clip.start)) * a.repeat;
                 self.secs_to_beats(self.beats_to_secs(clip.start) + duration)
             }
-            ClipKind::Midi(m) => clip.start + m.length,
+            ClipKind::Midi(m) => clip.start + m.length * m.repeat,
         }
     }
 
@@ -2435,6 +2482,25 @@ mod tests {
         );
         assert_eq!(data.sample_at(0, 5.0), 0.0);
         assert_eq!(data.duration(), 0.3);
+    }
+
+    #[test]
+    fn repeating_clips_last_as_many_times_as_they_play() {
+        let tempo = Tempo::steady(120.0);
+        let mut audio = Clip {
+            id: 1,
+            name: "loop".into(),
+            start: 2.0,
+            kind: ClipKind::Audio(AudioClip::new(1, 1.0)),
+        };
+        audio.set_repeat(3.0);
+        assert_eq!((audio.content_end(&tempo), audio.end(&tempo)), (4.0, 8.0));
+        audio.set_repeat(0.2);
+        assert_eq!(audio.repeat(), 1.0, "once at least");
+        let json = serde_json::to_string(&audio.kind).unwrap();
+        assert!(!json.contains("repeat"), "left out when it plays once");
+        let midi: MidiClip = serde_json::from_str(r#"{"length":4.0,"notes":[]}"#).unwrap();
+        assert_eq!(midi.repeat, 1.0);
     }
 
     #[test]

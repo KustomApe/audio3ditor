@@ -201,9 +201,91 @@ pub fn delete_clip(project: &mut Project, clip: Id) -> bool {
     }
 }
 
-/// Splits `clip` at `at` beats on the timeline; returns the right-hand clip.
+/// Repeats `clip`'s content until `end` beats: as many times as fit, the last cut short. It
+/// always plays its content once at least.
+pub fn loop_to(project: &mut Project, clip: Id, end: f64) {
+    let tempo = project.tempo();
+    let Some(clip) = project.clip_mut(clip) else {
+        return;
+    };
+    let times = match &clip.kind {
+        ClipKind::Audio(a) => {
+            let period = a.duration(tempo.bpm_at(clip.start));
+            (tempo.beats_to_secs(end) - tempo.beats_to_secs(clip.start)) / period
+        }
+        ClipKind::Midi(m) => (end - clip.start) / m.length,
+    };
+    if times.is_finite() {
+        // A whole number of times when the end is within a hair of one.
+        let whole = times.round();
+        clip.set_repeat(if (times - whole).abs() < 1e-6 {
+            whole
+        } else {
+            times
+        });
+    }
+}
+
+/// Turns a repeating clip into a clip for each time it plays its content, the last cut short if
+/// it is a fraction. Returns them in order, `clip` first; a clip that plays once is left alone.
+pub fn unroll(project: &mut Project, clip: Id) -> Vec<Id> {
+    let Some(original) = project.clip(clip).cloned() else {
+        return Vec::new();
+    };
+    let repeat = original.repeat();
+    if repeat <= 1.0 {
+        return vec![clip];
+    }
+    let tempo = project.tempo();
+    let mut ids = vec![clip];
+    let mut copies = Vec::new();
+    let mut time = 1.0;
+    while time < repeat {
+        let mut copy = original.clone();
+        copy.id = project.alloc_id();
+        copy.start = original.end_after(&tempo, time);
+        copy.set_repeat(1.0);
+        ids.push(copy.id);
+        copies.push((copy, (repeat - time).min(1.0)));
+        time += 1.0;
+    }
+    let Some((t, c)) = project.find_clip(clip) else {
+        return Vec::new();
+    };
+    project.tracks[t].clips[c].set_repeat(1.0);
+    for (i, (copy, part)) in copies.into_iter().enumerate() {
+        let (id, start) = (copy.id, copy.start);
+        project.tracks[t].clips.insert(c + 1 + i, copy);
+        if part < 1.0 {
+            let end = project
+                .clip(id)
+                .map(|c| c.end_after(&tempo, part))
+                .unwrap_or(start);
+            trim_end(project, id, end);
+        }
+    }
+    ids
+}
+
+/// Splits `clip` at `at` beats on the timeline; returns the right-hand clip. A repeating clip is
+/// first unrolled into a clip for each time through.
 pub fn split_clip(project: &mut Project, clip: Id, at: f64) -> Option<Id> {
     let tempo = project.tempo();
+    let whole = project.clip(clip)?;
+    if at <= whole.start + 1e-9 || at >= whole.end(&tempo) - 1e-9 {
+        return None;
+    }
+    let mut clip = clip;
+    if whole.repeat() > 1.0 {
+        for id in unroll(project, clip) {
+            match project.clip(id) {
+                // Exactly on a seam, the pieces are already split.
+                Some(c) if (c.start - at).abs() < 1e-9 => return Some(id),
+                Some(c) if c.start < at => clip = id,
+                _ => break,
+            }
+        }
+    }
     let (t, c) = project.find_clip(clip)?;
     let original = &project.tracks[t].clips[c];
     if at <= original.start + 1e-9 || at >= original.end(&tempo) - 1e-9 {
@@ -789,7 +871,8 @@ pub fn trim_start(project: &mut Project, clip: Id, start: f64) {
     let Some(clip) = project.clip_mut(clip) else {
         return;
     };
-    let end = clip.end(&tempo);
+    // Of a repeating clip, the content: each time through starts later by as much.
+    let end = clip.content_end(&tempo);
     let mut start = start.min(end - MIN_CLIP_BEATS).max(0.0);
     let delta = start - clip.start;
     match &mut clip.kind {
@@ -826,6 +909,16 @@ pub fn trim_end(project: &mut Project, clip: Id, end: f64) {
     let Some((t, c)) = project.find_clip(clip) else {
         return;
     };
+    // The right edge of a repeating clip sets how far it repeats, down to the end of its content
+    // the first time through, where it plays once and is trimmed as usual.
+    let looped = &project.tracks[t].clips[c];
+    if looped.repeat() > 1.0 {
+        if end > looped.content_end(&tempo) + 1e-9 {
+            loop_to(project, clip, end);
+            return;
+        }
+        project.tracks[t].clips[c].set_repeat(1.0);
+    }
     let source_len = match &project.tracks[t].clips[c].kind {
         ClipKind::Audio(a) => project.sources.get(&a.source).map(|s| s.data.duration()),
         ClipKind::Midi(_) => None,
@@ -859,6 +952,8 @@ pub fn stretch_end(project: &mut Project, clip: Id, end: f64) {
     };
     let secs = tempo.beats_to_secs(end.max(start + MIN_CLIP_BEATS)) - tempo.beats_to_secs(start);
     if a.length > 0.0 {
+        // Each time through a repeating clip stretches alike.
+        let secs = secs / a.repeat;
         a.stretch = (secs / a.length).clamp(AudioClip::MIN_STRETCH, AudioClip::MAX_STRETCH);
         a.source_bpm = None;
     }
@@ -2115,6 +2210,61 @@ mod tests {
         // Past the top of the range, nothing moves in pitch.
         move_notes_in_scale(&mut p, clip, &[], 0.0, 60, &c);
         assert_eq!(pitches(&p), [62, 65, 69, 64]);
+    }
+
+    #[test]
+    fn loops_unrolls_splits_and_trims_repeating_clips() {
+        let mut p = Project::default();
+        let track = p.add_track(TrackKind::Instrument);
+        let note = |start| Note {
+            pitch: 60,
+            velocity: 100,
+            start,
+            length: 0.5,
+        };
+        let clip = add_midi_clip(&mut p, track, 4.0, 4.0, vec![note(0.0), note(3.0)]).unwrap();
+        let repeat = |p: &Project, id| p.clip(id).unwrap().repeat();
+        loop_to(&mut p, clip, 14.0);
+        assert_eq!(repeat(&p, clip), 2.5);
+        assert_eq!(p.clip_end(p.clip(clip).unwrap()), 14.0);
+        loop_to(&mut p, clip, 5.0);
+        assert_eq!(repeat(&p, clip), 1.0, "once at least");
+        // The right edge of a repeating clip loops it; inside its content, trims it.
+        loop_to(&mut p, clip, 16.0);
+        trim_end(&mut p, clip, 18.0);
+        assert_eq!(repeat(&p, clip), 3.5);
+        trim_end(&mut p, clip, 7.0);
+        assert_eq!((repeat(&p, clip), midi(&p, clip).unwrap().length), (1.0, 3.0));
+        trim_end(&mut p, clip, 8.0);
+
+        // Splitting in the third time through unrolls it first.
+        loop_to(&mut p, clip, 18.0);
+        let right = split_clip(&mut p, clip, 13.0).unwrap();
+        let starts: Vec<(f64, f64)> = p.tracks[0]
+            .clips
+            .iter()
+            .map(|c| (c.start, p.clip_end(c)))
+            .collect();
+        assert_eq!(
+            starts,
+            [(4.0, 8.0), (8.0, 12.0), (12.0, 13.0), (13.0, 16.0), (16.0, 18.0)]
+        );
+        assert_eq!(p.clip(right).unwrap().start, 13.0);
+        assert!(p.tracks[0].clips.iter().all(|c| c.repeat() == 1.0));
+        // The last copy is half the content, trimmed as a clip is: its note at beat 3 is kept
+        // but past its end, so it isn't heard.
+        let last = p.tracks[0].clips.last().unwrap();
+        let ClipKind::Midi(m) = &last.kind else {
+            unreachable!()
+        };
+        assert_eq!((m.length, m.notes.len()), (2.0, 2));
+        // On a seam, the next piece is the right-hand clip.
+        let mut q = Project::default();
+        let track = q.add_track(TrackKind::Instrument);
+        let clip = add_midi_clip(&mut q, track, 0.0, 4.0, Vec::new()).unwrap();
+        loop_to(&mut q, clip, 12.0);
+        let right = split_clip(&mut q, clip, 4.0).unwrap();
+        assert_eq!((q.clip(right).unwrap().start, q.tracks[0].clips.len()), (4.0, 3));
     }
 
     #[test]
