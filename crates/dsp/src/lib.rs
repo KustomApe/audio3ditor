@@ -16,8 +16,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use audio3ditor_types::{
-    Automatable, ClickSound, ClipKind, Effect, Frozen, Id, MidiClip, PluginEngine, Project, Track, TrackKind,
-    db_to_gain,
+    Automatable, BEND_SEMITONES, ClickSound, ClipKind, ControlPoint, Controller, Effect, Frozen, Id,
+    MidiClip, PluginEngine, Project, Track, TrackKind, db_to_gain,
 };
 
 use effects::{Biquad, Chain, Clock, FilterType, Keys, Reverb};
@@ -184,6 +184,8 @@ pub struct Engine {
     limit: bool,
     /// Notes played live, as from a MIDI keyboard, until they have died away.
     notes: Vec<LiveNote>,
+    /// The controllers played live on each track: pitch bend, modulation and the sustain pedal.
+    live_controls: HashMap<Id, [f32; 3]>,
     /// Where the grains of stretched clips start.
     aligner: stretch::Aligner,
 }
@@ -198,6 +200,10 @@ struct LiveNote {
     age: f64,
     gate: f64,
     seed: u64,
+    /// Seconds of its unbent cycles it has gone through, bent by the pitch bend as it changed.
+    bent: f64,
+    /// Let go while the sustain pedal was down: it sounds on until the pedal comes up.
+    pedalled: bool,
 }
 
 /// At most this many live notes sound at once; another takes the place of the oldest.
@@ -222,6 +228,7 @@ impl Engine {
             peaks: Vec::new(),
             limit: true,
             notes: Vec::with_capacity(MAX_LIVE_NOTES),
+            live_controls: HashMap::new(),
             aligner: stretch::Aligner::default(),
         }
     }
@@ -240,14 +247,37 @@ impl Engine {
             age: 0.0,
             gate: f64::INFINITY,
             seed,
+            bent: 0.0,
+            pedalled: false,
         });
     }
 
-    /// Lets go of `pitch`, on whichever track it was played.
+    /// Lets go of `pitch`, on whichever track it was played. With that track's sustain pedal down
+    /// it sounds on until the pedal comes up.
     pub fn note_off(&mut self, pitch: u8) {
+        let controls = &self.live_controls;
         for note in &mut self.notes {
-            if note.pitch == pitch && note.gate.is_infinite() {
+            if note.pitch == pitch && note.gate.is_infinite() && !note.pedalled {
+                let pedal = controls
+                    .get(&note.track)
+                    .map_or(0.0, |v| v[Controller::Sustain as usize]);
+                if pedal >= 0.5 {
+                    note.pedalled = true;
+                } else {
+                    note.gate = note.age;
+                }
+            }
+        }
+    }
+
+    /// Sets controller `c` of the notes played live on `track` to `value`.
+    pub fn control(&mut self, track: Id, c: Controller, value: f32) {
+        let slot = self.live_controls.entry(track).or_insert([0.0; 3]);
+        slot[c as usize] = value;
+        if c == Controller::Sustain && value < 0.5 {
+            for note in self.notes.iter_mut().filter(|n| n.track == track && n.pedalled) {
                 note.gate = note.age;
+                note.pedalled = false;
             }
         }
     }
@@ -394,7 +424,8 @@ impl Engine {
                     render_clips(project, track, t0, sr, l, r, &mut self.aligner);
                 }
                 if track.kind == TrackKind::Instrument {
-                    render_live_notes(track, &self.notes, sr, l, r);
+                    let controls = self.live_controls.get(&track.id).copied().unwrap_or_default();
+                    render_live_notes(track, &self.notes, controls, sr, l, r);
                     instrument_post(track, state, srf, l, r);
                 }
                 if let Some(v) = live.filter(|_| track.monitor && track.records_audio()) {
@@ -514,6 +545,12 @@ impl Engine {
         }
         // Live notes go on whether or not their track is heard, and stop once they have died away.
         for note in &mut self.notes {
+            let semitones = self
+                .live_controls
+                .get(&note.track)
+                .map_or(0.0, |v| v[Controller::PitchBend as usize]) as f64
+                * BEND_SEMITONES;
+            note.bent += n as f64 / sr * 2f64.powf(semitones / 12.0);
             note.age += n as f64 / sr;
         }
         self.notes.retain(|note| {
@@ -864,6 +901,13 @@ fn tail_secs(track: &Track) -> f64 {
     }
 }
 
+/// The points of a controller's `lane` after `from` and before `to` beats.
+fn points_between(lane: &[ControlPoint], from: f64, to: f64) -> &[ControlPoint] {
+    let a = lane.partition_point(|p| p.at <= from);
+    let b = lane.partition_point(|p| p.at < to).max(a);
+    &lane[a..b]
+}
+
 /// Plays the notes of MIDI clip `m` that start before beat `cut` of it, the clip starting on beat
 /// `clip_start`, through the track's synth or plugin.
 #[allow(clippy::too_many_arguments)]
@@ -895,8 +939,40 @@ fn render_notes(
         if on >= t1 {
             continue;
         }
-        let gate = project.beats_to_secs(clip_start + note.start + note.length.min(cut - note.start)) - on;
+        // Let go, or later when the sustain pedal holds it.
+        let end = note.start + note.length.min(cut - note.start);
+        let end = m.controls.released(end).map_or(cut, |at| at.min(cut)).max(end);
+        let gate = project.beats_to_secs(clip_start + end) - on;
         let velocity = note.velocity as f64 / 127.0;
+        let secs = |at: f64| project.beats_to_secs(clip_start + at) - on;
+        let after = |lane| points_between(lane, note.start, cut);
+        let bends = if m.controls.pitch_bend.is_empty() {
+            Vec::new()
+        } else {
+            let first = m.controls.value(Controller::PitchBend, note.start) as f64 * BEND_SEMITONES;
+            synth::Expression::bends(
+                first,
+                after(&m.controls.pitch_bend)
+                    .iter()
+                    .map(|p| (secs(p.at), p.value as f64 * BEND_SEMITONES)),
+            )
+        };
+        let modulation: Vec<(f64, f64)> = if m.controls.modulation.is_empty() {
+            Vec::new()
+        } else {
+            let first = m.controls.value(Controller::Modulation, note.start) as f64;
+            std::iter::once((0.0, first))
+                .chain(
+                    after(&m.controls.modulation)
+                        .iter()
+                        .map(|p| (secs(p.at), p.value as f64)),
+                )
+                .collect()
+        };
+        let expr = synth::Expression {
+            bend: &bends,
+            modulation: &modulation,
+        };
         match engine {
             None => {
                 let synth = &track.synth;
@@ -915,6 +991,7 @@ fn render_notes(
                     sr,
                     from,
                     level,
+                    &expr,
                     &mut l[a..b],
                     &mut r[a..b],
                 );
@@ -926,7 +1003,7 @@ fn render_notes(
                 }
                 for i in frame(on)..frame(off) {
                     let t = t0 + i as f64 / sr - on;
-                    let v = guitar::voice(g, note.pitch, velocity, t, gate, sr) as f32;
+                    let v = guitar::voice_bent(g, note.pitch, velocity, t, gate, sr, expr.bent(t)) as f32;
                     l[i] += v;
                     r[i] += v;
                 }
@@ -1052,10 +1129,35 @@ fn live_note_end(track: &Track, note: &LiveNote) -> f64 {
 }
 
 /// Adds the live notes played on `track` to its block, each from where it has got to.
-fn render_live_notes(track: &Track, notes: &[LiveNote], sr: f64, l: &mut [f32], r: &mut [f32]) {
+fn render_live_notes(
+    track: &Track,
+    notes: &[LiveNote],
+    controls: [f32; 3],
+    sr: f64,
+    l: &mut [f32],
+    r: &mut [f32],
+) {
     let n = l.len();
+    let ratio = 2f64.powf(controls[Controller::PitchBend as usize] as f64 * BEND_SEMITONES / 12.0);
+    let modulation = [(0.0, controls[Controller::Modulation as usize] as f64)];
     for note in notes.iter().filter(|v| v.track == track.id) {
         let k = (((live_note_end(track, note) - note.age) * sr).ceil().max(0.0) as usize).min(n);
+        let bend = [
+            synth::Bend {
+                t: 0.0,
+                ratio: 1.0,
+                bent: 0.0,
+            },
+            synth::Bend {
+                t: note.age,
+                ratio,
+                bent: note.bent,
+            },
+        ];
+        let expr = synth::Expression {
+            bend: &bend,
+            modulation: if modulation[0].1 > 0.0 { &modulation } else { &[] },
+        };
         match track.plugin.as_ref().map(|p| &p.engine) {
             None => {
                 let synth = &track.synth;
@@ -1068,6 +1170,7 @@ fn render_live_notes(track: &Track, notes: &[LiveNote], sr: f64, l: &mut [f32], 
                     sr,
                     note.age,
                     level,
+                    &expr,
                     &mut l[..k],
                     &mut r[..k],
                 );
@@ -1075,7 +1178,8 @@ fn render_live_notes(track: &Track, notes: &[LiveNote], sr: f64, l: &mut [f32], 
             Some(PluginEngine::Guitar(g)) => {
                 for i in 0..k {
                     let t = note.age + i as f64 / sr;
-                    let v = guitar::voice(g, note.pitch, note.velocity, t, note.gate, sr) as f32;
+                    let bent = expr.bent(t);
+                    let v = guitar::voice_bent(g, note.pitch, note.velocity, t, note.gate, sr, bent) as f32;
                     l[i] += v;
                     r[i] += v;
                 }
@@ -1329,6 +1433,66 @@ mod tests {
         };
         p.track_mut(track).unwrap().mute = true;
         assert_eq!(render(&mut e, &p, live(false)), (0.125, 0.125));
+    }
+
+    #[test]
+    fn the_sustain_pedal_and_pitch_bend_play_in_clips_and_live() {
+        // A quarter-beat note at 120 BPM, an eighth of a second, with a short release.
+        let mut p = Project::default();
+        let track = p.add_track(TrackKind::Instrument);
+        p.track_mut(track).unwrap().synth.release = 0.01;
+        let note = Note {
+            pitch: 69,
+            velocity: 100,
+            start: 0.0,
+            length: 0.25,
+        };
+        let mut m = MidiClip::new(4.0, vec![note]);
+        let point = |at, value| ControlPoint { at, value };
+        let play = |m: &MidiClip| {
+            let mut p = p.clone();
+            p.track_mut(track).unwrap().clips.push(Clip {
+                id: 50,
+                name: "m".into(),
+                start: 0.0,
+                kind: ClipKind::Midi(m.clone()),
+            });
+            let (mut l, mut r) = (vec![0.0; 48_000], vec![0.0; 48_000]);
+            Engine::new(48_000).render(&p, 0.0, &mut l, &mut r, None);
+            l
+        };
+        let loud = |l: &[f32], from: usize| l[from..from + 2400].iter().any(|v| v.abs() > 0.01);
+        // Half a second in, the note has gone; with the pedal down to beat 1.5 it still sounds.
+        assert!(!loud(&play(&m), 24_000));
+        m.controls.sustain = vec![point(0.0, 1.0), point(1.5, 0.0)];
+        let held = play(&m);
+        assert!(loud(&held, 24_000));
+        assert!(!loud(&held, 38_000), "the pedal came up at beat 1.5");
+
+        // Bent up a whole tone from the start: as many crossings as a B.
+        let crossings = |l: &[f32]| l[..4800].windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+        m.controls.sustain.clear();
+        m.notes[0].length = 0.25;
+        m.controls.pitch_bend = vec![point(0.0, 1.0)];
+        let bent = crossings(&play(&m));
+        m.controls.pitch_bend.clear();
+        m.notes[0].pitch = 71;
+        assert_eq!(bent, crossings(&play(&m)));
+
+        // Live: let go with the pedal down, the key sounds on until it comes up.
+        let mut e = Engine::new(48_000);
+        let block = |e: &mut Engine| {
+            let (mut l, mut r) = (vec![0.0; 4800], vec![0.0; 4800]);
+            e.render_live(&p, 0.0, &mut l, &mut r, None, false, None);
+            l.iter().any(|v| v.abs() > 0.01)
+        };
+        e.control(track, Controller::Sustain, 1.0);
+        e.note_on(track, 60, 100);
+        e.note_off(60);
+        assert!(block(&mut e) && block(&mut e));
+        e.control(track, Controller::Sustain, 0.0);
+        block(&mut e);
+        assert!(!e.has_live_notes());
     }
 
     #[test]

@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
-use audio3ditor_audio::{Input, MidiIn, Output, Punch};
+use audio3ditor_audio::{Input, MidiEvent, MidiIn, Output, Punch};
 use audio3ditor_core::io::{self, AUDIO_EXTENSIONS, MIDI_EXTENSIONS, MidiScope, PROJECT_EXTENSION};
 use audio3ditor_core::{APP_NAME, Session, bounce, demo, edit};
 use audio3ditor_dsp::CountIn;
@@ -144,6 +144,10 @@ pub struct PianoView {
     pub tools: editor::NoteTools,
     /// Whether notes entered, moved or transposed keep to the clip's scale, when it has one.
     pub scale_snap: bool,
+    /// The controller the lane under the notes shows; none for the velocities.
+    pub lane: Option<audio3ditor_types::Controller>,
+    /// The controller point being dragged in that lane.
+    pub control_drag: Option<usize>,
 }
 
 const SNAP_TO_EDGES_KEY: &str = "snap_to_edges";
@@ -293,6 +297,8 @@ impl App {
                 note_clip: None,
                 centered_on: None,
                 scale_snap: true,
+                lane: None,
+                control_drag: None,
                 tools: Default::default(),
             },
             steps: Default::default(),
@@ -582,7 +588,7 @@ impl App {
         let played = output.played();
         if let Some(notes) = self.recording.as_mut().and_then(|r| r.notes.as_mut()) {
             for p in played {
-                notes.key(p.pitch, p.velocity, p.pos);
+                record_midi(notes, p);
             }
         }
     }
@@ -679,7 +685,7 @@ impl App {
         if let Some(mut notes) = rec.notes {
             if let Some(output) = &mut self.output {
                 for p in output.played() {
-                    notes.key(p.pitch, p.velocity, p.pos);
+                    record_midi(&mut notes, p);
                 }
             }
             let count = notes.len();
@@ -1521,14 +1527,18 @@ impl App {
                         p.set_meter_beats(&meters);
                     }
                 }
-                for (name, notes) in import.tracks {
+                for (name, notes, controls) in import.tracks {
                     let length = notes.iter().map(|n| n.end()).fold(0.0, f64::max);
                     // To the end of the song's bar the last note ends in.
                     let length = p.bar_at(at + length.max(1e-6) - 1e-9).end() - at;
                     let track = p.add_track(TrackKind::Instrument);
                     p.track_mut(track).unwrap().name = name.clone();
                     if let Some(clip) = edit::add_midi_clip(p, track, at, length, notes) {
-                        p.clip_mut(clip).unwrap().name = name;
+                        let clip = p.clip_mut(clip).unwrap();
+                        clip.name = name;
+                        if let ClipKind::Midi(m) = &mut clip.kind {
+                            m.controls = controls;
+                        }
                     }
                 }
                 self.status = trf!("Imported {display}", display = path.display());
@@ -2369,4 +2379,12 @@ pub fn run(open: Option<PathBuf>) -> eframe::Result {
         options,
         Box::new(move |cc| Ok(Box::new(App::new(cc, open)))),
     )
+}
+
+/// Puts a key or controller played into a MIDI recording.
+fn record_midi(notes: &mut edit::RecordedNotes, played: audio3ditor_audio::Played) {
+    match played.event {
+        MidiEvent::Note { pitch, velocity } => notes.key(pitch, velocity, played.pos),
+        MidiEvent::Control(c, value) => notes.control(c, value, played.pos),
+    }
 }

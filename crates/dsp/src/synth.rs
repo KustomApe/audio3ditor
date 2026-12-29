@@ -110,12 +110,107 @@ fn lfo_integral(waveform: Waveform, phase: f64) -> f64 {
     }
 }
 
-/// How many cycles a note of `hz` has gone through `t` seconds after note-on, with the LFO's
-/// vibrato. The phase is the vibrato's integral, so it needs no state.
+/// How a note is played as it sounds: the pitch bend and modulation after note-on.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Expression<'a> {
+    /// The pitch bend from note-on, in order: from `t` seconds after it the frequency is `ratio`
+    /// times the note's, and by `t` the note has gone through `bent` seconds of its unbent cycles.
+    /// The first is at 0; none for no bend.
+    pub bend: &'a [Bend],
+    /// The modulation, 0 to 1, from `t` seconds after note-on, in order; none for none.
+    pub modulation: &'a [(f64, f64)],
+}
+
+/// A change of pitch bend, see [`Expression::bend`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bend {
+    pub t: f64,
+    pub ratio: f64,
+    pub bent: f64,
+}
+
+/// How much full modulation adds to the LFO's depth, in its target's units: semitones of
+/// vibrato, the share of the volume, octaves of the cutoff.
+const MOD_PITCH: f64 = 0.5;
+const MOD_VOLUME: f64 = 0.5;
+const MOD_CUTOFF: f64 = 1.0;
+
+impl Expression<'_> {
+    /// The bends of a note whose bend in semitones is `first` at note-on and changes to each of
+    /// `changes` (seconds after note-on, semitones) in order.
+    pub fn bends(first: f64, changes: impl IntoIterator<Item = (f64, f64)>) -> Vec<Bend> {
+        let ratio = |semitones: f64| 2f64.powf(semitones / 12.0);
+        let mut out = vec![Bend {
+            t: 0.0,
+            ratio: ratio(first),
+            bent: 0.0,
+        }];
+        for (t, semitones) in changes {
+            let last = *out.last().expect("one at least");
+            if t <= last.t {
+                out.last_mut().expect("one at least").ratio = ratio(semitones);
+                continue;
+            }
+            out.push(Bend {
+                t,
+                ratio: ratio(semitones),
+                bent: last.bent + (t - last.t) * last.ratio,
+            });
+        }
+        out
+    }
+
+    /// Seconds of the note's unbent cycles gone through `t` seconds after note-on.
+    #[inline]
+    pub fn bent(&self, t: f64) -> f64 {
+        let i = self.bend.partition_point(|b| b.t <= t);
+        match i.checked_sub(1) {
+            Some(i) => {
+                let b = self.bend[i];
+                b.bent + (t - b.t) * b.ratio
+            }
+            None => t,
+        }
+    }
+
+    /// How much the frequency is bent `t` seconds after note-on, as a ratio.
+    #[inline]
+    fn ratio(&self, t: f64) -> f64 {
+        let i = self.bend.partition_point(|b| b.t <= t);
+        i.checked_sub(1).map_or(1.0, |i| self.bend[i].ratio)
+    }
+
+    /// The modulation `t` seconds after note-on.
+    #[inline]
+    fn modulation(&self, t: f64) -> f64 {
+        let i = self.modulation.partition_point(|m| m.0 <= t);
+        i.checked_sub(1).map_or(0.0, |i| self.modulation[i].1)
+    }
+
+    /// The LFO's depth `t` seconds after note-on: the synth's, and the modulation's on top.
+    #[inline]
+    fn lfo_depth(&self, synth: &Synth, t: f64) -> f64 {
+        let depth = synth.lfo_depth as f64;
+        if self.modulation.is_empty() {
+            return depth;
+        }
+        let per = match synth.lfo_target {
+            LfoTarget::Pitch => MOD_PITCH,
+            LfoTarget::Volume => MOD_VOLUME,
+            LfoTarget::Cutoff => MOD_CUTOFF,
+        };
+        depth + per * self.modulation(t)
+    }
+}
+
+/// How many cycles a note of `hz` has gone through `t` seconds after note-on, bent by `expr`, with
+/// the LFO's vibrato. The phase is the bend's and the vibrato's integral, so it needs no state.
 #[inline]
-fn cycles(synth: &Synth, hz: f64, t: f64) -> f64 {
-    if synth.lfo_target != LfoTarget::Pitch || synth.lfo_depth <= 1e-3 {
-        return hz * t;
+fn cycles(synth: &Synth, hz: f64, t: f64, expr: &Expression) -> f64 {
+    let depth = expr.lfo_depth(synth, t);
+    let bent = expr.bent(t);
+    if synth.lfo_target != LfoTarget::Pitch || depth <= 1e-3 {
+        return hz * bent;
     }
     let rate = synth.lfo_rate_hz.max(0.01) as f64;
     let offset = match synth.lfo_waveform {
@@ -123,10 +218,10 @@ fn cycles(synth: &Synth, hz: f64, t: f64) -> f64 {
         _ => 0.0,
     };
     // The frequency swings by `depth` semitones either way, linearly.
-    let swing = synth.lfo_depth as f64 * std::f64::consts::LN_2 / 12.0;
+    let swing = depth * std::f64::consts::LN_2 / 12.0;
     let integral =
         lfo_integral(synth.lfo_waveform, rate * t + offset) - lfo_integral(synth.lfo_waveform, offset);
-    hz * (t + swing * integral / rate)
+    hz * (bent + swing * integral / rate)
 }
 
 /// White noise for sample `index` of a note, the same every time it is played.
@@ -144,12 +239,34 @@ fn noise(seed: u64, index: u64) -> f64 {
 /// The voice of `pitch` at `velocity` (0–1), `t` seconds after note-on, before the filter.
 #[inline]
 pub fn voice(synth: &Synth, pitch: u8, velocity: f64, t: f64, gate: f64, sample_rate: f64) -> f64 {
+    voice_with(
+        synth,
+        pitch,
+        velocity,
+        t,
+        gate,
+        sample_rate,
+        &Expression::default(),
+    )
+}
+
+/// [`voice`], played with `expr`.
+#[inline]
+pub fn voice_with(
+    synth: &Synth,
+    pitch: u8,
+    velocity: f64,
+    t: f64,
+    gate: f64,
+    sample_rate: f64,
+    expr: &Expression,
+) -> f64 {
     let env = envelope(synth, t, gate);
     if env <= 0.0 {
         return 0.0;
     }
-    let hz = midi_to_hz(pitch as f64);
-    let phase = cycles(synth, hz, t);
+    let hz = midi_to_hz(pitch as f64) * expr.ratio(t);
+    let phase = cycles(synth, midi_to_hz(pitch as f64), t, expr);
     let mut v = oscillator(synth.waveform, phase, hz / sample_rate);
     if synth.detune_cents.abs() > 0.01 {
         let ratio = 2f64.powf(synth.detune_cents as f64 / 1200.0);
@@ -166,8 +283,9 @@ pub fn voice(synth: &Synth, pitch: u8, velocity: f64, t: f64, gate: f64, sample_
         let index = (t * sample_rate).round() as u64;
         v += level * noise(pitch as u64 + 1, index);
     }
-    if synth.lfo_target == LfoTarget::Volume && synth.lfo_depth > 1e-3 {
-        let depth = synth.lfo_depth.clamp(0.0, 1.0) as f64;
+    let depth = expr.lfo_depth(synth, t);
+    if synth.lfo_target == LfoTarget::Volume && depth > 1e-3 {
+        let depth = depth.clamp(0.0, 1.0);
         v *= 1.0 - depth * (0.5 - 0.5 * lfo(synth, t));
     }
     v * env * velocity
@@ -185,9 +303,15 @@ pub fn filter_type(synth: &Synth) -> FilterType {
 /// The cutoff `t` seconds after note-on, moved by the filter envelope and the LFO.
 #[inline]
 pub fn cutoff(synth: &Synth, t: f64, gate: f64, sample_rate: f64) -> f32 {
+    cutoff_with(synth, t, gate, sample_rate, &Expression::default())
+}
+
+/// [`cutoff`], played with `expr`.
+#[inline]
+fn cutoff_with(synth: &Synth, t: f64, gate: f64, sample_rate: f64, expr: &Expression) -> f32 {
     let mut octaves = synth.filter_env as f64 * filter_envelope(synth, t, gate);
     if synth.lfo_target == LfoTarget::Cutoff {
-        octaves += synth.lfo_depth as f64 * lfo(synth, t);
+        octaves += expr.lfo_depth(synth, t) * lfo(synth, t);
     }
     (synth.cutoff_hz as f64 * 2f64.powf(octaves)).clamp(20.0, sample_rate * 0.45) as f32
 }
@@ -210,13 +334,15 @@ pub fn render_voice(
     sample_rate: f64,
     t0: f64,
     level: f64,
+    expr: &Expression,
     l: &mut [f32],
     r: &mut [f32],
 ) {
-    if !synth.moving_cutoff() {
+    let modulated_cutoff = synth.lfo_target == LfoTarget::Cutoff && !expr.modulation.is_empty();
+    if !synth.moving_cutoff() && !modulated_cutoff {
         for (i, (a, b)) in l.iter_mut().zip(r.iter_mut()).enumerate() {
             let t = t0 + i as f64 / sample_rate;
-            let v = (voice(synth, pitch, velocity, t, gate, sample_rate) * level) as f32;
+            let v = (voice_with(synth, pitch, velocity, t, gate, sample_rate, expr) * level) as f32;
             *a += v;
             *b += v;
         }
@@ -233,13 +359,13 @@ pub fn render_voice(
         if k == -settle || index % CUTOFF_EVERY == 0 {
             f.set(
                 kind,
-                cutoff(synth, t, gate, sample_rate),
+                cutoff_with(synth, t, gate, sample_rate, expr),
                 synth.resonance,
                 0.0,
                 srf,
             );
         }
-        let y = f.process((voice(synth, pitch, velocity, t, gate, sample_rate) * level) as f32);
+        let y = f.process((voice_with(synth, pitch, velocity, t, gate, sample_rate, expr) * level) as f32);
         if k >= 0 {
             l[k as usize] += y;
             r[k as usize] += y;
@@ -322,10 +448,12 @@ mod tests {
         };
         let hz = 440.0;
         // After whole LFO cycles the note has made as many cycles as without vibrato.
-        assert!((cycles(&s, hz, 0.5) - hz * 0.5).abs() < 1e-9);
+        assert!((cycles(&s, hz, 0.5, &Expression::default()) - hz * 0.5).abs() < 1e-9);
         // A quarter of the way through the LFO is at its highest: about a semitone sharp.
         let dt = 1e-5;
-        let now = (cycles(&s, hz, 0.0625 + dt) - cycles(&s, hz, 0.0625 - dt)) / (2.0 * dt);
+        let now = (cycles(&s, hz, 0.0625 + dt, &Expression::default())
+            - cycles(&s, hz, 0.0625 - dt, &Expression::default()))
+            / (2.0 * dt);
         assert!((now / hz - 2f64.powf(1.0 / 12.0)).abs() < 0.003, "{now}");
     }
 
@@ -377,7 +505,8 @@ mod tests {
         let sr = 48_000.0;
         let n = 8192;
         let (mut whole_l, mut whole_r) = (vec![0.0; n], vec![0.0; n]);
-        render_voice(&s, 48, 1.0, 0.1, sr, 0.0, 1.0, &mut whole_l, &mut whole_r);
+        let none = Expression::default();
+        render_voice(&s, 48, 1.0, 0.1, sr, 0.0, 1.0, &none, &mut whole_l, &mut whole_r);
         let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
         for at in (0..n).step_by(300) {
             let end = (at + 300).min(n);
@@ -389,6 +518,7 @@ mod tests {
                 sr,
                 at as f64 / sr,
                 1.0,
+                &none,
                 &mut l[at..end],
                 &mut r[at..end],
             );

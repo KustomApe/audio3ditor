@@ -1114,6 +1114,9 @@ pub struct MidiClip {
     /// How many times the clip plays its `length` of notes in a row, as for an audio clip.
     #[serde(default = "once", skip_serializing_if = "plays_once")]
     pub repeat: f64,
+    /// Pitch bend, modulation and the sustain pedal through the clip.
+    #[serde(default, skip_serializing_if = "Controls::is_empty")]
+    pub controls: Controls,
 }
 
 impl MidiClip {
@@ -1123,7 +1126,122 @@ impl MidiClip {
             notes,
             scale: None,
             repeat: 1.0,
+            controls: Controls::default(),
         }
+    }
+}
+
+/// A MIDI controller a clip can change as it plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Controller {
+    /// -1 to 1: down or up by [`BEND_SEMITONES`].
+    PitchBend,
+    /// The modulation wheel (CC 1), 0 to 1: deepens the synth's LFO.
+    Modulation,
+    /// The sustain pedal (CC 64), down from 0.5: notes let go of sound on until it comes up.
+    Sustain,
+}
+
+impl Controller {
+    pub const ALL: [Controller; 3] = [Controller::PitchBend, Controller::Modulation, Controller::Sustain];
+
+    /// The lowest value it takes; the highest is 1.
+    pub fn min(self) -> f32 {
+        match self {
+            Controller::PitchBend => -1.0,
+            _ => 0.0,
+        }
+    }
+}
+
+/// How far a full pitch bend takes a note, in semitones.
+pub const BEND_SEMITONES: f64 = 2.0;
+
+/// A controller's `value` from `at` beats into its clip.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ControlPoint {
+    pub at: f64,
+    pub value: f32,
+}
+
+/// The controllers of a MIDI clip: each a list of points in order, the value of each holding until
+/// the next, and 0 before the first.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Controls {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pitch_bend: Vec<ControlPoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modulation: Vec<ControlPoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sustain: Vec<ControlPoint>,
+}
+
+impl Controls {
+    pub fn is_empty(&self) -> bool {
+        Controller::ALL.iter().all(|&c| self.lane(c).is_empty())
+    }
+
+    pub fn lane(&self, c: Controller) -> &[ControlPoint] {
+        match c {
+            Controller::PitchBend => &self.pitch_bend,
+            Controller::Modulation => &self.modulation,
+            Controller::Sustain => &self.sustain,
+        }
+    }
+
+    pub fn lane_mut(&mut self, c: Controller) -> &mut Vec<ControlPoint> {
+        match c {
+            Controller::PitchBend => &mut self.pitch_bend,
+            Controller::Modulation => &mut self.modulation,
+            Controller::Sustain => &mut self.sustain,
+        }
+    }
+
+    /// Controller `c`'s value at `at` beats: the last point's at or before it.
+    pub fn value(&self, c: Controller, at: f64) -> f32 {
+        let lane = self.lane(c);
+        let i = lane.partition_point(|p| p.at <= at);
+        i.checked_sub(1).map_or(0.0, |i| lane[i].value)
+    }
+
+    /// Whether the sustain pedal is down at `at` beats.
+    pub fn sustained(&self, at: f64) -> bool {
+        self.value(Controller::Sustain, at) >= 0.5
+    }
+
+    /// When a key let go at `at` beats stops being held: then, or when the sustain pedal next
+    /// comes up if it is down; none when it stays down.
+    pub fn released(&self, at: f64) -> Option<f64> {
+        if !self.sustained(at) {
+            return Some(at);
+        }
+        self.sustain
+            .iter()
+            .find(|p| p.at > at && p.value < 0.5)
+            .map(|p| p.at)
+    }
+
+    /// The points of every controller, moved `by` beats, keeping those from 0 to `length` and
+    /// starting each again at 0 with the value it had there.
+    pub fn shifted(&self, by: f64, length: f64) -> Controls {
+        let mut out = Controls::default();
+        for c in Controller::ALL {
+            let lane = out.lane_mut(c);
+            let at_start = self.value(c, -by);
+            if at_start != 0.0 {
+                lane.push(ControlPoint {
+                    at: 0.0,
+                    value: at_start,
+                });
+            }
+            lane.extend(
+                self.lane(c)
+                    .iter()
+                    .map(|p| ControlPoint { at: p.at + by, ..*p })
+                    .filter(|p| p.at > 0.0 && p.at < length),
+            );
+        }
+        out
     }
 }
 
@@ -2639,6 +2757,29 @@ mod tests {
         p.track_mut(t).unwrap().input = third;
         let json = serde_json::to_string(p.track(t).unwrap()).unwrap();
         assert_eq!(serde_json::from_str::<Track>(&json).unwrap().input, third);
+    }
+
+    #[test]
+    fn controllers_hold_each_value_to_the_next() {
+        let point = |at, value| ControlPoint { at, value };
+        let c = Controls {
+            sustain: vec![point(1.0, 1.0), point(3.0, 0.0), point(5.0, 1.0)],
+            pitch_bend: vec![point(2.0, -0.5)],
+            ..Controls::default()
+        };
+        assert_eq!(c.value(Controller::PitchBend, 1.0), 0.0);
+        assert_eq!(c.value(Controller::PitchBend, 2.0), -0.5);
+        assert_eq!(
+            (c.released(0.5), c.released(2.0), c.released(6.0)),
+            (Some(0.5), Some(3.0), None)
+        );
+        // From beat 2 for 3 beats: the pedal starts down, and comes up at 1.
+        let s = c.shifted(-2.0, 3.0);
+        assert_eq!(s.sustain, [point(0.0, 1.0), point(1.0, 0.0)]);
+        assert_eq!(s.pitch_bend, [point(0.0, -0.5)]);
+        assert!(Controls::default().is_empty() && !s.is_empty());
+        let json = serde_json::to_string(&MidiClip::new(1.0, Vec::new())).unwrap();
+        assert!(!json.contains("controls"));
     }
 
     #[test]
