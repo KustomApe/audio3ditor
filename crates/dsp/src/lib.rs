@@ -192,6 +192,8 @@ pub struct Engine {
     aligner: stretch::Aligner,
     /// The frames of clips stretched in the frequency domain.
     vocoder: vocoder::Vocoder,
+    /// What the tracks in each folder send it this block, after their faders.
+    folders: HashMap<Id, (Vec<f32>, Vec<f32>)>,
 }
 
 /// A key pressed on `track`, `age` seconds ago; `gate` is how long it was held, or infinite while
@@ -235,6 +237,7 @@ impl Engine {
             live_controls: HashMap::new(),
             aligner: stretch::Aligner::default(),
             vocoder: vocoder::Vocoder::default(),
+            folders: HashMap::new(),
         }
     }
 
@@ -385,7 +388,16 @@ impl Engine {
             state.l[..n].fill(0.0);
             state.r[..n].fill(0.0);
         }
-        let any_solo = project.any_solo();
+        self.folders
+            .retain(|id, _| project.track(*id).is_some_and(|t| t.kind == TrackKind::Folder));
+        for t in project.tracks.iter().filter(|t| t.kind == TrackKind::Folder) {
+            let (l, r) = self
+                .folders
+                .entry(t.id)
+                .or_insert_with(|| (vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK]));
+            l[..n].fill(0.0);
+            r[..n].fill(0.0);
+        }
         let watch = meters.and_then(Meters::watched);
         let mut heard = false;
         let beat = project.secs_to_beats(t0);
@@ -407,20 +419,29 @@ impl Engine {
             r[..n].fill(0.0);
         }
 
-        // Tracks that others listen to come first.
-        for index in project.mix_order() {
+        // Tracks that others listen to come first, and folders after the tracks in them.
+        let mut order = project.mix_order();
+        order.sort_by_key(|&i| project.tracks[i].kind == TrackKind::Folder);
+        for index in order {
             let track = &project.tracks[index];
             let state = self.tracks.entry(track.id).or_default();
             let (l, r) = (&mut self.track_l[..n], &mut self.track_r[..n]);
             l.fill(0.0);
             r.fill(0.0);
-            let audible = !track.mute && (!any_solo || track.solo);
+            let audible = project.audible(track);
+            let folder = project.folder_of(track).map(|f| f.id);
             let key = sources.contains(&track.id);
             if !audible && !key {
                 self.peaks.push((track.id, [0.0; 2]));
                 continue;
             }
-            if let Some(frozen) = &track.frozen {
+            if track.kind == TrackKind::Folder {
+                if let Some((fl, fr)) = self.folders.get(&track.id) {
+                    l.copy_from_slice(&fl[..n]);
+                    r.copy_from_slice(&fr[..n]);
+                }
+                state.rack.process(project, track, l, r, srf, clock, &self.keys);
+            } else if let Some(frozen) = &track.frozen {
                 if playing {
                     render_frozen(project, frozen, t0, sr, l, r);
                 }
@@ -469,12 +490,17 @@ impl Engine {
             let mut peak = [0.0f32; 2];
             let watched = watch == Some(track.id);
             heard |= watched;
+            // Into its folder, or the mix.
+            let (out_l, out_r) = match folder.and_then(|f| self.folders.get_mut(&f)) {
+                Some((fl, fr)) => (&mut fl[..n], &mut fr[..n]),
+                None => (&mut self.mix_l[..n], &mut self.mix_r[..n]),
+            };
             for i in 0..n {
                 let (a, b) = (l[i] * gl[i], r[i] * gr[i]);
                 peak[0] = peak[0].max(a.abs());
                 peak[1] = peak[1].max(b.abs());
-                self.mix_l[i] += a;
-                self.mix_r[i] += b;
+                out_l[i] += a;
+                out_r[i] += b;
                 if watched {
                     self.watched[i] = (a + b) * 0.5;
                 }
@@ -2332,6 +2358,42 @@ mod tests {
         let (a, b) = (peak(&clean), peak(&driven));
         assert!(a > 0.01, "{a}");
         assert!(b > 1.5 * a, "drive brings a soft pick up: {b} > {a}");
+    }
+
+    #[test]
+    fn folders_mix_their_tracks_as_a_bus() {
+        let mut p = Project::default();
+        let a = dc_track(&mut p, 0.25, 0.0, 1.0);
+        let b = dc_track(&mut p, 0.125, 0.0, 1.0);
+        dc_track(&mut p, 0.0625, 0.0, 1.0);
+        let folder = p.add_track(TrackKind::Folder);
+        for t in [a, b] {
+            p.track_mut(t).unwrap().parent = Some(folder);
+        }
+        let at = |p: &Project| render(p, 0.0, 10).0[5];
+        assert_eq!(at(&p), 0.4375, "everything plays");
+        p.track_mut(folder).unwrap().volume_db = -96.0;
+        assert!(
+            (at(&p) - 0.0625).abs() < 1e-4,
+            "the folder's fader turns its tracks down"
+        );
+        p.track_mut(folder).unwrap().volume_db = 0.0;
+        p.track_mut(folder).unwrap().pan = 1.0;
+        assert_eq!(at(&p), 0.0625, "it pans its tracks");
+        assert_eq!(render(&p, 0.0, 10).1[5], 0.4375);
+        p.track_mut(folder).unwrap().pan = 0.0;
+        p.track_mut(folder).unwrap().mute = true;
+        assert_eq!(at(&p), 0.0625, "muting it mutes its tracks");
+        p.track_mut(folder).unwrap().mute = false;
+        p.track_mut(folder).unwrap().solo = true;
+        assert_eq!(at(&p), 0.375, "soloing it solos its tracks");
+        p.track_mut(folder).unwrap().solo = false;
+        p.track_mut(b).unwrap().solo = true;
+        p.track_mut(folder).unwrap().volume_db = -6.0206;
+        assert!(
+            (at(&p) - 0.0625).abs() < 1e-4,
+            "a soloed track still plays through its folder"
+        );
     }
 
     #[test]

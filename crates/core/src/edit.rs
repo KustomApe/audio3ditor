@@ -30,6 +30,10 @@ pub fn add_source(project: &mut Project, name: impl Into<String>, data: AudioDat
 pub fn add_audio_clip(project: &mut Project, track: Id, source: Id, start: f64) -> Option<Id> {
     let src = project.sources.get(&source)?;
     let (name, length) = (src.name.clone(), src.data.duration());
+    // A folder has no clips of its own.
+    if project.track(track)?.kind == TrackKind::Folder {
+        return None;
+    }
     let id = project.alloc_id();
     project.track_mut(track)?.clips.push(Clip {
         id,
@@ -1654,8 +1658,13 @@ pub fn add_plugin_track(project: &mut Project, plugin: PluginInstance) -> Id {
     id
 }
 
-/// Deletes `track`. Compressors that listened to it listen to their own input again.
+/// Deletes `track`, and a folder's tracks with it. Compressors that listened to them listen to
+/// their own input again.
 pub fn delete_track(project: &mut Project, track: Id) {
+    let members: Vec<Id> = project.folder_tracks(track).map(|t| t.id).collect();
+    for member in members {
+        delete_track(project, member);
+    }
     project.tracks.retain(|t| t.id != track);
     let effects = project
         .tracks
@@ -1675,20 +1684,100 @@ pub fn delete_track(project: &mut Project, track: Id) {
 }
 
 /// Copies `track` with its clips, effects, sends and instrument to just below it, sharing the
-/// source audio. Returns the copy.
+/// source audio; a folder with its tracks, below them. Returns the copy.
 pub fn duplicate_track(project: &mut Project, track: Id) -> Option<Id> {
-    let i = project.tracks.iter().position(|t| t.id == track)?;
-    let mut copy = project.tracks[i].clone();
-    copy.id = project.alloc_id();
-    copy.name = format!("{} copy", copy.name);
-    copy.solo = false;
-    copy.armed = false;
-    for clip in &mut copy.clips {
-        clip.id = project.alloc_id();
+    let (i, end) = track_block(project, track)?;
+    let mut copies: Vec<Track> = project.tracks[i..end].to_vec();
+    let folder = project.alloc_id();
+    for (k, copy) in copies.iter_mut().enumerate() {
+        copy.id = if k == 0 { folder } else { project.alloc_id() };
+        if k > 0 {
+            copy.parent = Some(folder);
+        }
+        copy.solo = false;
+        copy.armed = false;
+        for clip in &mut copy.clips {
+            clip.id = project.alloc_id();
+        }
     }
-    let id = copy.id;
-    project.tracks.insert(i + 1, copy);
-    Some(id)
+    copies[0].name = format!("{} copy", copies[0].name);
+    project.tracks.splice(end..end, copies);
+    Some(folder)
+}
+
+/// Where `track` and, for a folder, the tracks in it are in the list: the first index and the one
+/// after the last.
+fn track_block(project: &Project, track: Id) -> Option<(usize, usize)> {
+    let i = project.tracks.iter().position(|t| t.id == track)?;
+    let end = i
+        + 1
+        + project.tracks[i + 1..]
+            .iter()
+            .take_while(|t| t.parent == Some(track))
+            .count();
+    Some((i, end))
+}
+
+/// Puts `track` into `folder`, as its last track, or into a new folder just above it when that is
+/// none. A folder can't go into a folder. Returns the folder.
+pub fn move_to_folder(project: &mut Project, track: Id, folder: Option<Id>) -> Option<Id> {
+    let t = project.track(track)?;
+    if t.kind == TrackKind::Folder || folder == Some(track) {
+        return None;
+    }
+    let color = t.color;
+    let folder = match folder {
+        Some(f) => {
+            (project.track(f)?.kind == TrackKind::Folder).then_some(())?;
+            f
+        }
+        None => {
+            let f = project.add_track(TrackKind::Folder);
+            let mut new = project.tracks.pop().expect("just added");
+            new.color = color;
+            let i = project.tracks.iter().position(|t| t.id == track)?;
+            // Above the track, outside any folder it was in.
+            let i = match project.tracks[i].parent {
+                Some(p) => project.tracks.iter().position(|t| t.id == p).unwrap_or(i),
+                None => i,
+            };
+            project.tracks.insert(i, new);
+            f
+        }
+    };
+    let i = project.tracks.iter().position(|t| t.id == track)?;
+    let mut moved = project.tracks.remove(i);
+    moved.parent = Some(folder);
+    let (_, end) = track_block(project, folder)?;
+    project.tracks.insert(end, moved);
+    Some(folder)
+}
+
+/// Takes `track` out of its folder, to just below the folder's tracks.
+pub fn remove_from_folder(project: &mut Project, track: Id) {
+    let Some(folder) = project.track(track).and_then(|t| t.parent) else {
+        return;
+    };
+    let Some(i) = project.tracks.iter().position(|t| t.id == track) else {
+        return;
+    };
+    let mut moved = project.tracks.remove(i);
+    moved.parent = None;
+    let end = track_block(project, folder).map_or(project.tracks.len(), |(_, end)| end);
+    project.tracks.insert(end, moved);
+}
+
+/// Takes the tracks out of folder `folder` where they are, and deletes the folder.
+pub fn ungroup_folder(project: &mut Project, folder: Id) {
+    if project.track(folder).is_none_or(|f| f.kind != TrackKind::Folder) {
+        return;
+    }
+    for t in &mut project.tracks {
+        if t.parent == Some(folder) {
+            t.parent = None;
+        }
+    }
+    delete_track(project, folder);
 }
 
 /// Sets `track`'s height on the timeline, as a multiple of the usual height.
@@ -1698,15 +1787,39 @@ pub fn set_track_height(project: &mut Project, track: Id, height: f32) {
     }
 }
 
-/// Moves `track` one place up (`-1`) or down (`1`).
+/// Moves `track` one place up (`-1`) or down (`1`): a track in a folder among the folder's
+/// tracks, and a folder with its tracks past the track or folder beside it.
 pub fn move_track(project: &mut Project, track: Id, by: isize) {
     let Some(i) = project.tracks.iter().position(|t| t.id == track) else {
         return;
     };
-    let j = i as isize + by;
-    if j >= 0 && (j as usize) < project.tracks.len() {
-        project.tracks.swap(i, j as usize);
+    if let Some(parent) = project.tracks[i].parent {
+        let j = i as isize + by;
+        if j >= 0
+            && project
+                .tracks
+                .get(j as usize)
+                .is_some_and(|t| t.parent == Some(parent))
+        {
+            project.tracks.swap(i, j as usize);
+        }
+        return;
     }
+    let Some((from, to)) = track_block(project, track) else {
+        return;
+    };
+    // The block beside it: a track on its own, or a folder with its tracks.
+    let beside = if by < 0 {
+        let Some(before) = from.checked_sub(1) else { return };
+        let top = project.tracks[before].parent.unwrap_or(project.tracks[before].id);
+        track_block(project, top)
+    } else {
+        project.tracks.get(to).and_then(|t| track_block(project, t.id))
+    };
+    let Some((a, b)) = beside else { return };
+    let moved: Vec<Track> = project.tracks.drain(from..to).collect();
+    let at = if by < 0 { a } else { b - moved.len() };
+    project.tracks.splice(at..at, moved);
 }
 
 /// Two positions closer than this, in beats, are the same place.
@@ -2097,6 +2210,64 @@ mod tests {
         delete_track(&mut p, kick);
         assert_eq!(p.track(bass).unwrap().effects[0].kind.sidechain(), None);
         assert_eq!(p.master.effects[0].kind.sidechain(), None);
+    }
+
+    #[test]
+    fn folders_group_tracks_and_move_with_them() {
+        let mut p = Project::default();
+        let a = p.add_track(TrackKind::Audio);
+        let b = p.add_track(TrackKind::Instrument);
+        let c = p.add_track(TrackKind::Audio);
+        let order = |p: &Project| p.tracks.iter().map(|t| t.id).collect::<Vec<Id>>();
+
+        // A new folder goes above the track, and the next track joins it at its end.
+        let f = move_to_folder(&mut p, b, None).unwrap();
+        assert_eq!(order(&p), vec![a, f, b, c]);
+        assert_eq!(p.track(f).unwrap().kind, TrackKind::Folder);
+        assert_eq!(move_to_folder(&mut p, a, Some(f)), Some(f));
+        assert_eq!(order(&p), vec![f, b, a, c]);
+        assert_eq!(
+            move_to_folder(&mut p, f, Some(f)),
+            None,
+            "a folder can't go in a folder"
+        );
+        assert_eq!(move_to_folder(&mut p, c, Some(a)), None, "only into a folder");
+        let s = add_source(&mut p, "x", AudioData::default());
+        assert!(
+            add_audio_clip(&mut p, f, s, 0.0).is_none(),
+            "a folder has no clips"
+        );
+
+        // Tracks move within their folder; the folder moves as a whole.
+        move_track(&mut p, b, -1);
+        assert_eq!(order(&p), vec![f, b, a, c], "not out of the top of its folder");
+        move_track(&mut p, b, 1);
+        assert_eq!(order(&p), vec![f, a, b, c]);
+        move_track(&mut p, f, 1);
+        assert_eq!(order(&p), vec![c, f, a, b], "past the track below");
+        move_track(&mut p, c, 1);
+        assert_eq!(order(&p), vec![f, a, b, c], "a track moves past a whole folder");
+
+        // A copy of the folder copies its tracks, below them.
+        let copy = duplicate_track(&mut p, f).unwrap();
+        assert_eq!(p.tracks.len(), 7);
+        assert_eq!(p.tracks[3].id, copy);
+        assert_eq!(p.folder_tracks(copy).count(), 2);
+        assert!(p.tracks[4..6].iter().all(|t| t.parent == Some(copy)));
+        assert_eq!(p.tracks[6].id, c);
+
+        // Out of a folder, a track goes below it.
+        remove_from_folder(&mut p, a);
+        assert_eq!(order(&p)[..3], [f, b, a]);
+        assert_eq!(p.track(a).unwrap().parent, None);
+
+        // Ungrouping keeps the tracks; deleting the folder deletes them.
+        ungroup_folder(&mut p, copy);
+        assert_eq!(p.tracks.len(), 6);
+        assert!(p.tracks.iter().all(|t| t.parent != Some(copy)));
+        delete_track(&mut p, f);
+        assert!(p.track(b).is_none(), "its tracks go with it");
+        assert_eq!(p.tracks.len(), 4);
     }
 
     #[test]

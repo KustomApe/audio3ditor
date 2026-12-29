@@ -2036,7 +2036,20 @@ impl App {
                     self.add_track(TrackKind::Instrument);
                     ui.close_menu();
                 }
+                if ui.button(tr("New Folder")).clicked() {
+                    self.add_track(TrackKind::Folder);
+                    ui.close_menu();
+                }
                 if let Some(id) = self.selected_track {
+                    let folder = self
+                        .session
+                        .project
+                        .track(id)
+                        .is_some_and(|t| t.kind == TrackKind::Folder);
+                    if !folder && ui.button(tr("Move to New Folder")).clicked() {
+                        edit::move_to_folder(&mut self.session.project, id, None);
+                        ui.close_menu();
+                    }
                     ui.separator();
                     if ui.button(tr("Move Up")).clicked() {
                         edit::move_track(&mut self.session.project, id, -1);
@@ -2052,13 +2065,14 @@ impl App {
                     }
                     ui.separator();
                     let frozen = self.session.project.track(id).is_some_and(|t| t.frozen.is_some());
-                    if ui.button(tr("Bounce in Place")).clicked() {
+                    if !folder && ui.button(tr("Bounce in Place")).clicked() {
                         self.bounce_track(id);
                         ui.close_menu();
                     }
-                    if ui
-                        .button(if frozen { tr("Unfreeze") } else { tr("Freeze") })
-                        .clicked()
+                    if !folder
+                        && ui
+                            .button(if frozen { tr("Unfreeze") } else { tr("Freeze") })
+                            .clicked()
                     {
                         self.toggle_freeze(id);
                         ui.close_menu();

@@ -136,6 +136,17 @@ macro_rules! trf {
 
 /// The Japanese for each English text on screen.
 const JA: &[(&str, &str)] = &[
+    ("New Folder", "新規フォルダ"),
+    ("Move to New Folder", "新しいフォルダに入れる"),
+    ("Move to Folder", "フォルダに入れる"),
+    ("Remove from Folder", "フォルダから出す"),
+    ("Ungroup Folder", "フォルダを解除"),
+    (
+        "Keep the tracks where they are and remove the folder",
+        "トラックはそのままにフォルダだけを取り除きます",
+    ),
+    ("Show the folder's tracks", "フォルダのトラックを表示"),
+    ("Hide the folder's tracks", "フォルダのトラックを隠す"),
     ("Rhythmic (drums, voice)", "リズム向け (ドラム・声)"),
     ("Tonal (chords, pads)", "和音向け (コード・パッド)"),
     (

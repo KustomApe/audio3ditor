@@ -94,6 +94,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             ui.label(
                                 RichText::new(match (&track.kind, &track.plugin) {
                                     (TrackKind::Audio, _) => "audio",
+                                    (TrackKind::Folder, _) => "folder",
                                     (_, None) => "synth",
                                     (_, Some(p)) => match p.engine {
                                         audio3ditor_types::PluginEngine::Drums(_) => "drums",

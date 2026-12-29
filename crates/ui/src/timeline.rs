@@ -90,11 +90,20 @@ pub(crate) struct Geometry {
 /// how tall each one's automation lanes are.
 fn track_tops(app: &App) -> (Vec<f32>, Vec<f32>) {
     let h = app.view.track_height;
+    let p = &app.session.project;
     let mut tops = vec![0.0];
     let mut automation = Vec::new();
-    for t in &app.session.project.tracks {
-        let lanes = automation::shown(t).count() as f32 * automation::LANE_H;
-        tops.push(tops[tops.len() - 1] + h * t.height + lanes);
+    for t in &p.tracks {
+        // A track folded away in its folder takes no room.
+        let (height, lanes) = if p.hidden(t) {
+            (0.0, 0.0)
+        } else {
+            (
+                h * t.height,
+                automation::shown(t).count() as f32 * automation::LANE_H,
+            )
+        };
+        tops.push(tops[tops.len() - 1] + height + lanes);
         automation.push(lanes);
     }
     (tops, automation)
@@ -149,6 +158,37 @@ impl Geometry {
         }
         let i = self.tops.partition_point(|&top| top <= at).checked_sub(1)?;
         (i < count.min(self.tops.len() - 1)).then_some(i)
+    }
+}
+
+/// How far in from its folder a track in one has its header.
+const FOLDER_INSET: f32 = 10.0;
+
+/// A folder's lane: where the clips of its tracks are, in their colors, as thin bars.
+fn folder_overview(
+    painter: &egui::Painter,
+    geo: &Geometry,
+    p: &Project,
+    folder: &audio3ditor_types::Track,
+    lane: Rect,
+) {
+    let tempo = p.tempo();
+    let tracks: Vec<&audio3ditor_types::Track> = p.folder_tracks(folder.id).collect();
+    let rows = tracks.len().max(1) as f32;
+    let inner = lane.shrink2(vec2(0.0, 6.0));
+    let h = (inner.height() / rows).clamp(2.0, 8.0);
+    for (k, t) in tracks.iter().enumerate() {
+        let color = theme::track_color(t.color).gamma_multiply(if p.audible(t) { 0.8 } else { 0.3 });
+        let y = inner.top() + k as f32 * (inner.height() / rows);
+        for c in &t.clips {
+            let r = Rect::from_min_max(
+                pos2(geo.x(c.start), y),
+                pos2(geo.x(c.end(&tempo)).max(geo.x(c.start) + 2.0), y + h),
+            );
+            if r.intersects(geo.lanes) {
+                painter.rect_filled(r, CornerRadius::same(1), color);
+            }
+        }
     }
 }
 
@@ -523,7 +563,12 @@ fn clips_in(app: &App, geo: &Geometry, rect: Rect) -> Vec<Id> {
     }
     let p = &app.session.project;
     let mut ids = Vec::new();
-    for (i, track) in p.tracks.iter().enumerate().filter(|(_, t)| t.frozen.is_none()) {
+    for (i, track) in p
+        .tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.frozen.is_none() && !p.hidden(t))
+    {
         let lane = geo.lane(i);
         for clip in &track.clips {
             if clip_rect(geo, lane, clip.start, clip.end(&p.tempo())).intersects(rect) {
@@ -933,6 +978,9 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
     let tempo = p.tempo();
     for (i, track) in p.tracks.iter().enumerate() {
         let lane = geo.lane(i);
+        if lane.height() <= 0.0 {
+            continue;
+        }
         let fill = if Some(track.id) == app.selected_track {
             theme::LANE_SELECTED
         } else if i % 2 == 0 {
@@ -960,11 +1008,15 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
 
     for (i, track) in p.tracks.iter().enumerate() {
         let lane = geo.lane(i);
-        if !lane.intersects(geo.lanes) {
+        if lane.height() <= 0.0 || !lane.intersects(geo.lanes) {
             continue;
         }
         let color = theme::track_color(track.color);
-        let dim = track.mute || (p.any_solo() && !track.solo) || track.frozen.is_some();
+        if track.kind == TrackKind::Folder {
+            folder_overview(&painter, geo, p, track, lane);
+            continue;
+        }
+        let dim = !p.audible(track) || track.frozen.is_some();
         if let Some(f) = &track.frozen {
             let end = audio3ditor_core::bounce::frozen_end(p, f);
             let r = Rect::from_min_max(
@@ -1361,7 +1413,6 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(geo.headers));
     child.set_clip_rect(geo.headers);
     let ui = &mut child;
-    let any_solo = app.session.project.any_solo();
     let input_count = app.input_channel_count();
     let mut select = None;
     let mut delete = None;
@@ -1374,17 +1425,35 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     let mut bounce = None;
     let mut freeze = None;
     let mut show_lane = None;
+    let mut into_folder = None;
+    let mut out_of_folder = None;
+    let mut ungroup = None;
     let position = app.position_beats();
     let count = app.session.project.tracks.len();
+    let folders: Vec<(Id, String)> = app
+        .session
+        .project
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Folder)
+        .map(|t| (t.id, t.name.clone()))
+        .collect();
     for i in 0..count {
         let lane = geo.lane(i);
+        // Tracks in a folder sit a step in from it.
+        let inset = if app.session.project.tracks[i].parent.is_some() {
+            FOLDER_INSET
+        } else {
+            0.0
+        };
         let rect = Rect::from_min_max(
-            pos2(geo.headers.left(), lane.top()),
+            pos2(geo.headers.left() + inset, lane.top()),
             pos2(geo.headers.right(), lane.bottom()),
         );
-        if !rect.intersects(geo.headers) {
+        if lane.height() <= 0.0 || !rect.intersects(geo.headers) {
             continue;
         }
+        let silent = !app.session.project.audible(&app.session.project.tracks[i]);
         let selected = app.selected_track == Some(app.session.project.tracks[i].id);
         let meter = app
             .track_meters
@@ -1429,23 +1498,55 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                 ui.close_menu();
             }
             ui.separator();
-            if ui.button(tr("Bounce in Place")).clicked() {
-                bounce = Some(track.id);
-                ui.close_menu();
-            }
-            if ui
-                .button(if track.frozen.is_some() {
-                    tr("Unfreeze")
-                } else {
-                    tr("Freeze")
-                })
-                .on_hover_text(tr(
-                    "Play a render of the track instead of its instrument and effects",
-                ))
-                .clicked()
-            {
-                freeze = Some(track.id);
-                ui.close_menu();
+            if track.kind == TrackKind::Folder {
+                if ui
+                    .button(tr("Ungroup Folder"))
+                    .on_hover_text(tr("Keep the tracks where they are and remove the folder"))
+                    .clicked()
+                {
+                    ungroup = Some(track.id);
+                    ui.close_menu();
+                }
+            } else {
+                if ui.button(tr("Move to New Folder")).clicked() {
+                    into_folder = Some((track.id, None));
+                    ui.close_menu();
+                }
+                let others: Vec<&(Id, String)> =
+                    folders.iter().filter(|(f, _)| track.parent != Some(*f)).collect();
+                if !others.is_empty() {
+                    ui.menu_button(tr("Move to Folder"), |ui| {
+                        for (f, name) in others {
+                            if ui.button(name).clicked() {
+                                into_folder = Some((track.id, Some(*f)));
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                }
+                if track.parent.is_some() && ui.button(tr("Remove from Folder")).clicked() {
+                    out_of_folder = Some(track.id);
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button(tr("Bounce in Place")).clicked() {
+                    bounce = Some(track.id);
+                    ui.close_menu();
+                }
+                if ui
+                    .button(if track.frozen.is_some() {
+                        tr("Unfreeze")
+                    } else {
+                        tr("Freeze")
+                    })
+                    .on_hover_text(tr(
+                        "Play a render of the track instead of its instrument and effects",
+                    ))
+                    .clicked()
+                {
+                    freeze = Some(track.id);
+                    ui.close_menu();
+                }
             }
             if let Some(toggle) = automation::menu(ui, &*track) {
                 show_lane = Some((track.id, toggle));
@@ -1499,6 +1600,7 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
             Stroke::new(1.0_f32, theme::BG),
         );
         let kind = match (track.frozen.is_some(), track.kind) {
+            (_, TrackKind::Folder) => "FOLDER",
             (true, _) => "❄ FROZEN",
             (_, TrackKind::Audio) => "AUDIO",
             (_, TrackKind::Instrument) => "SYNTH",
@@ -1511,7 +1613,21 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
             theme::TEXT_DIM,
         );
 
-        let x = rect.left() + 12.0;
+        let mut x = rect.left() + 12.0;
+        if track.kind == TrackKind::Folder {
+            // Fold its tracks away, or open them out.
+            let r = Rect::from_min_size(pos2(x - 2.0, rect.top() + 6.0), vec2(16.0, 18.0));
+            let arrow = if track.collapsed { "▶" } else { "▼" };
+            let tip = if track.collapsed {
+                tr("Show the folder's tracks")
+            } else {
+                tr("Hide the folder's tracks")
+            };
+            if widgets::toggle(ui, r, false, arrow, theme::ACCENT, tip).clicked() {
+                track.collapsed = !track.collapsed;
+            }
+            x += 18.0;
+        }
         let name = egui::TextEdit::singleline(&mut track.name)
             .desired_width(140.0)
             .font(FontId::proportional(12.5))
@@ -1536,7 +1652,9 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
         };
         button(ui, &mut track.mute, "M", theme::MUTE, tr("Mute"));
         button(ui, &mut track.solo, "S", theme::SOLO, tr("Solo"));
-        button(ui, &mut track.armed, "R", theme::RECORD, tr("Arm for recording"));
+        if track.kind != TrackKind::Folder {
+            button(ui, &mut track.armed, "R", theme::RECORD, tr("Arm for recording"));
+        }
         if track.kind == TrackKind::Audio {
             button(
                 ui,
@@ -1567,7 +1685,7 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                 },
             );
         }
-        if any_solo && !track.solo || track.mute {
+        if silent {
             painter.text(
                 pos2(bx + 4.0, row + 9.0),
                 Align2::LEFT_CENTER,
@@ -1616,6 +1734,22 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
     }
     if let Some(id) = duplicate {
         app.duplicate_track(id);
+    }
+    if let Some((id, folder)) = into_folder {
+        if let Some(folder) = edit::move_to_folder(&mut app.session.project, id, folder) {
+            if let Some(f) = app.session.project.track_mut(folder) {
+                f.collapsed = false;
+            }
+        }
+    }
+    if let Some(id) = out_of_folder {
+        edit::remove_from_folder(&mut app.session.project, id);
+    }
+    if let Some(id) = ungroup {
+        edit::ungroup_folder(&mut app.session.project, id);
+        if app.selected_track == Some(id) {
+            app.selected_track = None;
+        }
     }
     if let Some((id, height, all)) = resize {
         let p = &mut app.session.project;
@@ -1735,5 +1869,15 @@ mod tests {
         assert_eq!((area.top(), area.height()), (200.0, 30.0));
         assert_eq!(geo.track_at(220.0, 3), Some(1), "its automation is part of it");
         assert_eq!(geo.automation_area(0).height(), 0.0);
+
+        // A track folded away in its folder takes no room, and is never the one under the pointer.
+        let geo = Geometry {
+            tops: vec![0.0, 50.0, 50.0, 75.0],
+            automation: Vec::new(),
+            ..geo
+        };
+        assert_eq!(geo.lane(1).height(), 0.0);
+        assert_eq!(geo.track_at(130.0, 3), Some(2));
+        assert_eq!(geo.track_at(129.0, 3), Some(0));
     }
 }
