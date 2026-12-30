@@ -2519,7 +2519,11 @@ impl Project {
         let name = match kind {
             TrackKind::Audio => format!("Audio {}", n + 1),
             TrackKind::Instrument => format!("Synth {}", n + 1),
-            TrackKind::Folder => format!("Folder {}", n + 1),
+            // Folders are counted among themselves.
+            TrackKind::Folder => format!(
+                "Folder {}",
+                self.tracks.iter().filter(|t| t.kind == TrackKind::Folder).count() + 1
+            ),
         };
         self.tracks.push(Track {
             id,

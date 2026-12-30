@@ -2317,6 +2317,11 @@ mod tests {
         // A new folder goes above the track, and the next track joins it at its end.
         let f = move_to_folder(&mut p, b, None).unwrap();
         assert_eq!(order(&p), vec![a, f, b, c]);
+        assert_eq!(
+            p.track(f).unwrap().name,
+            "Folder 1",
+            "folders are counted among themselves"
+        );
         assert_eq!(p.track(f).unwrap().kind, TrackKind::Folder);
         assert_eq!(move_to_folder(&mut p, a, Some(f)), Some(f));
         assert_eq!(order(&p), vec![f, b, a, c]);

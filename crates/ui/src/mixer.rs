@@ -120,12 +120,15 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                 RichText::new("S").color(if on { theme::SOLO } else { theme::TEXT }),
                             )
                             .on_hover_text(tr("Solo"));
-                            let on = track.armed;
-                            ui.toggle_value(
-                                &mut track.armed,
-                                RichText::new("R").color(if on { theme::RECORD } else { theme::TEXT }),
-                            )
-                            .on_hover_text(tr("Arm for recording"));
+                            // A folder records nothing of its own.
+                            if track.kind != TrackKind::Folder {
+                                let on = track.armed;
+                                ui.toggle_value(
+                                    &mut track.armed,
+                                    RichText::new("R").color(if on { theme::RECORD } else { theme::TEXT }),
+                                )
+                                .on_hover_text(tr("Arm for recording"));
+                            }
                             if track.kind == TrackKind::Audio {
                                 let on = track.monitor;
                                 ui.toggle_value(
