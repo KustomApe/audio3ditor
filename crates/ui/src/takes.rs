@@ -64,7 +64,8 @@ pub fn input(app: &mut App, ui: &mut Ui, geo: &Geometry) {
         }
         let beat = |app: &App, x: f32| app.snap_round(geo.beat(x), modifiers).max(0.0);
         if response.drag_started() {
-            if let Some(pos) = response.interact_pointer_pos() {
+            // From where the button went down, not where the drag was first noticed.
+            if let Some(pos) = ui.input(|i| i.pointer.press_origin()) {
                 app.take_drag = Some(TakeDrag {
                     track,
                     take: k,

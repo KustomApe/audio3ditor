@@ -57,6 +57,15 @@ pub fn setup(ctx: &egui::Context) {
             }
         }
     }
+    // The ⇧, ⌥ and ⌫ of shortcuts, which the other fonts lack.
+    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/Apple Symbols.ttf") {
+        fonts
+            .font_data
+            .insert("symbols".into(), Arc::new(FontData::from_owned(bytes)));
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().push("symbols".into());
+        }
+    }
     ctx.set_fonts(fonts);
 
     let mut style = (*ctx.style()).clone();
