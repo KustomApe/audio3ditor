@@ -1075,14 +1075,17 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
                 },
                 color.gamma_multiply(if dim { 0.4 } else { 0.85 }),
             );
-            let name_clip = painter.with_clip_rect(head.intersect(geo.lanes));
-            name_clip.text(
-                pos2(r.left() + 5.0, head.center().y),
-                Align2::LEFT_CENTER,
-                clip_label(p, clip),
-                FontId::proportional(11.0),
-                Color32::from_black_alpha(220),
-            );
+            // The name, shortened to end before the loop handle, or left out where there's no room.
+            let room = r.width() - 5.0 - EDGE;
+            if let Some(label) = fit_label(ui, &clip_label(p, clip), CLIP_NAME_FONT, room) {
+                painter.with_clip_rect(head.intersect(geo.lanes)).text(
+                    pos2(r.left() + 5.0, head.center().y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    FontId::proportional(CLIP_NAME_FONT),
+                    Color32::from_black_alpha(220),
+                );
+            }
             let content = Rect::from_min_max(pos2(r.left(), head.bottom()), r.max).shrink2(vec2(0.0, 2.0));
             let content_painter = painter.with_clip_rect(content.intersect(geo.lanes));
             let ink = if dim { color.gamma_multiply(0.5) } else { color };
@@ -1835,6 +1838,42 @@ pub(crate) fn envelope_line(a: &AudioClip, rect: Rect, left: f32, secs_per_px: f
 
 /// A clip's name, with how many times it repeats and how an audio clip is stretched or shifted
 /// in pitch.
+/// The size of clip names.
+const CLIP_NAME_FONT: f32 = 11.0;
+
+/// `text` as it fits in `width` points at `size`: whole, or cut short with "…", or none when not
+/// even its first character and the "…" fit.
+fn fit_label(ui: &Ui, text: &str, size: f32, width: f32) -> Option<String> {
+    let measure = |t: &str| {
+        ui.fonts(|f| {
+            f.layout_no_wrap(t.to_owned(), FontId::proportional(size), Color32::WHITE)
+                .size()
+                .x
+        })
+    };
+    fit_text(text, width, measure)
+}
+
+/// [`fit_label`] with the measuring given, for testing.
+fn fit_text(text: &str, width: f32, measure: impl Fn(&str) -> f32) -> Option<String> {
+    if measure(text) <= width {
+        return Some(text.to_owned());
+    }
+    let chars: Vec<char> = text.chars().collect();
+    // The most characters that fit before the "…".
+    let (mut lo, mut hi) = (0, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let cut: String = chars[..mid].iter().collect::<String>() + "…";
+        if measure(&cut) <= width {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    (lo > 0).then(|| chars[..lo].iter().collect::<String>().trim_end().to_owned() + "…")
+}
+
 fn clip_label(p: &audio3ditor_types::Project, clip: &audio3ditor_types::Clip) -> String {
     let mut label = clip.name.clone();
     let repeat = clip.repeat();
@@ -1863,6 +1902,22 @@ fn clip_label(p: &audio3ditor_types::Project, clip: &audio3ditor_types::Clip) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clip_names_fit_their_clips() {
+        // Each character 6 wide, as is the "…".
+        let measure = |t: &str| t.chars().count() as f32 * 6.0;
+        assert_eq!(fit_text("Take 1", 36.0, measure).as_deref(), Some("Take 1"));
+        assert_eq!(fit_text("Take 1", 35.0, measure).as_deref(), Some("Take…"));
+        assert_eq!(fit_text("Take 1", 18.0, measure).as_deref(), Some("Ta…"));
+        assert_eq!(fit_text("Take 1", 12.0, measure).as_deref(), Some("T…"));
+        assert_eq!(
+            fit_text("Take 1", 11.0, measure),
+            None,
+            "no room for even a letter"
+        );
+        assert_eq!(fit_text("ボーカル", 18.0, measure).as_deref(), Some("ボー…"));
+    }
 
     #[test]
     fn lanes_follow_each_tracks_height() {
