@@ -1324,16 +1324,26 @@ fn draw_ruler(app: &App, ui: &Ui, geo: &Geometry) {
         );
         index += step;
     }
-    // The time signature at the start and wherever it changes, beside the bar number.
+    // The time signature at the start and wherever it changes, on the bar numbers' row just after
+    // the number, clear of the tempo above.
     let meters =
         std::iter::once((0, p.beats_per_bar)).chain(p.meter_changes.iter().map(|c| (c.bar, c.beats_per_bar)));
     for (bar, n) in meters {
         let x = geo.x(p.bar(bar).start);
-        if x < geo.ruler.left() - 40.0 || x > geo.ruler.right() {
+        if x < geo.ruler.left() - 60.0 || x > geo.ruler.right() {
             continue;
         }
+        let number = ui.fonts(|f| {
+            f.layout_no_wrap(
+                format!("{}", bar as u64 + 1),
+                FontId::proportional(11.0),
+                Color32::WHITE,
+            )
+            .size()
+            .x
+        });
         painter.text(
-            pos2(x + 3.0, geo.ruler.bottom() - 20.0),
+            pos2(x + 3.0 + number + 5.0, geo.ruler.bottom() - 8.0),
             Align2::LEFT_CENTER,
             format!("{n}/4"),
             FontId::proportional(10.0),
