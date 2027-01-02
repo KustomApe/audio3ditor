@@ -1423,21 +1423,52 @@ fn follow(app: &mut App, geo: &Geometry) {
 
 fn corner(app: &mut App, ui: &mut Ui, rect: Rect) {
     ui.painter().rect_filled(rect, CornerRadius::ZERO, theme::PANEL);
-    let b1 = Rect::from_min_size(rect.left_top() + vec2(8.0, 4.0), vec2(96.0, 20.0));
-    let b2 = Rect::from_min_size(rect.left_top() + vec2(110.0, 4.0), vec2(108.0, 20.0));
+    let (audio, instrument) = (tr("＋ Audio"), tr("＋ Instrument"));
+    let (b1, b2) = add_buttons(ui, rect, [audio, instrument]);
     if ui
-        .put(b1, egui::Button::new(tr("＋ Audio")))
+        .put(b1, egui::Button::new(audio))
         .on_hover_text(tr("New audio track (⌘T)"))
         .clicked()
     {
         app.add_track(TrackKind::Audio);
     }
     if ui
-        .put(b2, egui::Button::new(tr("＋ Instrument")))
+        .put(b2, egui::Button::new(instrument))
         .on_hover_text(tr("New instrument track (⇧⌘T)"))
         .clicked()
     {
         app.add_track(TrackKind::Instrument);
+    }
+}
+
+/// Where the two new-track buttons go in the corner `rect`: side by side when their words fit,
+/// one above the other when they don't, as in Japanese.
+fn add_buttons(ui: &Ui, rect: Rect, labels: [&str; 2]) -> (Rect, Rect) {
+    const H: f32 = 20.0;
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let pad = ui.spacing().button_padding.x * 2.0;
+    let [a, b] = labels.map(|text| {
+        ui.fonts(|f| {
+            f.layout_no_wrap(text.to_owned(), font.clone(), theme::TEXT)
+                .size()
+                .x
+        }) + pad
+    });
+    let room = rect.width() - 16.0;
+    let (a, b) = (a.max(96.0), b.max(96.0));
+    if a + 6.0 + b <= room {
+        let left = rect.left_top() + vec2(8.0, 4.0);
+        (
+            Rect::from_min_size(left, vec2(a, H)),
+            Rect::from_min_size(left + vec2(a + 6.0, 0.0), vec2(b, H)),
+        )
+    } else {
+        let top = rect.left_top() + vec2(8.0, 4.0);
+        let size = vec2(a.max(b).min(room), H);
+        (
+            Rect::from_min_size(top, size),
+            Rect::from_min_size(top + vec2(0.0, H + 4.0), size),
+        )
     }
 }
 
@@ -1902,6 +1933,30 @@ fn clip_label(p: &audio3ditor_types::Project, clip: &audio3ditor_types::Clip) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_track_buttons_stack_when_their_words_dont_fit() {
+        let ctx = egui::Context::default();
+        let corner = Rect::from_min_size(pos2(0.0, 0.0), vec2(HEADER_W, RULER_H));
+        let mut placed = Vec::new();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                placed.push(add_buttons(ui, corner, ["＋ Audio", "＋ Instrument"]));
+                placed.push(add_buttons(
+                    ui,
+                    corner,
+                    ["+ Audio", "+ A very long instrument name"],
+                ));
+            });
+        });
+        let (a, b) = placed[0];
+        assert_eq!(a.top(), b.top(), "short words go side by side");
+        assert!(a.right() < b.left() && b.right() <= corner.right());
+        let (a, b) = placed[1];
+        assert!(a.bottom() < b.top(), "long words go one above the other");
+        assert!(b.bottom() <= corner.bottom());
+        assert!(a.right() <= corner.right() && b.right() <= corner.right());
+    }
 
     #[test]
     fn clip_names_fit_their_clips() {
