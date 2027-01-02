@@ -9,7 +9,7 @@ use audio3ditor_types::{
     AmpModel, Automatable, AutomationParam, Cabinet, Effect, EffectKind, FilterMode, Id, LfoShape,
     ModulationMode, Strip, TrackKind, TrackSend,
 };
-use egui::{Color32, CornerRadius, RichText, Ui, vec2};
+use egui::{Color32, CornerRadius, Rect, RichText, Ui, vec2};
 
 use crate::{App, automation, theme, widgets};
 
@@ -73,8 +73,24 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     .iter()
                     .map(|t| (t.id, t.name.clone()))
                     .collect();
+                // Where each folder's strips and its tracks' are, to mark them as one group.
+                let mut groups: Vec<(Id, Color32, Rect)> = Vec::new();
                 for i in 0..count {
                     let id = app.session.project.tracks[i].id;
+                    // The tracks of a folded folder are folded away here too.
+                    let (hidden, group) = {
+                        let p = &app.session.project;
+                        let t = &p.tracks[i];
+                        let folder = if t.kind == TrackKind::Folder {
+                            Some(t)
+                        } else {
+                            p.folder_of(t)
+                        };
+                        (p.hidden(t), folder.map(|f| (f.id, theme::track_color(f.color))))
+                    };
+                    if hidden {
+                        continue;
+                    }
                     let keys: Vec<(Id, String)> = {
                         let p = &app.session.project;
                         all_tracks
@@ -89,6 +105,16 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     let color = theme::track_color(track.color);
                     let r = strip(ui, selected, |ui| {
                         ui.horizontal(|ui| {
+                            if track.kind == TrackKind::Folder {
+                                let (arrow, tip) = if track.collapsed {
+                                    ("▶", tr("Show the folder's tracks"))
+                                } else {
+                                    ("▼", tr("Hide the folder's tracks"))
+                                };
+                                if ui.small_button(arrow).on_hover_text(tip).clicked() {
+                                    track.collapsed = !track.collapsed;
+                                }
+                            }
                             dot(ui, color);
                             ui.label(RichText::new(&track.name).strong());
                             ui.label(
@@ -164,6 +190,17 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     if r.clicked() {
                         action = Some(Action::Select(id));
                     }
+                    if let Some((folder, color)) = group {
+                        match groups.last_mut() {
+                            Some((f, _, rect)) if *f == folder => *rect = rect.union(r.rect),
+                            _ => groups.push((folder, color, r.rect)),
+                        }
+                    }
+                }
+                // A bar in the folder's color across the top of its strips.
+                for (_, color, rect) in groups {
+                    let bar = Rect::from_min_max(rect.left_top(), egui::pos2(rect.right(), rect.top() + 3.0));
+                    ui.painter().rect_filled(bar, CornerRadius::same(1), color);
                 }
                 for bus in &mut app.session.project.buses {
                     let meter = app.track_meters.get(&bus.id).copied().unwrap_or_default();
