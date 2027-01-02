@@ -118,17 +118,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             dot(ui, color);
                             ui.label(RichText::new(&track.name).strong());
                             ui.label(
-                                RichText::new(match (&track.kind, &track.plugin) {
-                                    (TrackKind::Audio, _) => "audio",
-                                    (TrackKind::Folder, _) => "folder",
-                                    (_, None) => "synth",
-                                    (_, Some(p)) => match p.engine {
-                                        audio3ditor_types::PluginEngine::Drums(_) => "drums",
-                                        audio3ditor_types::PluginEngine::Guitar(_) => "guitar",
-                                    },
-                                })
-                                .small()
-                                .color(theme::TEXT_DIM),
+                                RichText::new(widgets::kind_tag(track))
+                                    .size(theme::SIZE_TAG)
+                                    .color(theme::TEXT_DIM),
                             );
                         });
                         let automated = mix_automated(&*track, position);
@@ -200,7 +192,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 // A bar in the folder's color across the top of its strips.
                 for (_, color, rect) in groups {
                     let bar = Rect::from_min_max(rect.left_top(), egui::pos2(rect.right(), rect.top() + 3.0));
-                    ui.painter().rect_filled(bar, CornerRadius::same(1), color);
+                    ui.painter()
+                        .rect_filled(bar, CornerRadius::same(theme::ROUND_MARK), color);
                 }
                 for bus in &mut app.session.project.buses {
                     let meter = app.track_meters.get(&bus.id).copied().unwrap_or_default();
@@ -423,8 +416,8 @@ fn strip(ui: &mut Ui, selected: bool, add: impl FnOnce(&mut Ui)) -> egui::Respon
         } else {
             theme::LANE
         })
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(egui::Margin::same(6));
+        .corner_radius(CornerRadius::same(theme::ROUND_FRAME))
+        .inner_margin(theme::MARGIN_PANEL);
     // The strip's own click (which selects the track) is registered below the widgets inside it,
     // so its buttons and menus still get their clicks.
     ui.scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {

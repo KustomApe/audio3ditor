@@ -22,7 +22,7 @@ fn level_color(peak: f32) -> Color32 {
 
 /// A stereo meter in `rect`, vertical when taller than wide.
 pub fn draw_meter(painter: &Painter, rect: Rect, peaks: [f32; 2]) {
-    painter.rect_filled(rect, CornerRadius::same(2), theme::BG);
+    painter.rect_filled(rect, CornerRadius::same(theme::ROUND_SMALL), theme::BG);
     let vertical = rect.height() > rect.width();
     for (i, peak) in peaks.into_iter().enumerate() {
         let f = meter_fraction(peak);
@@ -78,10 +78,10 @@ pub fn toggle(ui: &mut Ui, rect: Rect, on: bool, label: &str, color: Color32, ti
         theme::GRID_BEAT
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(3), fill);
+    painter.rect_filled(rect, CornerRadius::same(theme::ROUND), fill);
     painter.rect_stroke(
         rect,
-        CornerRadius::same(3),
+        CornerRadius::same(theme::ROUND),
         Stroke::new(1.0_f32, theme::BG),
         StrokeKind::Inside,
     );
@@ -89,8 +89,8 @@ pub fn toggle(ui: &mut Ui, rect: Rect, on: bool, label: &str, color: Color32, ti
         rect.center(),
         egui::Align2::CENTER_CENTER,
         label,
-        egui::FontId::proportional(11.0),
-        if on { Color32::BLACK } else { theme::TEXT },
+        theme::font(theme::SIZE_LABEL),
+        if on { theme::BG } else { theme::TEXT },
     );
     response.on_hover_text(tip)
 }
@@ -145,7 +145,7 @@ pub fn knob(
         pos2(rect.center().x, rect.bottom() - 13.0),
         egui::Align2::CENTER_CENTER,
         label,
-        egui::FontId::proportional(10.0),
+        theme::font(theme::SIZE_SMALL),
         theme::TEXT_DIM,
     );
     let shown = if response.dragged() || response.hovered() {
@@ -158,7 +158,7 @@ pub fn knob(
             pos2(rect.center().x, rect.bottom() - 2.0),
             egui::Align2::CENTER_CENTER,
             shown,
-            egui::FontId::proportional(9.5),
+            theme::font(theme::SIZE_TAG),
             theme::TEXT,
         );
     }
@@ -187,4 +187,38 @@ pub fn input_choices(ui: &mut Ui, input: &mut audio3ditor_types::TrackInput, ava
         }
     }
     chosen
+}
+
+/// The tag that names a track's kind, the same in the track header and the mixer.
+pub fn kind_tag(track: &audio3ditor_types::Track) -> &'static str {
+    use audio3ditor_types::{PluginEngine, TrackKind};
+    match (&track.kind, &track.plugin) {
+        (TrackKind::Folder, _) => "FOLDER",
+        _ if track.frozen.is_some() => "❄ FROZEN",
+        (TrackKind::Audio, _) => "AUDIO",
+        (_, None) => "SYNTH",
+        (_, Some(p)) => match p.engine {
+            PluginEngine::Drums(_) => "DRUMS",
+            PluginEngine::Guitar(_) => "GUITAR",
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use audio3ditor_types::{Project, TrackKind};
+
+    #[test]
+    fn kind_tags_name_each_kind() {
+        let mut p = Project::default();
+        for (kind, tag) in [
+            (TrackKind::Audio, "AUDIO"),
+            (TrackKind::Instrument, "SYNTH"),
+            (TrackKind::Folder, "FOLDER"),
+        ] {
+            let id = p.add_track(kind);
+            assert_eq!(kind_tag(p.track(id).unwrap()), tag);
+        }
+    }
 }

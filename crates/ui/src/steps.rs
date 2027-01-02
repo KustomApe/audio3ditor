@@ -4,9 +4,7 @@
 use crate::i18n::tr;
 use audio3ditor_core::edit;
 use audio3ditor_types::{ClipKind, Id, note_name};
-use egui::{
-    Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
-};
+use egui::{Align2, CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use crate::{App, plugins, theme};
 
@@ -246,7 +244,7 @@ pub fn show(app: &mut App, ui: &mut Ui, clip_id: Id) {
                 theme::LANE_ALT
             };
             let inner = r.shrink(1.5);
-            painter.rect_filled(inner, CornerRadius::same(2), base);
+            painter.rect_filled(inner, CornerRadius::same(theme::ROUND_SMALL), base);
             if let Some(v) = velocity {
                 // Softer hits are dimmer and shorter.
                 let level = v as f32 / 127.0;
@@ -257,17 +255,21 @@ pub fn show(app: &mut App, ui: &mut Ui, clip_id: Id) {
                     ),
                     inner.max,
                 );
-                painter.rect_filled(inner, CornerRadius::same(2), color.gamma_multiply(0.25));
+                painter.rect_filled(
+                    inner,
+                    CornerRadius::same(theme::ROUND_SMALL),
+                    color.gamma_multiply(0.25),
+                );
                 painter.rect_filled(
                     lit,
-                    CornerRadius::same(2),
+                    CornerRadius::same(theme::ROUND_SMALL),
                     color.gamma_multiply(0.45 + 0.55 * level),
                 );
             }
             if playing == Some(cell) {
                 painter.rect_stroke(
                     inner,
-                    CornerRadius::same(2),
+                    CornerRadius::same(theme::ROUND_SMALL),
                     Stroke::new(1.0_f32, theme::PLAYHEAD),
                     StrokeKind::Inside,
                 );
@@ -294,11 +296,11 @@ pub fn show(app: &mut App, ui: &mut Ui, clip_id: Id) {
             pos2(names.left() + 6.0, y + row_h / 2.0),
             Align2::LEFT_CENTER,
             name,
-            FontId::proportional(11.0),
+            theme::font(theme::SIZE_LABEL),
             if row % 2 == 0 {
                 theme::TEXT
             } else {
-                Color32::from_gray(190)
+                theme::TEXT_SOFT
             },
         );
     }

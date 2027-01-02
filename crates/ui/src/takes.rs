@@ -3,7 +3,7 @@
 
 use audio3ditor_core::edit;
 use audio3ditor_types::{ClipKind, Id, db_to_gain};
-use egui::{Align2, CornerRadius, CursorIcon, FontId, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Align2, CornerRadius, CursorIcon, Rect, Sense, Stroke, Ui, pos2, vec2};
 
 use crate::i18n::tr;
 use crate::timeline::Geometry;
@@ -120,11 +120,19 @@ pub fn draw(app: &mut App, ui: &Ui, geo: &Geometry) {
             pos2(geo.x(take.start), rect.top() + 2.0),
             pos2(geo.x(take.end(&tempo)), rect.bottom() - 2.0),
         );
-        painter.rect_filled(body, CornerRadius::same(2), color.gamma_multiply(0.12));
+        painter.rect_filled(
+            body,
+            CornerRadius::same(theme::ROUND_SMALL),
+            color.gamma_multiply(0.12),
+        );
         // Where it plays on the track.
         for &(from, to) in spans.as_ref().and_then(|s| s.get(k)).into_iter().flatten() {
             let lit = Rect::from_min_max(pos2(geo.x(from), body.top()), pos2(geo.x(to), body.bottom()));
-            painter.rect_filled(lit, CornerRadius::same(2), color.gamma_multiply(0.45));
+            painter.rect_filled(
+                lit,
+                CornerRadius::same(theme::ROUND_SMALL),
+                color.gamma_multiply(0.45),
+            );
         }
         if let Some(source) = p.sources.get(&a.source) {
             let peaks = app.peaks.get(source.id, &source.data);
@@ -147,7 +155,7 @@ pub fn draw(app: &mut App, ui: &Ui, geo: &Geometry) {
                 let span = Rect::from_min_max(pos2(a.min(b), body.top()), pos2(a.max(b), body.bottom()));
                 painter.rect_stroke(
                     span,
-                    CornerRadius::same(2),
+                    CornerRadius::same(theme::ROUND_SMALL),
                     Stroke::new(1.5_f32, theme::ACCENT),
                     egui::StrokeKind::Inside,
                 );
@@ -178,7 +186,7 @@ pub fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
             pos2(rect.left() + 14.0, rect.center().y),
             Align2::LEFT_CENTER,
             &track.takes[k].name,
-            FontId::proportional(11.0),
+            theme::font(theme::SIZE_LABEL),
             theme::TEXT_DIM,
         );
         if k == 0 {

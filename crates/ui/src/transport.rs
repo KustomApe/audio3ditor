@@ -45,7 +45,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let left = ui.cursor().left();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let big = |s: &str| RichText::new(s).size(16.0);
+        let big = |s: &str| RichText::new(s).size(theme::SIZE_BUTTON);
         if ui
             .add(Button::new(big("⏮")).min_size(vec2(34.0, 28.0)))
             .on_hover_text(tr("Go to start (Return)"))
@@ -69,10 +69,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             app.stop();
         }
         let recording = app.is_recording();
-        let rec_text =
-            RichText::new("⏺")
-                .size(16.0)
-                .color(if recording { theme::RECORD } else { theme::TEXT });
+        let rec_text = RichText::new("⏺").size(theme::SIZE_BUTTON).color(if recording {
+            theme::RECORD
+        } else {
+            theme::TEXT
+        });
         let rec = Button::new(rec_text)
             .min_size(vec2(34.0, 28.0))
             .selected(recording);
@@ -97,15 +98,15 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         let beats = p.secs_to_beats(secs);
         egui::Frame::new()
             .fill(theme::BG)
-            .corner_radius(4)
-            .inner_margin(egui::Margin::symmetric(10, 3))
+            .corner_radius(theme::ROUND_FRAME)
+            .inner_margin(theme::MARGIN_SLIM)
             .show(ui, |ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.label(
                         RichText::new(bars_beats(p, beats))
                             .monospace()
-                            .size(17.0)
+                            .size(theme::SIZE_CLOCK)
                             .color(theme::ACCENT),
                     );
                     let (below, color) = if counting_in {
@@ -113,7 +114,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     } else {
                         (clock(secs), theme::TEXT_DIM)
                     };
-                    ui.label(RichText::new(below).monospace().size(11.0).color(color));
+                    ui.label(
+                        RichText::new(below)
+                            .monospace()
+                            .size(theme::SIZE_LABEL)
+                            .color(color),
+                    );
                 });
             });
         ui.add_space(8.0);

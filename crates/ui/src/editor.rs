@@ -8,8 +8,8 @@ use audio3ditor_types::{
     Project, Scale, ScaleMode, StretchMode, Synth, TrackKind, Waveform, db_to_gain, guess_bpm, note_name,
 };
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
-    pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2,
+    vec2,
 };
 
 use crate::{App, plugins, steps, theme, timeline, waveform, widgets};
@@ -581,7 +581,7 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
     let rect = ui.available_rect_before_wrap().shrink(2.0);
     let response = ui.allocate_rect(rect, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, CornerRadius::same(4), theme::BG);
+    painter.rect_filled(rect, CornerRadius::same(theme::ROUND), theme::BG);
     painter.line_segment(
         [
             pos2(rect.left(), rect.center().y),
@@ -650,7 +650,7 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
             pos2(rect.left() + 6.0, y - 3.0),
             Align2::LEFT_BOTTOM,
             tr("Gain envelope · click to add a point"),
-            FontId::proportional(10.0),
+            theme::font(theme::SIZE_SMALL),
             theme::TEXT_DIM,
         );
     } else {
@@ -678,7 +678,7 @@ fn audio_editor(app: &mut App, ui: &mut Ui, id: Id) {
                 *p + vec2(6.0, -6.0),
                 Align2::LEFT_BOTTOM,
                 format!("{db:+.1} dB"),
-                FontId::proportional(10.0),
+                theme::font(theme::SIZE_SMALL),
                 theme::TEXT,
             );
         }
@@ -1085,14 +1085,17 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
     // The lane under the notes: a controller's, or the velocities.
     let choice = Rect::from_min_max(pos2(area.left(), lane.top()), lane.left_bottom());
     ui.scope_builder(egui::UiBuilder::new().max_rect(choice.shrink(2.0)), |ui| {
-        ui.menu_button(RichText::new(lane_label(app.piano.lane)).size(10.0), |ui| {
-            for c in std::iter::once(None).chain(Controller::ALL.map(Some)) {
-                if ui.selectable_label(app.piano.lane == c, lane_label(c)).clicked() {
-                    app.piano.lane = c;
-                    ui.close_menu();
+        ui.menu_button(
+            RichText::new(lane_label(app.piano.lane)).size(theme::SIZE_SMALL),
+            |ui| {
+                for c in std::iter::once(None).chain(Controller::ALL.map(Some)) {
+                    if ui.selectable_label(app.piano.lane == c, lane_label(c)).clicked() {
+                        app.piano.lane = c;
+                        ui.close_menu();
+                    }
                 }
-            }
-        })
+            },
+        )
         .response
         .on_hover_text(tr("What the lane under the notes shows"));
     });
@@ -1225,7 +1228,7 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
                 pos2(x + 3.0, grid.top() + 8.0),
                 Align2::LEFT_CENTER,
                 format!("{}", (b / bpb) as u64 + 1),
-                FontId::proportional(10.0),
+                theme::font(theme::SIZE_SMALL),
                 theme::TEXT_DIM,
             );
         }
@@ -1249,14 +1252,23 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
             continue;
         }
         let alpha = 0.45 + 0.55 * n.velocity as f32 / 127.0;
-        painter.rect_filled(r, CornerRadius::same(2), color.gamma_multiply(alpha));
+        painter.rect_filled(
+            r,
+            CornerRadius::same(theme::ROUND_SMALL),
+            color.gamma_multiply(alpha),
+        );
         let selected = app.piano.selected.contains(&i);
         let stroke = if selected {
             Stroke::new(1.5_f32, theme::TEXT)
         } else {
             Stroke::new(1.0_f32, Color32::from_black_alpha(120))
         };
-        painter.rect_stroke(r, CornerRadius::same(2), stroke, StrokeKind::Inside);
+        painter.rect_stroke(
+            r,
+            CornerRadius::same(theme::ROUND_SMALL),
+            stroke,
+            StrokeKind::Inside,
+        );
         if r.width() > 34.0 {
             painter.text(
                 r.left_center() + vec2(3.0, 0.0),
@@ -1264,7 +1276,7 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
                 pads[n.pitch as usize]
                     .clone()
                     .unwrap_or_else(|| note_name(n.pitch)),
-                FontId::proportional(9.0),
+                theme::font(theme::SIZE_TAG),
                 Color32::from_black_alpha(200),
             );
         }
@@ -1323,12 +1335,8 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
         );
         kp.rect_filled(
             r.shrink2(vec2(0.0, 0.5)),
-            CornerRadius::same(1),
-            if black {
-                Color32::from_gray(30)
-            } else {
-                Color32::from_gray(214)
-            },
+            CornerRadius::same(theme::ROUND_MARK),
+            if black { theme::KEY_BLACK } else { theme::KEY_WHITE },
         );
         if scale_shown.is_some_and(|s| s.contains(pitch)) {
             let mark = Rect::from_min_max(
@@ -1342,20 +1350,16 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
                 pos2(keys.left() + 4.0, y + KEY_H / 2.0),
                 Align2::LEFT_CENTER,
                 name,
-                FontId::proportional(9.0),
-                if black {
-                    Color32::from_gray(220)
-                } else {
-                    Color32::from_gray(30)
-                },
+                theme::font(theme::SIZE_TAG),
+                if black { theme::TEXT } else { theme::KEY_BLACK },
             );
         } else if pitch % 12 == 0 {
             kp.text(
                 pos2(keys.right() - 3.0, y + KEY_H / 2.0),
                 Align2::RIGHT_CENTER,
                 note_name(pitch),
-                FontId::proportional(9.0),
-                Color32::from_gray(60),
+                theme::font(theme::SIZE_TAG),
+                theme::KEY_LABEL,
             );
         }
     }
@@ -1686,7 +1690,7 @@ fn controller_lane(
                 at + vec2(6.0, -4.0),
                 Align2::LEFT_BOTTOM,
                 text,
-                FontId::proportional(10.0),
+                theme::font(theme::SIZE_SMALL),
                 theme::TEXT,
             );
         }
