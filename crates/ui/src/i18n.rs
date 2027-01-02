@@ -136,6 +136,7 @@ macro_rules! trf {
 
 /// The Japanese for each English text on screen.
 const JA: &[(&str, &str)] = &[
+    ("Lane", "レーン"),
     (
         "{count} takes recorded: the last plays; drag across a take lane to use another there",
         "{count} テイクを録音しました。最後のテイクが鳴ります。テイクレーンをドラッグすると、その範囲を別のテイクに切り替えられます",
