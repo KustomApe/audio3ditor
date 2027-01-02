@@ -1875,7 +1875,7 @@ pub(crate) fn envelope_line(a: &AudioClip, rect: Rect, left: f32, secs_per_px: f
 
 /// `text` as it fits in `width` points at `size`: whole, or cut short with "…", or none when not
 /// even its first character and the "…" fit.
-fn fit_label(ui: &Ui, text: &str, size: f32, width: f32) -> Option<String> {
+pub(crate) fn fit_label(ui: &Ui, text: &str, size: f32, width: f32) -> Option<String> {
     let measure = |t: &str| {
         ui.fonts(|f| {
             f.layout_no_wrap(t.to_owned(), theme::font(size), Color32::WHITE)

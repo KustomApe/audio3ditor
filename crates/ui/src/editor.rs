@@ -734,7 +734,7 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
         let ClipKind::Midi(m) = &mut clip.kind else { return };
         let count = m.notes.len();
         app.piano.selected.retain(|&i| i < count);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if drum_track
                 && ui
                     .button(tr("Steps"))
@@ -807,6 +807,18 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
             ui.menu_button(tr("Tools"), |ui| tool = tools_menu(ui, &mut app.piano.tools));
             ui.separator();
             scale_picker(ui, &mut m.scale, &mut app.piano.scale_snap);
+            ui.separator();
+            ui.label(tr("Lane"));
+            egui::ComboBox::from_id_salt("piano-lane")
+                .width(110.0)
+                .selected_text(lane_label(app.piano.lane))
+                .show_ui(ui, |ui| {
+                    for c in std::iter::once(None).chain(Controller::ALL.map(Some)) {
+                        ui.selectable_value(&mut app.piano.lane, c, lane_label(c));
+                    }
+                })
+                .response
+                .on_hover_text(tr("What the lane under the notes shows"));
         });
     }
     if show_steps {
@@ -1083,22 +1095,20 @@ fn piano_roll(app: &mut App, ui: &mut Ui, clip_id: Id) {
     }
 
     // The lane under the notes: a controller's, or the velocities.
-    let choice = Rect::from_min_max(pos2(area.left(), lane.top()), lane.left_bottom());
-    ui.scope_builder(egui::UiBuilder::new().max_rect(choice.shrink(2.0)), |ui| {
-        ui.menu_button(
-            RichText::new(lane_label(app.piano.lane)).size(theme::SIZE_SMALL),
-            |ui| {
-                for c in std::iter::once(None).chain(Controller::ALL.map(Some)) {
-                    if ui.selectable_label(app.piano.lane == c, lane_label(c)).clicked() {
-                        app.piano.lane = c;
-                        ui.close_menu();
-                    }
-                }
-            },
-        )
-        .response
-        .on_hover_text(tr("What the lane under the notes shows"));
-    });
+    // Its name beside it, as much as fits; the toolbar chooses it.
+    let beside = Rect::from_min_max(pos2(area.left(), lane.top()), lane.left_bottom()).shrink(4.0);
+    let name = lane_label(app.piano.lane);
+    if let Some(short) = crate::timeline::fit_label(ui, name, theme::SIZE_TAG, beside.width()) {
+        ui.painter().text(
+            beside.left_top(),
+            Align2::LEFT_TOP,
+            short,
+            theme::font(theme::SIZE_TAG),
+            theme::TEXT_DIM,
+        );
+    }
+    ui.interact(beside, ui.id().with("lane-name"), Sense::hover())
+        .on_hover_text(name);
     if let Some(c) = app.piano.lane {
         let snap_to = |b: f64| snap(b);
         controller_lane(
