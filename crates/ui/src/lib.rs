@@ -6,6 +6,7 @@ mod analyzer;
 mod automation;
 mod catalog;
 mod devices;
+mod dialog;
 mod editor;
 mod eq;
 mod export;
@@ -226,6 +227,11 @@ pub struct App {
     /// Recently opened or saved projects, newest first.
     recent: Vec<PathBuf>,
     allow_close: bool,
+    /// The menu bar's id, and how many native dialogs had been shown when it was last drawn.
+    menu_bar: Option<egui::Id>,
+    dialogs_seen: u64,
+    /// Whether a menu was open at the end of the last frame, so Esc closes it.
+    menu_open: bool,
     title: String,
     pub(crate) plugins: plugins::Library,
     pub(crate) updater: update::Updater,
@@ -335,6 +341,9 @@ impl App {
             envelope_drag: None,
             recent: recovery::load_recent(cc.storage),
             allow_close: false,
+            menu_bar: None,
+            dialogs_seen: 0,
+            menu_open: false,
             title: String::new(),
             plugins: plugins::Library::new(cc.storage.and_then(|s| s.get_string(catalog::URL_KEY))),
             updater: update::Updater::new(cc.storage),
@@ -1314,10 +1323,11 @@ impl App {
             }
             Pending::Demo => self.replace_session(Session::new(demo::demo_project(), None)),
             Pending::Open => {
-                if let Some(dir) = rfd::FileDialog::new()
-                    .set_title(tr("Open an Audio3ditor project (.a3d folder)"))
-                    .pick_folder()
-                {
+                if let Some(dir) = crate::dialog::modal(|| {
+                    rfd::FileDialog::new()
+                        .set_title(tr("Open an Audio3ditor project (.a3d folder)"))
+                        .pick_folder()
+                }) {
                     self.open_path(&dir);
                 }
             }
@@ -1377,11 +1387,12 @@ impl App {
             (Some(p), false) => p.clone(),
             _ => {
                 let name = format!("{}.{PROJECT_EXTENSION}", self.session.project.name);
-                match rfd::FileDialog::new()
-                    .set_title(tr("Save project"))
-                    .set_file_name(name)
-                    .save_file()
-                {
+                match crate::dialog::modal(|| {
+                    rfd::FileDialog::new()
+                        .set_title(tr("Save project"))
+                        .set_file_name(name)
+                        .save_file()
+                }) {
                     Some(p) => io::project_path(&p),
                     None => return false,
                 }
@@ -1406,22 +1417,24 @@ impl App {
     }
 
     fn import_audio_dialog(&mut self) {
-        let Some(files) = rfd::FileDialog::new()
-            .set_title(tr("Import audio"))
-            .add_filter(tr("Audio"), &AUDIO_EXTENSIONS)
-            .pick_files()
-        else {
+        let Some(files) = crate::dialog::modal(|| {
+            rfd::FileDialog::new()
+                .set_title(tr("Import audio"))
+                .add_filter(tr("Audio"), &AUDIO_EXTENSIONS)
+                .pick_files()
+        }) else {
             return;
         };
         self.import_files(files);
     }
 
     fn import_midi_dialog(&mut self) {
-        if let Some(file) = rfd::FileDialog::new()
-            .set_title(tr("Import MIDI"))
-            .add_filter(tr("MIDI"), &MIDI_EXTENSIONS)
-            .pick_file()
-        {
+        if let Some(file) = crate::dialog::modal(|| {
+            rfd::FileDialog::new()
+                .set_title(tr("Import MIDI"))
+                .add_filter(tr("MIDI"), &MIDI_EXTENSIONS)
+                .pick_file()
+        }) {
             self.import_files(vec![file]);
         }
     }
@@ -1434,12 +1447,13 @@ impl App {
             MidiScope::Track(id) => p.track(id).map_or(p.name.clone(), |t| t.name.clone()),
             MidiScope::Clip(id) => p.clip(id).map_or(p.name.clone(), |c| c.name.clone()),
         };
-        let Some(path) = rfd::FileDialog::new()
-            .set_title(tr("Export MIDI"))
-            .add_filter(tr("MIDI"), &MIDI_EXTENSIONS)
-            .set_file_name(format!("{}.mid", audio3ditor_core::export::safe_name(&name)))
-            .save_file()
-        else {
+        let Some(path) = crate::dialog::modal(|| {
+            rfd::FileDialog::new()
+                .set_title(tr("Export MIDI"))
+                .add_filter(tr("MIDI"), &MIDI_EXTENSIONS)
+                .set_file_name(format!("{}.mid", audio3ditor_core::export::safe_name(&name)))
+                .save_file()
+        }) else {
             return;
         };
         self.status = match io::export_midi(p, scope, &path) {
@@ -1635,7 +1649,7 @@ impl App {
         if consume(cmd, Key::A) {
             self.edit_select_all();
         }
-        if consume(Modifiers::NONE, Key::Escape) {
+        if !self.menu_open && consume(Modifiers::NONE, Key::Escape) {
             // Selected notes first, then the clips.
             if self.note_clip().is_none() || self.piano.selected.is_empty() {
                 self.selection.clear();
@@ -1749,6 +1763,7 @@ impl App {
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         egui::menu::bar(ui, |ui| {
+            self.menu_bar = Some(ui.id());
             ui.menu_button(tr("File"), |ui| {
                 if ui
                     .add(egui::Button::new(tr("New Project")).shortcut_text("⌘N"))
@@ -2305,7 +2320,14 @@ impl eframe::App for App {
             self.shortcuts(ctx);
         }
 
+        if dialog::shown() != self.dialogs_seen {
+            self.dialogs_seen = dialog::shown();
+            if let Some(bar) = self.menu_bar {
+                dialog::close_menus(ctx, bar);
+            }
+        }
         egui::TopBottomPanel::top("menu").show(ctx, |ui| self.menu_bar(ui));
+        self.menu_open = self.menu_bar.is_some_and(|bar| dialog::menu_open(ctx, bar));
         egui::TopBottomPanel::top("transport")
             .frame(
                 egui::Frame::new()
