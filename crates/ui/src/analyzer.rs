@@ -2,7 +2,7 @@
 
 use crate::i18n::tr;
 use audio3ditor_dsp::spectrum::spectrum_db;
-use egui::{Align2, Context, CornerRadius, FontId, Pos2, Rect, Stroke, pos2, vec2};
+use egui::{Align2, Context, CornerRadius, Pos2, Rect, Stroke, pos2, vec2};
 
 use crate::eq::{draw_freq_grid, x_freq};
 use crate::{App, theme};
@@ -86,7 +86,7 @@ pub(crate) fn window(app: &mut App, ctx: &Context) {
         .show(ctx, |ui| {
             let (rect, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
             let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, CornerRadius::same(3), theme::LANE);
+            painter.rect_filled(rect, CornerRadius::same(theme::ROUND), theme::LANE);
             draw_freq_grid(&painter, rect);
             for db in [-72.0, -54.0, -36.0, -18.0] {
                 let y = rect.bottom() - (db - FLOOR) / -FLOOR * rect.height();
@@ -98,7 +98,7 @@ pub(crate) fn window(app: &mut App, ctx: &Context) {
                     pos2(rect.right() - 3.0, y - 1.0),
                     Align2::RIGHT_BOTTOM,
                     format!("{db}"),
-                    FontId::proportional(9.0),
+                    theme::font(theme::SIZE_TAG),
                     theme::TEXT_DIM,
                 );
             }
@@ -124,7 +124,7 @@ pub(crate) fn window(app: &mut App, ctx: &Context) {
                     pos2(rect.left() + 6.0, y),
                     Align2::LEFT_TOP,
                     name,
-                    FontId::proportional(10.0),
+                    theme::font(theme::SIZE_SMALL),
                     color,
                 );
                 y += 13.0;

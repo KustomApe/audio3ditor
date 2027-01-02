@@ -5,7 +5,7 @@
 use crate::i18n::tr;
 use audio3ditor_core::edit;
 use audio3ditor_types::{Automatable, AutomationLane, AutomationParam, ParamSpec, Project, Strip, Unit};
-use egui::{Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 
 use crate::{App, theme, timeline::Geometry};
 
@@ -333,7 +333,7 @@ pub fn draw(app: &App, ui: &Ui, geo: &Geometry) {
                 pos2(rect.left() + 8.0, rect.center().y),
                 Align2::LEFT_CENTER,
                 tr("Click to add a point"),
-                FontId::proportional(10.0),
+                theme::font(theme::SIZE_SMALL),
                 theme::TEXT_DIM,
             );
             continue;
@@ -387,7 +387,7 @@ pub fn draw(app: &App, ui: &Ui, geo: &Geometry) {
                     c + vec2(6.0, -6.0),
                     Align2::LEFT_BOTTOM,
                     spec.format(pt.value),
-                    FontId::proportional(10.0),
+                    theme::font(theme::SIZE_SMALL),
                     theme::TEXT,
                 );
             }
@@ -426,7 +426,7 @@ pub fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
             pos2(rect.left() + 14.0, rect.center().y - 7.0),
             Align2::LEFT_CENTER,
             &row.title,
-            FontId::proportional(11.5),
+            theme::font(theme::SIZE_LABEL),
             theme::TEXT,
         );
         let (text, tint) = if s.is_automated(row.param) {
@@ -438,7 +438,7 @@ pub fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
             pos2(rect.left() + 14.0, rect.center().y + 8.0),
             Align2::LEFT_CENTER,
             text,
-            FontId::proportional(10.0),
+            theme::font(theme::SIZE_SMALL),
             tint,
         );
         let close = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(18.0, 18.0));
@@ -453,7 +453,7 @@ pub fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
             close.center(),
             Align2::CENTER_CENTER,
             "×",
-            FontId::proportional(13.0),
+            theme::font(theme::SIZE_NAME),
             if r.hovered() { theme::TEXT } else { theme::TEXT_DIM },
         );
         if r.clicked() {

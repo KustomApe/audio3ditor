@@ -4,7 +4,7 @@
 use crate::i18n::tr;
 use audio3ditor_dsp::effects::eq_response_db;
 use audio3ditor_types::{BandShape, EqBand};
-use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 
 use crate::{theme, widgets};
 
@@ -44,7 +44,7 @@ pub fn draw_freq_grid(painter: &egui::Painter, rect: Rect) {
                 pos2(x + 3.0, rect.bottom() - 2.0),
                 Align2::LEFT_BOTTOM,
                 label,
-                FontId::proportional(9.0),
+                theme::font(theme::SIZE_TAG),
                 theme::TEXT_DIM,
             );
         }
@@ -67,17 +67,7 @@ fn y_db(rect: Rect, y: f32) -> f32 {
 
 /// The colour of band `i`'s handle.
 fn band_color(i: usize) -> Color32 {
-    const COLORS: [Color32; 8] = [
-        Color32::from_rgb(0xef, 0x6b, 0x5b),
-        Color32::from_rgb(0xf2, 0x9b, 0x38),
-        Color32::from_rgb(0xf2, 0xd3, 0x38),
-        Color32::from_rgb(0x4c, 0xd1, 0x7a),
-        Color32::from_rgb(0x4c, 0xd4, 0xd0),
-        Color32::from_rgb(0x4f, 0x9d, 0xf7),
-        Color32::from_rgb(0x9b, 0x7b, 0xf2),
-        Color32::from_rgb(0xe0, 0x6f, 0xc8),
-    ];
-    COLORS[i % COLORS.len()]
+    theme::BANDS[i % theme::BANDS.len()]
 }
 
 /// The response curve: drag a handle to move its band's frequency and gain, scroll over it to
@@ -86,7 +76,7 @@ fn curve(ui: &mut Ui, bands: &mut Vec<EqBand>) {
     let width = ui.available_width().clamp(280.0, 520.0);
     let (rect, response) = ui.allocate_exact_size(vec2(width, 150.0), Sense::click_and_drag());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, CornerRadius::same(3), theme::LANE);
+    painter.rect_filled(rect, CornerRadius::same(theme::ROUND), theme::LANE);
     draw_freq_grid(&painter, rect);
     for db in [-12.0, 0.0, 12.0] {
         let y = db_y(rect, db);
@@ -105,7 +95,7 @@ fn curve(ui: &mut Ui, bands: &mut Vec<EqBand>) {
             pos2(rect.left() + 3.0, y - 1.0),
             Align2::LEFT_BOTTOM,
             format!("{db:+}"),
-            FontId::proportional(9.0),
+            theme::font(theme::SIZE_TAG),
             theme::TEXT_DIM,
         );
     }
@@ -184,8 +174,8 @@ fn curve(ui: &mut Ui, bands: &mut Vec<EqBand>) {
             at,
             Align2::CENTER_CENTER,
             format!("{}", i + 1),
-            FontId::proportional(8.0),
-            Color32::BLACK,
+            theme::font(theme::SIZE_TAG),
+            theme::BG,
         );
     }
 }

@@ -8,8 +8,8 @@ use audio3ditor_types::{
     MIN_BPM, Project, Strip, TRACK_COLORS, TrackKind, db_to_gain,
 };
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
-    pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2,
+    vec2,
 };
 
 use crate::{App, BottomTab, automation, takes, theme, waveform, widgets};
@@ -201,7 +201,7 @@ fn folder_overview(
                 pos2(geo.x(c.end(&tempo)).max(geo.x(c.start) + 2.0), y + h),
             );
             if r.intersects(geo.lanes) {
-                painter.rect_filled(r, CornerRadius::same(1), color);
+                painter.rect_filled(r, CornerRadius::same(theme::ROUND_MARK), color);
             }
         }
     }
@@ -900,7 +900,7 @@ fn tempo_rects(ui: &Ui, geo: &Geometry, project: &Project) -> Vec<(Option<usize>
         )
         .map(|(index, beat, bpm)| {
             let w = ui.fonts(|f| {
-                f.layout_no_wrap(tempo_label(bpm), FontId::proportional(10.0), Color32::WHITE)
+                f.layout_no_wrap(tempo_label(bpm), theme::font(theme::SIZE_SMALL), Color32::WHITE)
                     .size()
                     .x
             });
@@ -927,7 +927,7 @@ fn marker_rects(ui: &Ui, geo: &Geometry, project: &Project) -> Vec<(Id, Rect)> {
         .map(|m| {
             let x = geo.x(m.beat);
             let w = ui.fonts(|f| {
-                f.layout_no_wrap(m.name.clone(), FontId::proportional(11.0), theme::BG)
+                f.layout_no_wrap(m.name.clone(), theme::font(theme::SIZE_LABEL), theme::BG)
                     .size()
                     .x
             });
@@ -1044,12 +1044,16 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
                 pos2(geo.x(f.start), lane.top() + 1.0),
                 pos2(geo.x(end), lane.bottom() - 1.0),
             );
-            painter.rect_filled(r, CornerRadius::same(3), theme::ACCENT.gamma_multiply(0.12));
+            painter.rect_filled(
+                r,
+                CornerRadius::same(theme::ROUND),
+                theme::ACCENT.gamma_multiply(0.12),
+            );
             painter.text(
                 pos2(r.left().max(geo.lanes.left()) + 5.0, r.bottom() - 9.0),
                 Align2::LEFT_CENTER,
                 tr("❄ Frozen"),
-                FontId::proportional(10.0),
+                theme::font(theme::SIZE_SMALL),
                 theme::ACCENT,
             );
         }
@@ -1063,7 +1067,7 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
             if dim {
                 body = body.gamma_multiply(0.5);
             }
-            painter.rect_filled(r, CornerRadius::same(3), body);
+            painter.rect_filled(r, CornerRadius::same(theme::ROUND), body);
             let head = Rect::from_min_max(r.min, pos2(r.right(), (r.top() + CLIP_HEADER).min(r.bottom())));
             painter.rect_filled(
                 head,
@@ -1077,12 +1081,12 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
             );
             // The name, shortened to end before the loop handle, or left out where there's no room.
             let room = r.width() - 5.0 - EDGE;
-            if let Some(label) = fit_label(ui, &clip_label(p, clip), CLIP_NAME_FONT, room) {
+            if let Some(label) = fit_label(ui, &clip_label(p, clip), theme::SIZE_LABEL, room) {
                 painter.with_clip_rect(head.intersect(geo.lanes)).text(
                     pos2(r.left() + 5.0, head.center().y),
                     Align2::LEFT_CENTER,
                     label,
-                    FontId::proportional(CLIP_NAME_FONT),
+                    theme::font(theme::SIZE_LABEL),
                     Color32::from_black_alpha(220),
                 );
             }
@@ -1184,7 +1188,7 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
                             let x0 = geo.x(from + n.start);
                             let x1 = geo.x(from + n.end().min(cut));
                             let nr = Rect::from_min_size(pos2(x0, y), vec2((x1 - x0).max(2.0), row_h));
-                            content_painter.rect_filled(nr, CornerRadius::same(1), ink);
+                            content_painter.rect_filled(nr, CornerRadius::same(theme::ROUND_MARK), ink);
                         }
                     }
                 }
@@ -1217,7 +1221,7 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
             } else {
                 Stroke::new(1.0_f32, color.gamma_multiply(0.6))
             };
-            painter.rect_stroke(r, CornerRadius::same(3), outline, StrokeKind::Inside);
+            painter.rect_stroke(r, CornerRadius::same(theme::ROUND), outline, StrokeKind::Inside);
         }
     }
 
@@ -1228,10 +1232,14 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
     {
         if let Some(i) = p.tracks.iter().position(|t| t.id == track) {
             let r = clip_rect(geo, geo.lane(i), start, start + length);
-            painter.rect_filled(r, CornerRadius::same(3), theme::RECORD.gamma_multiply(0.35));
+            painter.rect_filled(
+                r,
+                CornerRadius::same(theme::ROUND),
+                theme::RECORD.gamma_multiply(0.35),
+            );
             painter.rect_stroke(
                 r,
-                CornerRadius::same(3),
+                CornerRadius::same(theme::ROUND),
                 Stroke::new(1.0_f32, theme::RECORD),
                 StrokeKind::Inside,
             );
@@ -1239,7 +1247,7 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
                 r.left_top() + vec2(5.0, 8.0),
                 Align2::LEFT_CENTER,
                 tr("● Recording"),
-                FontId::proportional(11.0),
+                theme::font(theme::SIZE_LABEL),
                 theme::TEXT,
             );
         }
@@ -1250,7 +1258,7 @@ fn draw_lanes(app: &mut App, ui: &Ui, geo: &Geometry) {
             geo.lanes.center(),
             Align2::CENTER_CENTER,
             tr("Add a track with ⌘T (audio) or ⇧⌘T (instrument), or drop audio and MIDI files here"),
-            FontId::proportional(14.0),
+            theme::font(theme::SIZE_NOTICE),
             theme::TEXT_DIM,
         );
     }
@@ -1268,7 +1276,7 @@ fn draw_ruler(app: &App, ui: &Ui, geo: &Geometry) {
         );
         painter.rect_filled(
             r,
-            CornerRadius::same(2),
+            CornerRadius::same(theme::ROUND_SMALL),
             if l.enabled {
                 theme::LOOP
             } else {
@@ -1278,12 +1286,12 @@ fn draw_ruler(app: &App, ui: &Ui, geo: &Geometry) {
     }
     let markers = &p.markers;
     for (m, (_, r)) in markers.iter().zip(marker_rects(ui, geo, p)) {
-        painter.rect_filled(r, CornerRadius::same(2), theme::MARKER);
+        painter.rect_filled(r, CornerRadius::same(theme::ROUND_SMALL), theme::MARKER);
         painter.text(
             pos2(r.left() + 4.0, r.center().y),
             Align2::LEFT_CENTER,
             &m.name,
-            FontId::proportional(11.0),
+            theme::font(theme::SIZE_LABEL),
             theme::BG,
         );
         painter.line_segment(
@@ -1294,7 +1302,11 @@ fn draw_ruler(app: &App, ui: &Ui, geo: &Geometry) {
     let tempos = std::iter::once(p.bpm).chain(p.tempo_changes.iter().map(|c| c.bpm));
     for (bpm, (index, _, r)) in tempos.zip(tempo_rects(ui, geo, p)) {
         let tint = theme::ACCENT.gamma_multiply(if index.is_some() { 1.0 } else { 0.6 });
-        painter.rect_filled(r, CornerRadius::same(2), tint.gamma_multiply(0.25));
+        painter.rect_filled(
+            r,
+            CornerRadius::same(theme::ROUND_SMALL),
+            tint.gamma_multiply(0.25),
+        );
         painter.line_segment(
             [pos2(r.left(), r.top()), pos2(r.left(), r.bottom())],
             Stroke::new(1.5_f32, tint),
@@ -1303,7 +1315,7 @@ fn draw_ruler(app: &App, ui: &Ui, geo: &Geometry) {
             pos2(r.left() + 3.0, r.center().y),
             Align2::LEFT_CENTER,
             tempo_label(bpm),
-            FontId::proportional(10.0),
+            theme::font(theme::SIZE_SMALL),
             theme::TEXT,
         );
     }
@@ -1322,7 +1334,7 @@ fn draw_ruler(app: &App, ui: &Ui, geo: &Geometry) {
             pos2(x + 3.0, geo.ruler.bottom() - 8.0),
             Align2::LEFT_CENTER,
             format!("{}", index as u64 + 1),
-            FontId::proportional(11.0),
+            theme::font(theme::SIZE_LABEL),
             theme::TEXT_DIM,
         );
         index += step;
@@ -1339,7 +1351,7 @@ fn draw_ruler(app: &App, ui: &Ui, geo: &Geometry) {
         let number = ui.fonts(|f| {
             f.layout_no_wrap(
                 format!("{}", bar as u64 + 1),
-                FontId::proportional(11.0),
+                theme::font(theme::SIZE_LABEL),
                 Color32::WHITE,
             )
             .size()
@@ -1349,7 +1361,7 @@ fn draw_ruler(app: &App, ui: &Ui, geo: &Geometry) {
             pos2(x + 3.0 + number + 5.0, geo.ruler.bottom() - 8.0),
             Align2::LEFT_CENTER,
             format!("{n}/4"),
-            FontId::proportional(10.0),
+            theme::font(theme::SIZE_SMALL),
             if bar > 0 { theme::ACCENT } else { theme::TEXT_DIM },
         );
     }
@@ -1664,17 +1676,11 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
             [rect.left_bottom(), rect.right_bottom()],
             Stroke::new(1.0_f32, theme::BG),
         );
-        let kind = match (track.frozen.is_some(), track.kind) {
-            (_, TrackKind::Folder) => "FOLDER",
-            (true, _) => "❄ FROZEN",
-            (_, TrackKind::Audio) => "AUDIO",
-            (_, TrackKind::Instrument) => "SYNTH",
-        };
         painter.text(
             rect.right_top() + vec2(-24.0, 12.0),
             Align2::RIGHT_CENTER,
-            kind,
-            FontId::proportional(9.0),
+            crate::widgets::kind_tag(track),
+            theme::font(theme::SIZE_TAG),
             theme::TEXT_DIM,
         );
 
@@ -1695,7 +1701,7 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
         }
         let name = egui::TextEdit::singleline(&mut track.name)
             .desired_width(140.0)
-            .font(FontId::proportional(12.5))
+            .font(theme::font(theme::SIZE_NAME))
             .margin(vec2(3.0, 1.0));
         if ui
             .put(
@@ -1755,7 +1761,7 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                 pos2(bx + 4.0, row + 9.0),
                 Align2::LEFT_CENTER,
                 "silent",
-                FontId::proportional(10.0),
+                theme::font(theme::SIZE_SMALL),
                 theme::TEXT_DIM,
             );
         }
@@ -1778,7 +1784,7 @@ fn headers(app: &mut App, ui: &mut Ui, geo: &Geometry) {
                 pos2(x + 124.0, row + 32.0),
                 Align2::LEFT_CENTER,
                 format!("{shown:.1} dB"),
-                FontId::proportional(10.0),
+                theme::font(theme::SIZE_SMALL),
                 theme::TEXT_DIM,
             );
         }
@@ -1867,17 +1873,12 @@ pub(crate) fn envelope_line(a: &AudioClip, rect: Rect, left: f32, secs_per_px: f
     line
 }
 
-/// A clip's name, with how many times it repeats and how an audio clip is stretched or shifted
-/// in pitch.
-/// The size of clip names.
-const CLIP_NAME_FONT: f32 = 11.0;
-
 /// `text` as it fits in `width` points at `size`: whole, or cut short with "…", or none when not
 /// even its first character and the "…" fit.
 fn fit_label(ui: &Ui, text: &str, size: f32, width: f32) -> Option<String> {
     let measure = |t: &str| {
         ui.fonts(|f| {
-            f.layout_no_wrap(t.to_owned(), FontId::proportional(size), Color32::WHITE)
+            f.layout_no_wrap(t.to_owned(), theme::font(size), Color32::WHITE)
                 .size()
                 .x
         })
@@ -1905,6 +1906,8 @@ fn fit_text(text: &str, width: f32, measure: impl Fn(&str) -> f32) -> Option<Str
     (lo > 0).then(|| chars[..lo].iter().collect::<String>().trim_end().to_owned() + "…")
 }
 
+/// A clip's name, with how many times it repeats and how an audio clip is stretched or shifted
+/// in pitch.
 fn clip_label(p: &audio3ditor_types::Project, clip: &audio3ditor_types::Clip) -> String {
     let mut label = clip.name.clone();
     let repeat = clip.repeat();

@@ -2332,14 +2332,14 @@ impl eframe::App for App {
             .frame(
                 egui::Frame::new()
                     .fill(theme::PANEL)
-                    .inner_margin(egui::Margin::symmetric(10, 6)),
+                    .inner_margin(theme::MARGIN_TOOLBAR),
             )
             .show(ctx, |ui| transport::show(self, ui));
         egui::TopBottomPanel::bottom("status")
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG)
-                    .inner_margin(egui::Margin::symmetric(10, 3)),
+                    .inner_margin(theme::MARGIN_SLIM),
             )
             .show(ctx, |ui| self.status_bar(ui));
         if self.show_bottom {
@@ -2353,7 +2353,7 @@ impl eframe::App for App {
                 .frame(
                     egui::Frame::new()
                         .fill(theme::PANEL)
-                        .inner_margin(egui::Margin::same(6)),
+                        .inner_margin(theme::MARGIN_PANEL),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
