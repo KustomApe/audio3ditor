@@ -56,11 +56,12 @@ pub fn is_package(path: &Path) -> bool {
 
 impl App {
     pub(crate) fn install_plugin_dialog(&mut self) {
-        if let Some(files) = rfd::FileDialog::new()
-            .set_title(tr("Install plugin"))
-            .add_filter(tr("Audio3ditor plugin"), &[PACKAGE_EXTENSION])
-            .pick_files()
-        {
+        if let Some(files) = crate::dialog::modal(|| {
+            rfd::FileDialog::new()
+                .set_title(tr("Install plugin"))
+                .add_filter(tr("Audio3ditor plugin"), &[PACKAGE_EXTENSION])
+                .pick_files()
+        }) {
             self.install_plugins(&files);
         }
     }

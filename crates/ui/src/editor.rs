@@ -322,11 +322,12 @@ fn presets_menu(ui: &mut Ui, synth: &mut Synth, status: &mut String) {
     ui.separator();
     if ui.button(tr("Load Preset…")).clicked() {
         ui.close_menu();
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title(tr("Load synth preset"))
-            .add_filter(tr("Synth preset"), &[presets::PRESET_EXTENSION])
-            .pick_file()
-        {
+        if let Some(path) = crate::dialog::modal(|| {
+            rfd::FileDialog::new()
+                .set_title(tr("Load synth preset"))
+                .add_filter(tr("Synth preset"), &[presets::PRESET_EXTENSION])
+                .pick_file()
+        }) {
             match presets::load_preset(&path) {
                 Ok((name, preset)) => {
                     *synth = preset;
@@ -338,12 +339,13 @@ fn presets_menu(ui: &mut Ui, synth: &mut Synth, status: &mut String) {
     }
     if ui.button(tr("Save Preset…")).clicked() {
         ui.close_menu();
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title(tr("Save synth preset"))
-            .set_file_name(format!("Preset.{}", presets::PRESET_EXTENSION))
-            .add_filter(tr("Synth preset"), &[presets::PRESET_EXTENSION])
-            .save_file()
-        {
+        if let Some(path) = crate::dialog::modal(|| {
+            rfd::FileDialog::new()
+                .set_title(tr("Save synth preset"))
+                .set_file_name(format!("Preset.{}", presets::PRESET_EXTENSION))
+                .add_filter(tr("Synth preset"), &[presets::PRESET_EXTENSION])
+                .save_file()
+        }) {
             let path = path.with_extension(presets::PRESET_EXTENSION);
             let name = path
                 .file_stem()

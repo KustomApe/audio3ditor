@@ -140,11 +140,13 @@ fn start(app: &mut App) {
     let options = app.export.options(p);
     let ext = options.file_type.extension();
     let save = |name: String| {
-        rfd::FileDialog::new()
-            .set_title(tr("Export"))
-            .add_filter(options.file_type.label(), &[ext])
-            .set_file_name(format!("{}.{ext}", export::safe_name(&name)))
-            .save_file()
+        crate::dialog::modal(|| {
+            rfd::FileDialog::new()
+                .set_title(tr("Export"))
+                .add_filter(options.file_type.label(), &[ext])
+                .set_file_name(format!("{}.{ext}", export::safe_name(&name)))
+                .save_file()
+        })
     };
     let clip_span = match app.export.what {
         What::Clip(id) => p.clip(id).map(|c| (c.start, c.end(&p.tempo()))),
@@ -163,9 +165,11 @@ fn start(app: &mut App) {
             }
             (
                 None,
-                rfd::FileDialog::new()
-                    .set_title(tr("Export Stems To"))
-                    .pick_folder(),
+                crate::dialog::modal(|| {
+                    rfd::FileDialog::new()
+                        .set_title(tr("Export Stems To"))
+                        .pick_folder()
+                }),
             )
         }
         What::Mix => (Some(Target::Mix), save(p.name.clone())),
