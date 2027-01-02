@@ -2343,10 +2343,13 @@ impl eframe::App for App {
             )
             .show(ctx, |ui| self.status_bar(ui));
         if self.show_bottom {
+            // Leave the timeline room for a few tracks however small the window is.
+            let height = ctx.screen_rect().height();
             egui::TopBottomPanel::bottom("bottom")
                 .resizable(true)
-                .default_height(300.0)
+                .default_height(300.0_f32.min(height * 0.38))
                 .min_height(160.0)
+                .max_height((height * 0.45).max(height - 400.0).max(160.0))
                 .frame(
                     egui::Frame::new()
                         .fill(theme::PANEL)

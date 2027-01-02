@@ -18,6 +18,16 @@ fn bars_beats(project: &Project, beats: f64) -> String {
     )
 }
 
+/// Room kept between the transport's controls and the master controls at the right.
+const GAP: f32 = 16.0;
+
+/// A field's name, shown beside it when there is room.
+fn caption(ui: &mut Ui, compact: bool, text: &str) {
+    if !compact {
+        ui.label(RichText::new(text).color(theme::TEXT_DIM));
+    }
+}
+
 fn clock(secs: f64) -> String {
     let secs = secs.max(0.0);
     let m = (secs / 60.0).floor();
@@ -26,6 +36,13 @@ fn clock(secs: f64) -> String {
 }
 
 pub fn show(app: &mut App, ui: &mut Ui) {
+    // The width the whole transport took when last drawn in full. When the window is narrower,
+    // it drops the words beside its fields, keeping them as hover text, and narrows the master
+    // controls. Measured, so it holds in every language.
+    let fit = ui.id().with("transport-full-width");
+    let full: Option<f32> = ui.data(|d| d.get_temp(fit));
+    let compact = full.is_some_and(|w| w > ui.available_width());
+    let left = ui.cursor().left();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let big = |s: &str| RichText::new(s).size(16.0);
@@ -104,15 +121,17 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         // The tempo in force at the playhead, which a change in the ruler may have set.
         let at = edit::tempo_segment(&app.session.project, beats);
         let p = &mut app.session.project;
-        ui.label(RichText::new("BPM").color(theme::TEXT_DIM));
+        caption(ui, compact, "BPM");
         let mut bpm = p.bpm_at(at);
+        let mut field = egui::DragValue::new(&mut bpm)
+            .range(MIN_BPM..=MAX_BPM)
+            .speed(0.2)
+            .fixed_decimals(1);
+        if compact {
+            field = field.suffix(" BPM");
+        }
         if ui
-            .add(
-                egui::DragValue::new(&mut bpm)
-                    .range(MIN_BPM..=MAX_BPM)
-                    .speed(0.2)
-                    .fixed_decimals(1),
-            )
+            .add(field)
             .on_hover_text(if at > 0.0 {
                 tr("The tempo from the change before the playhead; the ruler shows every change")
             } else {
@@ -134,10 +153,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         let beat = app.position_beats();
         let p = &mut app.session.project;
         let from = p.meter_start(beat);
-        ui.label(RichText::new(tr("Beats/bar")).color(theme::TEXT_DIM));
+        caption(ui, compact, tr("Beats/bar"));
         let mut n = p.beats_per_bar_at(beat);
+        let mut field = egui::DragValue::new(&mut n).range(1..=MAX_BEATS_PER_BAR);
+        if compact {
+            field = field.suffix("/4");
+        }
         if ui
-            .add(egui::DragValue::new(&mut n).range(1..=MAX_BEATS_PER_BAR))
+            .add(field)
             .on_hover_text(if from > 0 {
                 tr("The time signature from the change before the playhead; the ruler shows every change")
             } else {
@@ -183,7 +206,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         }
         met.context_menu(|ui| metronome_menu(ui, &mut p.click));
         ui.add_space(8.0);
-        ui.label(RichText::new(tr("Snap")).color(theme::TEXT_DIM));
+        caption(ui, compact, tr("Snap"));
         egui::ComboBox::from_id_salt("snap")
             .width(64.0)
             .selected_text(app.snap.label())
@@ -191,24 +214,41 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 for s in Snap::ALL {
                     ui.selectable_value(&mut app.snap, s, s.label());
                 }
-            });
-        ui.label(RichText::new(tr("Zoom")).color(theme::TEXT_DIM));
-        ui.add(
-            egui::Slider::new(&mut app.view.px_per_beat, 4.0..=240.0)
-                .logarithmic(true)
-                .show_value(false),
-        );
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            widgets::meter(ui, vec2(140.0, 14.0), app.master_meter);
-            ui.label(RichText::new(tr("Master")).color(theme::TEXT_DIM));
+            })
+            .response
+            .on_hover_text(tr("Snap"));
+        caption(ui, compact, tr("Zoom"));
+        ui.scope(|ui| {
+            if compact {
+                ui.spacing_mut().slider_width = 60.0;
+            }
             ui.add(
-                egui::Slider::new(&mut app.session.project.master.volume_db, -60.0..=6.0)
-                    .suffix(" dB")
-                    .fixed_decimals(1)
-                    .show_value(true),
-            );
+                egui::Slider::new(&mut app.view.px_per_beat, 4.0..=240.0)
+                    .logarithmic(true)
+                    .show_value(false),
+            )
+            .on_hover_text(tr("Zoom"));
         });
+        let controls = ui.cursor().left() - left;
+
+        let master = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // When narrow, only the meter: the master fader is in the mixer too.
+            let meter = if compact { 80.0 } else { 140.0 };
+            widgets::meter(ui, vec2(meter, 14.0), app.master_meter).on_hover_text(tr("Master"));
+            if !compact {
+                ui.label(RichText::new(tr("Master")).color(theme::TEXT_DIM));
+                ui.add(
+                    egui::Slider::new(&mut app.session.project.master.volume_db, -60.0..=6.0)
+                        .suffix(" dB")
+                        .fixed_decimals(1)
+                        .show_value(true),
+                );
+            }
+        });
+        if !compact {
+            let width = controls + GAP + master.response.rect.width();
+            ui.data_mut(|d| d.insert_temp(fit, width));
+        }
     });
 }
 
